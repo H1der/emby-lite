@@ -20,9 +20,12 @@ import (
 	"emby-lite/internal/files"
 	imgpipe "emby-lite/internal/image"
 	"emby-lite/internal/migration"
+	"emby-lite/internal/model"
+	"emby-lite/internal/monitor"
 	"emby-lite/internal/nativeprobe"
 	"emby-lite/internal/playback"
 	"emby-lite/internal/scanner"
+	"emby-lite/internal/scheduler"
 	"emby-lite/internal/scraper"
 	"emby-lite/internal/task"
 	"emby-lite/web"
@@ -31,17 +34,19 @@ import (
 )
 
 type Server struct {
-	Engine   *gin.Engine
-	Handler  http.Handler
-	DB       *database.DB
-	Cache    cache.Store
-	Cfg      *config.Config
-	Auth     *auth.Service
-	Scanner  *scanner.Service
-	Playback *playback.Service
-	Tasks    *task.Queue
-	Images   *imgpipe.Pipeline
-	Scraper  *scraper.Service
+	Engine    *gin.Engine
+	Handler   http.Handler
+	DB        *database.DB
+	Cache     cache.Store
+	Cfg       *config.Config
+	Auth      *auth.Service
+	Scanner   *scanner.Service
+	Playback  *playback.Service
+	Tasks     *task.Queue
+	Images    *imgpipe.Pipeline
+	Scraper   *scraper.Service
+	Monitor   *monitor.LibraryMonitor
+	Scheduler *scheduler.Scheduler
 }
 
 func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
@@ -74,6 +79,19 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 			return err
 		}
 		_, err := scanSvc.ScanLibraryWithProgress(ctx, p.LibraryID, func(progress, total int, msg string) {
+			report(progress, total, msg)
+		})
+		return err
+	})
+	taskQueue.Register("scan_paths", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
+		var p struct {
+			LibraryID string   `json:"library_id"`
+			Paths     []string `json:"paths"`
+		}
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return err
+		}
+		_, err := scanSvc.ScanPaths(ctx, p.LibraryID, p.Paths, func(progress, total int, msg string) {
 			report(progress, total, msg)
 		})
 		return err
@@ -148,8 +166,33 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	})
 	taskQueue.Start(2)
 
+	libMonitor := monitor.New(db, cfg.Scanner.LibraryMonitorDelay, func(libID string, paths []string) {
+		libName := ""
+		var lib model.Library
+		if err := db.Read().Select("name").Where("id = ?", libID).First(&lib).Error; err == nil {
+			libName = strings.TrimSpace(lib.Name)
+		}
+		msg := fmt.Sprintf("实时增量刷新（%d 处路径）", len(paths))
+		if libName != "" {
+			msg = fmt.Sprintf("实时增量刷新：%s（%d 处路径）", libName, len(paths))
+		}
+		_, _, _ = taskQueue.Enqueue("scan_paths", 12, map[string]any{
+			"library_id": libID,
+			"paths":      paths,
+		}, msg)
+	})
+	if err := libMonitor.Start(); err != nil {
+		slog.Warn("failed to start realtime library monitor", "err", err)
+	}
+	scraperSvc.SetFileChangeHooks(libMonitor.ReportFileSystemChangeBeginning, libMonitor.ReportFileSystemChangeComplete)
+
+	libScheduler := scheduler.New(db, taskQueue, scanSvc)
+	libScheduler.Start()
+
 	embyHandler := emby.NewHandler(db, cacheStore, cfg, authSvc, scanSvc, pbSvc, imgPipeline, scraperSvc)
+	embyHandler.SetAutomation(libMonitor, libScheduler, taskQueue)
 	adminHandler := NewAdminHandler(db, cacheStore, cfg, authSvc, scanSvc, pbSvc, taskQueue, imgPipeline, scraperSvc, fileMgr, backupSvc, migSvc, auditLog)
+	adminHandler.SetAutomation(libMonitor, libScheduler)
 
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -272,21 +315,29 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	attachSPA(r)
 
 	return &Server{
-		Engine:   r,
-		Handler:  embyPathNormalizerHandler(r),
-		DB:       db,
-		Cache:    cacheStore,
-		Cfg:      cfg,
-		Auth:     authSvc,
-		Scanner:  scanSvc,
-		Playback: pbSvc,
-		Tasks:    taskQueue,
-		Images:   imgPipeline,
-		Scraper:  scraperSvc,
+		Engine:    r,
+		Handler:   embyPathNormalizerHandler(r),
+		DB:        db,
+		Cache:     cacheStore,
+		Cfg:       cfg,
+		Auth:      authSvc,
+		Scanner:   scanSvc,
+		Playback:  pbSvc,
+		Tasks:     taskQueue,
+		Images:    imgPipeline,
+		Scraper:   scraperSvc,
+		Monitor:   libMonitor,
+		Scheduler: libScheduler,
 	}
 }
 
 func (s *Server) Close() {
+	if s.Scheduler != nil {
+		s.Scheduler.Stop()
+	}
+	if s.Monitor != nil {
+		s.Monitor.Stop()
+	}
 	if s.Tasks != nil {
 		s.Tasks.Stop()
 	}
@@ -481,12 +532,22 @@ func registerEmbyRoutes(r *gin.Engine, h *emby.Handler) {
 		authed.DELETE("/items/:itemId/resume", h.ClearResume)
 		authed.DELETE("/items/resume", h.ClearResume)
 
-		// Standard Admin compat
+		// Standard Admin & Jellyfin/Emby Refresh / ScheduledTasks compat
 		authed.GET("/users", h.ListUsersCompat)
 		authed.GET("/users/query", h.ListUsersCompat)
 		authed.GET("/sessions", h.ListSessionsCompat)
 		authed.GET("/scheduledtasks", h.ScheduledTasksCompat)
+		authed.GET("/scheduledtasks/:taskId", h.GetScheduledTaskCompat)
+		authed.POST("/scheduledtasks/running/:taskId", h.StartScheduledTaskCompat)
+		authed.DELETE("/scheduledtasks/running/:taskId", h.StopScheduledTaskCompat)
+		authed.POST("/scheduledtasks/:taskId/triggers", h.UpdateScheduledTaskTriggersCompat)
+		authed.GET("/library/physicalpaths", h.PhysicalPathsCompat)
 		authed.POST("/library/refresh", h.RefreshLibraryCompat)
+		authed.POST("/library/media/updated", h.PostUpdatedMediaCompat)
+		authed.POST("/library/movies/added", h.PostUpdatedMoviesCompat)
+		authed.POST("/library/movies/updated", h.PostUpdatedMoviesCompat)
+		authed.POST("/library/series/added", h.PostUpdatedSeriesCompat)
+		authed.POST("/library/series/updated", h.PostUpdatedSeriesCompat)
 		authed.POST("/items/:itemId/refresh", h.RefreshLibraryCompat)
 		authed.POST("/videos/mergeversions", h.MergeVersionsCompat)
 		authed.DELETE("/videos/:itemId/alternatesources", h.SplitVersionsCompat)
@@ -527,16 +588,16 @@ var embyKeywords = map[string]bool{
 	"web": true, "configurationpages": true, "manifest.json": true, "embywebsocket": true,
 	"users": true, "authenticatebyname": true, "me": true, "views": true, "query": true, "homesections": true, "sections": true,
 	"sessions": true, "logout": true, "playing": true, "progress": true, "stopped": true, "capabilities": true, "full": true,
-	"library": true, "mediafolders": true, "virtualfolders": true, "selectablemediafolders": true, "refresh": true,
+	"library": true, "mediafolders": true, "virtualfolders": true, "selectablemediafolders": true, "physicalpaths": true, "refresh": true, "media": true, "updated": true, "added": true,
 	"items": true, "root": true, "children": true, "latest": true, "resume": true, "counts": true,
 	"filters": true, "filters2": true, "similar": true, "instantmix": true, "images": true, "playbackinfo": true, "download": true,
 	"specialfeatures": true, "intros": true, "localtrailers": true, "thememedia": true, "themesongs": true, "themevideos": true, "thumbnailset": true,
 	"mediasegments": true, "search": true, "hints": true,
 	"userdata": true, "playeditems": true, "favoriteitems": true, "delete": true, "hidefromresume": true, "groupingoptions": true,
-	"shows": true, "seasons": true, "episodes": true, "nextup": true, "upcoming": true,
+	"shows": true, "series": true, "seasons": true, "episodes": true, "nextup": true, "upcoming": true,
 	"movies": true, "recommendations": true, "genres": true, "musicgenres": true, "tags": true, "studios": true, "persons": true,
 	"artists": true, "albumartists": true, "livetv": true, "recordings": true,
-	"displaypreferences": true, "videos": true, "additionalparts": true, "subtitles": true, "scheduledtasks": true,
+	"displaypreferences": true, "videos": true, "additionalparts": true, "subtitles": true, "scheduledtasks": true, "running": true, "triggers": true,
 	"mergeversions": true, "alternatesources": true,
 	"stream": true, "original": true, "master.m3u8": true, "main.m3u8": true,
 }

@@ -509,6 +509,10 @@ func (h *Handler) SystemConfigurationPublic(c *gin.Context) {
 
 func (h *Handler) SystemConfiguration(c *gin.Context) {
 	rt := h.resumeThresholds()
+	monitorDelay := h.cfg.Scanner.LibraryMonitorDelay
+	if h.monitor != nil {
+		monitorDelay = h.monitor.DelaySeconds()
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"ServerName":               h.serverName(),
 		"UICulture":                "zh-cn",
@@ -517,6 +521,7 @@ func (h *Handler) SystemConfiguration(c *gin.Context) {
 		"MinResumePct":             rt.MinResumePct,
 		"MaxResumePct":             rt.MaxResumePct,
 		"MinResumeDurationSeconds": rt.MinResumeDurationSeconds,
+		"LibraryMonitorDelay":      monitorDelay,
 	})
 }
 

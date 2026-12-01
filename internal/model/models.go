@@ -100,8 +100,9 @@ type Library struct {
 	ShowInLatest      bool       `gorm:"default:true;not null" json:"show_in_latest"`
 	AutoMergeVersions bool       `gorm:"default:true;not null" json:"auto_merge_versions"`
 	AutoGroupSeries   bool       `gorm:"default:true;not null" json:"auto_group_series"`
-	SortOrder         int        `gorm:"default:0;not null" json:"sort_order"`
-	ScanSchedule      string     `gorm:"size:64" json:"scan_schedule"`
+	SortOrder             int        `gorm:"default:0;not null" json:"sort_order"`
+	EnableRealtimeMonitor bool       `gorm:"default:true;not null" json:"enable_realtime_monitor"`
+	ScanSchedule          string     `gorm:"size:64" json:"scan_schedule"`
 	CoverRevision     string     `gorm:"size:64" json:"cover_revision"`
 	Status            string     `gorm:"size:32;default:idle" json:"status"`
 	LastError         string     `gorm:"type:text" json:"last_error"`

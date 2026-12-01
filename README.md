@@ -6,7 +6,7 @@
 
 - **静态单二进制（`CGO_ENABLED=0`）**：内置 Vue 3 + Naive UI + Tailwind CSS 前端（`go:embed`），运行期零 Node / `libvips` / 强制 `ffmpeg` 依赖。
 - **双数据库 + 可选 Redis**：支持零依赖 SQLite（WAL + FTS5 全文检索，基于无 CGO `glebarez/sqlite`）与 PostgreSQL（`pg_trgm` 模糊检索），可选 Redis 热缓存（未配置时自动降级为进程内 LRU/TTL 缓存）。
-- **增量扫描 v2 与原生探测**：零改名接管 Emby 目录、文件指纹移动识别（移目录保留条目 ID 与观看进度/收藏）；自研纯 Go `nativeprobe` 容器头解析（MP4/MKV/HDR/音轨/字幕 + `.strm` 有界 HTTP Range），检测到 `ffprobe` 时自动兜底。
+- **增量扫描 v2、自动刷新与原生探测**：零改名接管 Emby 目录、文件指纹移动识别（移目录保留条目 ID 与观看进度/收藏）；对照 Jellyfin 实现递归目录实时监控（`fsnotify` + `FileRefresher` 事件防抖合并 + `IgnorePatterns` 与 `.ignore` 过滤 + 局部增量刷新 `ScanPaths`）、全局计划任务（默认 12 小时）与按库独立定时扫描（`scan_schedule`），以及 `/Library/Media/Updated`、`/Library/Movies|Series/Added|Updated`、`/Library/PhysicalPaths`、`/ScheduledTasks/*` 全套入库通知与计划任务接口；自研纯 Go `nativeprobe` 容器头解析（MP4/MKV/HDR/音轨/字幕 + `.strm` 有界 HTTP Range），检测到 `ffprobe` 时自动兜底。
 - **TMDB 刮削与人工干预**：AES-GCM 加密凭据（只写不回显 + 连接测试 + 镜像/代理支持）、`provider_cache` 持久化缓存（重刮零 API 调用）、自动打分匹配 + 低分人工匹配队列（并列对比候选海报/手工搜 TMDB）、元数据手工编辑 + 字段级锁定（扫描与重刮均不覆盖锁定字段）与可选 NFO 回写。
 - **多用户权限、虚拟库、拼贴封面与片头跳过**：权限组模板与库级白名单、用户独立权限编辑、历史设备封禁/踢下线与活跃播放会话终止；虚拟库/组合库动态规则聚合（同步呈现在 Emby Views 且严守用户库隔离）；纯 Go 媒体库 16:9 拼贴封面自动生成与自定义上传；片头/片尾跳过标记（Emby 客户端 `Chapters` 原生兼容 + Web 播放器悬浮「跳过片头」按钮）。
 - **运维、迁移与文件管理**：受限 Web 文件管理器（`/api/files/*`，防路径越界与符号链接逃逸）、Emby 旧配置整库迁移向导（纯 Go 无 CGO，自动识别 `root/default` 媒体库 `options.xml`/`.mblink`、`library.db` 影视元数据（`ItemPeople2` 全部演职人员、标签、章节、媒体流/外挂字幕、BoxSet 合集，合集库可像媒体库一样浏览、筛选并查看成员）与层级、`users.db` 用户、用户设置与观看进度/收藏，支持原生完整映射 + `library.db`/`users.db` 原始库快照（`snapshot_dir`），兼容 Emby 4.8 `TypedBaseItems` 与 4.9+ `MediaItems`/`ItemLinks2` 两代库结构，支持路径前缀映射、可视化目录选择与预检报告；确认导入后投递到 DB 持久化后台任务队列执行，关闭或刷新页面不会中断，向导与「后台任务」页均可实时查看条目级进度并随时取消；写入按批事务 + 主键 upsert 合并（每批 500 条一个事务，逐条 `Save` 与存在性查询被替换为一次批量装载主键表），条目视频/图片探测在同一目录内复用 5 分钟缓存，实测 5.8 万条目库由约 2 分 30 秒降到约 35 秒）、可移植 ZIP 跨库备份恢复（支持 SQLite ↔ PostgreSQL）与 SQLite 在线快照、API Key 管理（最小权限隔离 `/api/admin/*`）与管理员操作审计日志。
@@ -58,5 +58,6 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/emby-lite ./cmd/emby-li
 | `REDIS_DB` / `REDIS_PREFIX` | 可选 Redis 库号与 key 前缀（多实例共用同一 Redis 时靠前缀隔离） | `0` / `embylite:` |
 | `EMBY_METADATA_DIR` | 可选：挂载原 Emby 的 `metadata` 或 `metadata/people` 目录以零拷贝共享演员头像 | 空 |
 | `EMBY_METADATA_WRITEBACK` | 目录可写时是否将 TMDB 新获取的演员头像按 Emby 规范补写落盘（只补缺、不覆盖） | `true` |
+| `LIBRARY_MONITOR_DELAY` | 实时监控防抖延迟（秒，写入静默后触发局部增量刷新，对照 Jellyfin） | `60` |
 | `PUID` / `PGID` | Docker 容器运行用户 UID/GID（设 `0` 则以 root 运行） | `65532` / `65532` |
 | `ADMIN_USER` / `ADMIN_PASSWORD` | 空库首启自动创建管理员（可选，否则走 Web 向导） | `admin` / 空 |

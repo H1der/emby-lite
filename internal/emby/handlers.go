@@ -25,9 +25,12 @@ import (
 	"emby-lite/internal/database"
 	imgpipe "emby-lite/internal/image"
 	"emby-lite/internal/model"
+	"emby-lite/internal/monitor"
 	"emby-lite/internal/playback"
 	"emby-lite/internal/scanner"
+	"emby-lite/internal/scheduler"
 	"emby-lite/internal/scraper"
+	"emby-lite/internal/task"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -36,14 +39,17 @@ import (
 const principalCtxKey = "emby_principal"
 
 type Handler struct {
-	db       *database.DB
-	cache    cache.Store
-	cfg      *config.Config
-	auth     *auth.Service
-	scanner  *scanner.Service
-	playback *playback.Service
-	images   *imgpipe.Pipeline
-	scraper  *scraper.Service
+	db        *database.DB
+	cache     cache.Store
+	cfg       *config.Config
+	auth      *auth.Service
+	scanner   *scanner.Service
+	playback  *playback.Service
+	images    *imgpipe.Pipeline
+	scraper   *scraper.Service
+	monitor   *monitor.LibraryMonitor
+	scheduler *scheduler.Scheduler
+	tasks     *task.Queue
 
 	cacheFlightMu sync.Mutex
 	cacheFlights  map[string]*jsonFlightCall
@@ -65,6 +71,13 @@ func NewHandler(db *database.DB, cacheStore cache.Store, cfg *config.Config, aut
 		cacheFlights:   make(map[string]*jsonFlightCall),
 		personNoImgMem: make(map[string]time.Time, 256),
 	}
+}
+
+// SetAutomation injects realtime monitor, scheduler, and task queue dependencies.
+func (h *Handler) SetAutomation(mon *monitor.LibraryMonitor, sched *scheduler.Scheduler, tasks *task.Queue) {
+	h.monitor = mon
+	h.scheduler = sched
+	h.tasks = tasks
 }
 
 func (h *Handler) embyMetadataDir() string {
@@ -3047,54 +3060,6 @@ func (h *Handler) ListSessionsCompat(c *gin.Context) {
 		})
 	}
 	c.JSON(http.StatusOK, out)
-}
-
-func (h *Handler) ScheduledTasksCompat(c *gin.Context) {
-	p := getPrincipal(c)
-	if p == nil || (!p.IsAPIKey && (p.User == nil || !p.User.IsAdmin)) {
-		jsonErr(c, http.StatusForbidden, "admin required")
-		return
-	}
-	state := "Idle"
-	if h.scanner.IsScanning() {
-		state = "Running"
-	}
-	c.JSON(http.StatusOK, []gin.H{
-		{
-			"Name":        "Scan media library",
-			"Key":         "RefreshLibrary",
-			"Id":          "refresh-library",
-			"State":       state,
-			"Description": "Scans all media libraries for new and updated files.",
-			"Category":    "Library",
-		},
-	})
-}
-
-func (h *Handler) RefreshLibraryCompat(c *gin.Context) {
-	p := getPrincipal(c)
-	if p == nil || (!p.IsAPIKey && (p.User == nil || !p.User.IsAdmin)) {
-		jsonErr(c, http.StatusForbidden, "admin required")
-		return
-	}
-	if itemID := c.Param("itemId"); itemID != "" {
-		// Check if it's a library ID or an item inside a library.
-		var lib model.Library
-		if err := h.db.Gorm.Where("id = ?", itemID).First(&lib).Error; err == nil {
-			h.scanner.ScanLibraryAsync(lib.ID)
-			c.Status(http.StatusNoContent)
-			return
-		}
-		if item := h.getItemByID(itemID); item != nil {
-			h.scanner.ScanLibraryAsync(item.LibraryID)
-			c.Status(http.StatusNoContent)
-			return
-		}
-		jsonErr(c, http.StatusNotFound, "item not found")
-		return
-	}
-	h.scanner.ScanAllAsync()
-	c.Status(http.StatusNoContent)
 }
 
 // MergeVersionsCompat implements Emby's POST /Videos/MergeVersions?Ids=a,b.

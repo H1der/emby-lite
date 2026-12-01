@@ -55,11 +55,19 @@ type MetadataUpdatePayload struct {
 }
 
 type Service struct {
-	db *database.DB
+	db                *database.DB
+	onFSChangeBegin   func(path string)
+	onFSChangeEnd     func(path string, refreshPath bool)
 }
 
 func NewService(db *database.DB) *Service {
 	return &Service{db: db}
+}
+
+// SetFileChangeHooks attaches Jellyfin-style LibraryMonitor suppression hooks around local NFO writes.
+func (s *Service) SetFileChangeHooks(begin func(path string), complete func(path string, refreshPath bool)) {
+	s.onFSChangeBegin = begin
+	s.onFSChangeEnd = complete
 }
 
 func (s *Service) secret() string {
@@ -826,5 +834,12 @@ func (s *Service) WriteItemNFO(item *model.Item) error {
 		return err
 	}
 	content := append([]byte(xml.Header), out...)
-	return os.WriteFile(targetPath, content, 0o644)
+	if s.onFSChangeBegin != nil {
+		s.onFSChangeBegin(targetPath)
+	}
+	writeErr := os.WriteFile(targetPath, content, 0o644)
+	if s.onFSChangeEnd != nil {
+		s.onFSChangeEnd(targetPath, false)
+	}
+	return writeErr
 }

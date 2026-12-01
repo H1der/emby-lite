@@ -91,6 +91,10 @@ func (a *AdminHandler) FilesRename(c *gin.Context) {
 		c.JSON(status, gin.H{"error": err.Error()})
 		return
 	}
+	if a.monitor != nil {
+		a.monitor.ReportFileSystemChanged(body.Path)
+		a.monitor.ReportFileSystemChanged(renamed)
+	}
 	a.recordAudit(c, "files.rename", "file", renamed, map[string]any{"from": body.Path})
 	c.JSON(http.StatusOK, gin.H{"path": renamed})
 }
@@ -112,6 +116,10 @@ func (a *AdminHandler) FilesMove(c *gin.Context) {
 		}
 		c.JSON(status, gin.H{"error": err.Error()})
 		return
+	}
+	if a.monitor != nil {
+		a.monitor.ReportFileSystemChanged(body.Src)
+		a.monitor.ReportFileSystemChanged(moved)
 	}
 	a.recordAudit(c, "files.move", "file", moved, map[string]any{"from": body.Src})
 	c.JSON(http.StatusOK, gin.H{"path": moved})
@@ -142,6 +150,9 @@ func (a *AdminHandler) FilesUpload(c *gin.Context) {
 		}
 		c.JSON(status, gin.H{"error": err.Error()})
 		return
+	}
+	if a.monitor != nil {
+		a.monitor.ReportFileSystemChanged(saved)
 	}
 	a.recordAudit(c, "files.upload", "file", saved, map[string]any{"size": size})
 	c.JSON(http.StatusCreated, gin.H{"path": saved, "size": size})
@@ -181,6 +192,9 @@ func (a *AdminHandler) FilesDelete(c *gin.Context) {
 		}
 		c.JSON(status, gin.H{"error": err.Error()})
 		return
+	}
+	if a.monitor != nil {
+		a.monitor.ReportFileSystemChanged(target)
 	}
 	a.recordAudit(c, "files.delete", "file", target, nil)
 	c.Status(http.StatusNoContent)

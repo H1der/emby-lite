@@ -24,7 +24,8 @@ type Config struct {
 }
 
 type ScannerConfig struct {
-	Concurrency int `yaml:"concurrency"`
+	Concurrency         int `yaml:"concurrency"`
+	LibraryMonitorDelay int `yaml:"library_monitor_delay"` // seconds, Jellyfin default 60
 }
 
 type ServerConfig struct {
@@ -95,6 +96,9 @@ func Default() *Config {
 			BackupDir:             "./backups",
 			EmbyMetadataDir:       "",
 			EmbyMetadataWriteback: true,
+		},
+		Scanner: ScannerConfig{
+			LibraryMonitorDelay: 60,
 		},
 		Auth: AuthConfig{
 			TokenTTLHours:      24 * 30,
@@ -224,6 +228,9 @@ func applyEnv(cfg *Config) {
 	if v, ok := envIntFirst("SCAN_CONCURRENCY", "EMBY_LITE_SCAN_CONCURRENCY"); ok && v > 0 {
 		cfg.Scanner.Concurrency = v
 	}
+	if v, ok := envIntFirst("LIBRARY_MONITOR_DELAY", "EMBY_LITE_LIBRARY_MONITOR_DELAY"); ok && v > 0 {
+		cfg.Scanner.LibraryMonitorDelay = v
+	}
 
 	if v := envFirst("ADMIN_USER", "EMBY_LITE_ADMIN_USER"); v != "" {
 		cfg.Auth.InitialAdminUser = v
@@ -263,6 +270,9 @@ func finalize(cfg *Config) {
 	}
 	if cfg.Auth.LeaseTTLSeconds <= 0 {
 		cfg.Auth.LeaseTTLSeconds = 90
+	}
+	if cfg.Scanner.LibraryMonitorDelay <= 0 {
+		cfg.Scanner.LibraryMonitorDelay = 60
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,8 +19,10 @@ import (
 	imgpipe "emby-lite/internal/image"
 	"emby-lite/internal/migration"
 	"emby-lite/internal/model"
+	"emby-lite/internal/monitor"
 	"emby-lite/internal/playback"
 	"emby-lite/internal/scanner"
+	"emby-lite/internal/scheduler"
 	"emby-lite/internal/scraper"
 	"emby-lite/internal/task"
 
@@ -41,6 +44,8 @@ type AdminHandler struct {
 	backups   *backup.Service
 	migration *migration.Service
 	audit     *audit.Logger
+	monitor   *monitor.LibraryMonitor
+	scheduler *scheduler.Scheduler
 }
 
 func NewAdminHandler(
@@ -75,6 +80,11 @@ func NewAdminHandler(
 	}
 }
 
+func (a *AdminHandler) SetAutomation(mon *monitor.LibraryMonitor, sched *scheduler.Scheduler) {
+	a.monitor = mon
+	a.scheduler = sched
+}
+
 func (a *AdminHandler) RequireAdmin() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		p, err := a.auth.AuthenticateRequest(c.Request)
@@ -100,7 +110,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.19",
+		"version":     "0.3.20",
 	})
 }
 
@@ -227,7 +237,7 @@ func (a *AdminHandler) Dashboard(c *gin.Context) {
 		imgStats = a.images.Stats()
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"server_name":       a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":         a.db.GetSetting("server_id", ""),
 		"database":          a.db.Dialect,
@@ -238,31 +248,39 @@ func (a *AdminHandler) Dashboard(c *gin.Context) {
 		"scan_concurrency":  a.scanner.Concurrency(),
 		"image_cache_files": imgStats.FileCount,
 		"image_cache_bytes": imgStats.TotalBytes,
-		"scanning":          a.scanner.IsScanning() || (a.tasks != nil && a.tasks.HasActive("scan")),
+		"scanning":          a.scanner.IsScanning() || (a.tasks != nil && (a.tasks.HasActive("scan") || a.tasks.HasActive("scan_paths"))),
 		"libraries":         libCount,
 		"movies":            movieCount,
 		"series":            seriesCount,
 		"episodes":          episodeCount,
 		"users":             userCount,
 		"active_streams":    activeLeases,
-	})
+	}
+	if a.monitor != nil {
+		resp["monitor"] = a.monitor.Status()
+	}
+	if a.scheduler != nil {
+		resp["scheduler"] = a.scheduler.Status()
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // --- Admin Libraries ---
 
 type libraryPayload struct {
-	Name              string   `json:"name" binding:"required"`
-	Kind              string   `json:"kind" binding:"required"` // movies | tvshows | mixed | boxsets
-	Paths             []string `json:"paths"`
-	Hidden            bool     `json:"hidden"`
-	ShowInMyMedia     *bool    `json:"show_in_my_media"`
-	ShowInResume      *bool    `json:"show_in_resume"`
-	ShowInNextUp      *bool    `json:"show_in_next_up"`
-	ShowInLatest      *bool    `json:"show_in_latest"`
-	AutoMergeVersions *bool    `json:"auto_merge_versions"`
-	AutoGroupSeries   *bool    `json:"auto_group_series"`
-	SortOrder         *int     `json:"sort_order"`
-	ScanSchedule      string   `json:"scan_schedule"`
+	Name                  string   `json:"name" binding:"required"`
+	Kind                  string   `json:"kind" binding:"required"` // movies | tvshows | mixed | boxsets
+	Paths                 []string `json:"paths"`
+	Hidden                bool     `json:"hidden"`
+	ShowInMyMedia         *bool    `json:"show_in_my_media"`
+	ShowInResume          *bool    `json:"show_in_resume"`
+	ShowInNextUp          *bool    `json:"show_in_next_up"`
+	ShowInLatest          *bool    `json:"show_in_latest"`
+	AutoMergeVersions     *bool    `json:"auto_merge_versions"`
+	AutoGroupSeries       *bool    `json:"auto_group_series"`
+	SortOrder             *int     `json:"sort_order"`
+	EnableRealtimeMonitor *bool    `json:"enable_realtime_monitor"`
+	ScanSchedule          string   `json:"scan_schedule"`
 }
 
 func (a *AdminHandler) ListLibraries(c *gin.Context) {
@@ -276,24 +294,25 @@ func (a *AdminHandler) ListLibraries(c *gin.Context) {
 		var paths []string
 		_ = json.Unmarshal([]byte(l.PathsJSON), &paths)
 		out = append(out, map[string]any{
-			"id":                  l.ID,
-			"name":                l.Name,
-			"kind":                l.Kind,
-			"paths":               paths,
-			"hidden":              l.Hidden,
-			"show_in_my_media":    l.ShowInMyMedia,
-			"show_in_resume":      l.ShowInResume,
-			"show_in_next_up":     l.ShowInNextUp,
-			"show_in_latest":      l.ShowInLatest,
-			"auto_merge_versions": l.AutoMergeVersions,
-			"auto_group_series":   l.AutoGroupSeries,
-			"sort_order":          l.SortOrder,
-			"scan_schedule":       l.ScanSchedule,
-			"status":              l.Status,
-			"last_error":          l.LastError,
-			"item_count":          l.ItemCount,
-			"last_scanned_at":     l.LastScannedAt,
-			"scanning":            a.scanner.IsLibraryScanning(l.ID),
+			"id":                      l.ID,
+			"name":                    l.Name,
+			"kind":                    l.Kind,
+			"paths":                   paths,
+			"hidden":                  l.Hidden,
+			"show_in_my_media":        l.ShowInMyMedia,
+			"show_in_resume":          l.ShowInResume,
+			"show_in_next_up":         l.ShowInNextUp,
+			"show_in_latest":          l.ShowInLatest,
+			"auto_merge_versions":     l.AutoMergeVersions,
+			"auto_group_series":       l.AutoGroupSeries,
+			"sort_order":              l.SortOrder,
+			"enable_realtime_monitor": l.EnableRealtimeMonitor,
+			"scan_schedule":           l.ScanSchedule,
+			"status":                  l.Status,
+			"last_error":              l.LastError,
+			"item_count":              l.ItemCount,
+			"last_scanned_at":         l.LastScannedAt,
+			"scanning":                a.scanner.IsLibraryScanning(l.ID),
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"items": out})
@@ -313,6 +332,15 @@ func (a *AdminHandler) CreateLibrary(c *gin.Context) {
 	if kind != "boxsets" && len(cleanPaths(body.Paths)) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "paths is required"})
 		return
+	}
+	scanSchedule := strings.TrimSpace(body.ScanSchedule)
+	if err := scheduler.ValidateSchedule(scanSchedule); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	enableRealtime := kind != "boxsets"
+	if body.EnableRealtimeMonitor != nil {
+		enableRealtime = *body.EnableRealtimeMonitor && kind != "boxsets"
 	}
 	autoMerge := true
 	if body.AutoMergeVersions != nil {
@@ -352,54 +380,62 @@ func (a *AdminHandler) CreateLibrary(c *gin.Context) {
 	}
 	pathsBytes, _ := json.Marshal(cleanPaths(body.Paths))
 	lib := model.Library{
-		ID:                strings.ReplaceAll(uuid.NewString(), "-", ""),
-		Name:              strings.TrimSpace(body.Name),
-		Kind:              kind,
-		PathsJSON:         string(pathsBytes),
-		Hidden:            body.Hidden,
-		ShowInMyMedia:     showMyMedia,
-		ShowInResume:      showResume,
-		ShowInNextUp:      showNextUp,
-		ShowInLatest:      showLatest,
-		AutoMergeVersions: autoMerge,
-		AutoGroupSeries:   autoGroup,
-		SortOrder:         sortOrder,
-		ScanSchedule:      body.ScanSchedule,
-		Status:            "idle",
+		ID:                    strings.ReplaceAll(uuid.NewString(), "-", ""),
+		Name:                  strings.TrimSpace(body.Name),
+		Kind:                  kind,
+		PathsJSON:             string(pathsBytes),
+		Hidden:                body.Hidden,
+		ShowInMyMedia:         showMyMedia,
+		ShowInResume:          showResume,
+		ShowInNextUp:          showNextUp,
+		ShowInLatest:          showLatest,
+		AutoMergeVersions:     autoMerge,
+		AutoGroupSeries:       autoGroup,
+		SortOrder:             sortOrder,
+		EnableRealtimeMonitor: enableRealtime,
+		ScanSchedule:          scanSchedule,
+		Status:                "idle",
 	}
 	if err := a.db.Gorm.Create(&lib).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if !autoMerge || !autoGroup || !showMyMedia || !showResume || !showNextUp || !showLatest {
+	if !autoMerge || !autoGroup || !showMyMedia || !showResume || !showNextUp || !showLatest || !enableRealtime {
 		lib.AutoMergeVersions = autoMerge
 		lib.AutoGroupSeries = autoGroup
 		lib.ShowInMyMedia = showMyMedia
 		lib.ShowInResume = showResume
 		lib.ShowInNextUp = showNextUp
 		lib.ShowInLatest = showLatest
+		lib.EnableRealtimeMonitor = enableRealtime
 		_ = a.db.Gorm.Model(&model.Library{}).Where("id = ?", lib.ID).Updates(map[string]any{
-			"auto_merge_versions": autoMerge,
-			"auto_group_series":   autoGroup,
-			"show_in_my_media":    showMyMedia,
-			"show_in_resume":      showResume,
-			"show_in_next_up":     showNextUp,
-			"show_in_latest":      showLatest,
+			"auto_merge_versions":     autoMerge,
+			"auto_group_series":       autoGroup,
+			"show_in_my_media":        showMyMedia,
+			"show_in_resume":          showResume,
+			"show_in_next_up":         showNextUp,
+			"show_in_latest":          showLatest,
+			"enable_realtime_monitor": enableRealtime,
 		}).Error
 	}
 	a.db.BumpLibraryRevision()
+	if a.monitor != nil {
+		a.monitor.Reload()
+	}
 	c.JSON(http.StatusCreated, gin.H{
-		"id":                  lib.ID,
-		"name":                lib.Name,
-		"kind":                lib.Kind,
-		"paths":               cleanPaths(body.Paths),
-		"sort_order":          lib.SortOrder,
-		"show_in_my_media":    lib.ShowInMyMedia,
-		"show_in_resume":      lib.ShowInResume,
-		"show_in_next_up":     lib.ShowInNextUp,
-		"show_in_latest":      lib.ShowInLatest,
-		"auto_merge_versions": lib.AutoMergeVersions,
-		"auto_group_series":   lib.AutoGroupSeries,
+		"id":                      lib.ID,
+		"name":                    lib.Name,
+		"kind":                    lib.Kind,
+		"paths":                   cleanPaths(body.Paths),
+		"sort_order":              lib.SortOrder,
+		"show_in_my_media":        lib.ShowInMyMedia,
+		"show_in_resume":          lib.ShowInResume,
+		"show_in_next_up":         lib.ShowInNextUp,
+		"show_in_latest":          lib.ShowInLatest,
+		"auto_merge_versions":     lib.AutoMergeVersions,
+		"auto_group_series":       lib.AutoGroupSeries,
+		"enable_realtime_monitor": lib.EnableRealtimeMonitor,
+		"scan_schedule":           lib.ScanSchedule,
 	})
 }
 
@@ -412,6 +448,11 @@ func (a *AdminHandler) UpdateLibrary(c *gin.Context) {
 	}
 	var body libraryPayload
 	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	scanSchedule := strings.TrimSpace(body.ScanSchedule)
+	if err := scheduler.ValidateSchedule(scanSchedule); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -447,7 +488,12 @@ func (a *AdminHandler) UpdateLibrary(c *gin.Context) {
 	if body.SortOrder != nil {
 		lib.SortOrder = *body.SortOrder
 	}
-	lib.ScanSchedule = body.ScanSchedule
+	if body.EnableRealtimeMonitor != nil {
+		lib.EnableRealtimeMonitor = *body.EnableRealtimeMonitor && lib.Kind != "boxsets"
+	} else if lib.Kind == "boxsets" {
+		lib.EnableRealtimeMonitor = false
+	}
+	lib.ScanSchedule = scanSchedule
 	if err := a.db.Gorm.Save(&lib).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -457,17 +503,22 @@ func (a *AdminHandler) UpdateLibrary(c *gin.Context) {
 		merged, _ = scanner.ConsolidateLibrary(a.db, lib.ID)
 	}
 	a.db.BumpLibraryRevision()
+	if a.monitor != nil {
+		a.monitor.Reload()
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"id":                  lib.ID,
-		"name":                lib.Name,
-		"sort_order":          lib.SortOrder,
-		"show_in_my_media":    lib.ShowInMyMedia,
-		"show_in_resume":      lib.ShowInResume,
-		"show_in_next_up":     lib.ShowInNextUp,
-		"show_in_latest":      lib.ShowInLatest,
-		"auto_merge_versions": lib.AutoMergeVersions,
-		"auto_group_series":   lib.AutoGroupSeries,
-		"consolidated":        merged,
+		"id":                      lib.ID,
+		"name":                    lib.Name,
+		"sort_order":              lib.SortOrder,
+		"show_in_my_media":        lib.ShowInMyMedia,
+		"show_in_resume":          lib.ShowInResume,
+		"show_in_next_up":         lib.ShowInNextUp,
+		"show_in_latest":          lib.ShowInLatest,
+		"auto_merge_versions":     lib.AutoMergeVersions,
+		"auto_group_series":       lib.AutoGroupSeries,
+		"enable_realtime_monitor": lib.EnableRealtimeMonitor,
+		"scan_schedule":           lib.ScanSchedule,
+		"consolidated":            merged,
 	})
 }
 
@@ -520,6 +571,9 @@ func (a *AdminHandler) DeleteLibrary(c *gin.Context) {
 		return
 	}
 	a.db.BumpLibraryRevision()
+	if a.monitor != nil {
+		a.monitor.Reload()
+	}
 	c.Status(http.StatusNoContent)
 }
 
@@ -935,7 +989,19 @@ func (a *AdminHandler) GetSettings(c *gin.Context) {
 	writeback := strings.EqualFold(a.db.GetSetting("emby_metadata_writeback", defWB), "true")
 	metaExists, metaWritable := imgpipe.CheckDirectoryWritable(metaDir)
 
-	c.JSON(http.StatusOK, gin.H{
+	monitorDelay := a.cfg.Scanner.LibraryMonitorDelay
+	if monitorDelay <= 0 {
+		monitorDelay = monitor.DefaultMonitorDelaySeconds
+	}
+	if a.monitor != nil {
+		monitorDelay = a.monitor.DelaySeconds()
+	}
+	scheduledHours := 12
+	if a.scheduler != nil {
+		scheduledHours = a.scheduler.Status().GlobalIntervalHours
+	}
+
+	resp := gin.H{
 		"server_name":             a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":               a.db.GetSetting("server_id", ""),
 		"database":                a.db.Dialect,
@@ -945,7 +1011,16 @@ func (a *AdminHandler) GetSettings(c *gin.Context) {
 		"emby_metadata_writeback": writeback,
 		"emby_metadata_exists":    metaExists,
 		"emby_metadata_writable":  metaWritable,
-	})
+		"library_monitor_delay":   monitorDelay,
+		"scheduled_refresh_hours": scheduledHours,
+	}
+	if a.monitor != nil {
+		resp["monitor"] = a.monitor.Status()
+	}
+	if a.scheduler != nil {
+		resp["scheduler"] = a.scheduler.Status()
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func (a *AdminHandler) UpdateSettings(c *gin.Context) {
@@ -953,10 +1028,28 @@ func (a *AdminHandler) UpdateSettings(c *gin.Context) {
 		ServerName            string  `json:"server_name"`
 		EmbyMetadataDir       *string `json:"emby_metadata_dir"`
 		EmbyMetadataWriteback *bool   `json:"emby_metadata_writeback"`
+		LibraryMonitorDelay   *int    `json:"library_monitor_delay"`
+		ScheduledRefreshHours *int    `json:"scheduled_refresh_hours"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+	if body.LibraryMonitorDelay != nil {
+		d := *body.LibraryMonitorDelay
+		if d < 1 || d > 3600 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "library_monitor_delay must be between 1 and 3600 seconds"})
+			return
+		}
+		_ = a.db.SetSetting(monitor.SettingLibraryMonitorDelay, strconv.Itoa(d), false)
+	}
+	if body.ScheduledRefreshHours != nil {
+		if a.scheduler != nil {
+			if err := a.scheduler.SetGlobalIntervalHours(*body.ScheduledRefreshHours); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
+		}
 	}
 	if strings.TrimSpace(body.ServerName) != "" {
 		_ = a.db.SetSetting("server_name", strings.TrimSpace(body.ServerName), false)

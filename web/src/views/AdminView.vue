@@ -88,6 +88,18 @@
               {{ dash.ffprobe_available ? '异步 ffprobe 兜底可用' : '纯静态零外部依赖' }}
             </n-tag>
           </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <span>自动刷新：</span>
+            <n-tag size="tiny" :type="dash.monitor?.running ? 'success' : 'default'">
+              {{ dash.monitor?.running ? `实时监控中（${dash.monitor?.watched_dirs ?? 0} 目录 · 防抖 ${dash.monitor?.delay_seconds ?? 60}s）` : '实时监控未启动' }}
+            </n-tag>
+            <n-tag size="tiny" :type="(dash.scheduler?.global_interval_hours ?? 0) > 0 ? 'info' : 'default'">
+              {{ (dash.scheduler?.global_interval_hours ?? 0) > 0 ? `全局定时扫描：每 ${dash.scheduler.global_interval_hours} 小时` : '全局定时扫描已关闭' }}
+            </n-tag>
+            <span v-if="dash.scheduler?.next_global_run_at" class="text-xs text-ink-muted">
+              下次计划：{{ formatTime(dash.scheduler.next_global_run_at) }}
+            </span>
+          </div>
           <div class="flex flex-wrap items-center gap-3 pt-1">
             <span>
               图片缩略图磁盘缓存：<strong class="text-ink">{{ dash.image_cache_files ?? 0 }}</strong> 个文件（{{ formatBytes(dash.image_cache_bytes || 0) }}）
@@ -134,6 +146,10 @@
                   <div class="font-semibold text-ink flex items-center flex-wrap gap-1.5">
                     <span>{{ lib.name }}</span>
                     <n-tag size="tiny" type="info">{{ lib.kind }}</n-tag>
+                    <n-tag v-if="lib.enable_realtime_monitor && lib.kind !== 'boxsets'" size="tiny" type="success">实时监控</n-tag>
+                    <n-tag v-if="lib.scan_schedule && lib.scan_schedule !== 'off' && lib.kind !== 'boxsets'" size="tiny" type="info">
+                      定时: {{ formatScheduleLabel(lib.scan_schedule) }}
+                    </n-tag>
                     <n-tag v-if="lib.auto_merge_versions && lib.kind !== 'boxsets'" size="tiny" type="default">多版本合并</n-tag>
                     <n-tag v-if="lib.auto_group_series && (lib.kind === 'tvshows' || lib.kind === 'mixed')" size="tiny" type="default">跨目录剧集合并</n-tag>
                     <n-tag v-if="lib.hidden" size="tiny" type="warning">隐藏</n-tag>
@@ -410,6 +426,24 @@
               目录可写时，将 TMDB 新获取的演员头像按 Emby 规范补写到 metadata/people（只补缺、绝不覆盖原文件）
             </n-checkbox>
           </n-form-item>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+            <n-form-item label="实时监控防抖延迟（秒，对照 Jellyfin 默认 60s）">
+              <n-input-number v-model:value="settingsForm.library_monitor_delay" :min="1" :max="3600" class="w-full" />
+            </n-form-item>
+            <n-form-item label="全局定时扫描间隔（小时，0 表示关闭，默认 12h）">
+              <n-input-number v-model:value="settingsForm.scheduled_refresh_hours" :min="0" :max="720" class="w-full" />
+            </n-form-item>
+          </div>
+          <div class="text-xs text-ink-muted mb-4 space-y-1">
+            <div>
+              文件变更后等待防抖延迟无新写入即自动触发局部增量刷新，避免大文件复制或下载未完成时重复扫描；同时兼容 Jellyfin/Emby 的
+              <code class="font-mono">/Library/Media/Updated</code> 与 <code class="font-mono">/ScheduledTasks</code> 接口。
+            </div>
+            <div v-if="settingsMonitorStatus">
+              当前状态：实时监听 {{ settingsMonitorStatus.watched_dirs ?? 0 }} 个目录
+              <span v-if="settingsSchedulerStatus?.next_global_run_at"> · 下次全局扫描：{{ formatTime(settingsSchedulerStatus.next_global_run_at) }}</span>
+            </div>
+          </div>
           <n-button type="primary" attr-type="submit">保存设置</n-button>
         </n-form>
       </n-card>
@@ -479,6 +513,20 @@
                 <span class="font-mono text-ink truncate" :title="p">{{ p }}</span>
                 <n-button size="tiny" type="error" quaternary @click="removeLibPath(idx)">移除</n-button>
               </div>
+            </div>
+          </div>
+        </n-form-item>
+        <n-form-item v-if="libForm.kind !== 'boxsets'" label="自动刷新（实时监控与定时扫描）">
+          <div class="w-full space-y-2.5">
+            <div>
+              <n-checkbox v-model:checked="libForm.enable_realtime_monitor">启用实时监控（EnableRealtimeMonitor）</n-checkbox>
+              <div class="text-[11px] text-ink-muted pl-6 mt-0.5">
+                监听媒体库目录变动，新影片入库、重命名或删除后在防抖延迟后自动局部增量刷新；支持 <code class="font-mono">.ignore</code> 忽略目录。
+              </div>
+            </div>
+            <div>
+              <div class="text-xs text-ink-secondary mb-1">单库独立定时扫描计划（可选，独立于全局 12 小时计划任务）</div>
+              <n-select v-model:value="libForm.scan_schedule" :options="scheduleOptions" />
             </div>
           </div>
         </n-form-item>
@@ -611,8 +659,12 @@ const settingsForm = reactive({
   server_name: '',
   emby_metadata_dir: '',
   emby_metadata_writeback: true,
+  library_monitor_delay: 60,
+  scheduled_refresh_hours: 12,
 })
 const settingsStatus = reactive({ exists: false, writable: false })
+const settingsMonitorStatus = ref<any>(null)
+const settingsSchedulerStatus = ref<any>(null)
 const showMetaDirPicker = ref(false)
 
 const tmdbStatus = ref<any>({})
@@ -652,7 +704,20 @@ const libForm = reactive({
   show_in_latest: true,
   auto_merge_versions: true,
   auto_group_series: true,
+  enable_realtime_monitor: true,
+  scan_schedule: '',
 })
+const scheduleOptions = [
+  { label: '关闭（仅靠实时监控 / 全局计划任务）', value: '' },
+  { label: '每 15 分钟', value: '15m' },
+  { label: '每 30 分钟', value: '30m' },
+  { label: '每 1 小时', value: '1h' },
+  { label: '每 6 小时', value: '6h' },
+  { label: '每 12 小时', value: '12h' },
+  { label: '每 24 小时', value: '24h' },
+  { label: '每天凌晨 03:00', value: 'daily:03:00' },
+  { label: '每天凌晨 04:00', value: 'daily:04:00' },
+]
 const kindOptions = [
   { label: '电影 (movies)', value: 'movies' },
   { label: '剧集 (tvshows)', value: 'tvshows' },
@@ -757,8 +822,15 @@ function formatTaskMessage(t: any): string {
   return msg
 }
 
+function formatScheduleLabel(val?: string): string {
+  if (!val) return ''
+  const hit = scheduleOptions.find((o) => o.value === val)
+  return hit ? hit.label : val
+}
+
 function taskTypeLabel(tp: string): string {
   if (tp === 'scan') return '媒体库扫描'
+  if (tp === 'scan_paths') return '局部增量刷新'
   if (tp === 'probe') return '媒体信息探测'
   if (tp === 'scrape') return 'TMDB 刮削'
   if (tp === 'migrate_emby') return '从旧 Emby 迁移'
@@ -831,8 +903,12 @@ async function loadSettingsTab() {
   settingsForm.server_name = s.server_name || ''
   settingsForm.emby_metadata_dir = s.emby_metadata_dir || ''
   settingsForm.emby_metadata_writeback = Boolean(s.emby_metadata_writeback)
+  settingsForm.library_monitor_delay = Number(s.library_monitor_delay ?? 60)
+  settingsForm.scheduled_refresh_hours = Number(s.scheduled_refresh_hours ?? 12)
   settingsStatus.exists = Boolean(s.emby_metadata_exists)
   settingsStatus.writable = Boolean(s.emby_metadata_writable)
+  settingsMonitorStatus.value = s.monitor || null
+  settingsSchedulerStatus.value = s.scheduler || null
 }
 
 async function ensureTabLoaded(tabKey: string, force = false) {
@@ -994,6 +1070,8 @@ function openCreateLibrary() {
   libForm.show_in_latest = true
   libForm.auto_merge_versions = true
   libForm.auto_group_series = true
+  libForm.enable_realtime_monitor = true
+  libForm.scan_schedule = ''
   showLibModal.value = true
 }
 
@@ -1009,6 +1087,8 @@ function openEditLibrary(lib: any) {
   libForm.show_in_latest = lib.show_in_latest !== false
   libForm.auto_merge_versions = lib.auto_merge_versions !== false
   libForm.auto_group_series = lib.auto_group_series !== false
+  libForm.enable_realtime_monitor = lib.enable_realtime_monitor !== false
+  libForm.scan_schedule = lib.scan_schedule || ''
   showLibModal.value = true
 }
 
@@ -1102,6 +1182,8 @@ async function saveLibrary() {
     show_in_latest: libForm.show_in_latest,
     auto_merge_versions: libForm.auto_merge_versions,
     auto_group_series: libForm.auto_group_series,
+    enable_realtime_monitor: libForm.enable_realtime_monitor,
+    scan_schedule: libForm.scan_schedule,
   }
   if (editingLibId.value) {
     const res = await apiFetch(`/api/admin/libraries/${editingLibId.value}`, { method: 'PUT', body: JSON.stringify(payload) })
@@ -1308,6 +1390,8 @@ async function saveSettings() {
       server_name: settingsForm.server_name,
       emby_metadata_dir: settingsForm.emby_metadata_dir,
       emby_metadata_writeback: settingsForm.emby_metadata_writeback,
+      library_monitor_delay: settingsForm.library_monitor_delay,
+      scheduled_refresh_hours: settingsForm.scheduled_refresh_hours,
     }),
   })
   auth.serverName = settingsForm.server_name

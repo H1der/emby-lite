@@ -377,13 +377,26 @@ type scanCandidate struct {
 func isIgnoredDirName(name string) bool {
 	return strings.HasPrefix(name, ".") ||
 		strings.EqualFold(name, "@eaDir") ||
+		strings.EqualFold(name, "eaDir") ||
+		strings.EqualFold(name, "#recycle") ||
+		strings.EqualFold(name, "@Recycle") ||
+		strings.EqualFold(name, "$RECYCLE.BIN") ||
+		strings.EqualFold(name, "System Volume Information") ||
+		strings.EqualFold(name, "lost+found") ||
 		strings.EqualFold(name, "extrafanart") ||
-		strings.EqualFold(name, "extrathumbs")
+		strings.EqualFold(name, "extrathumbs") ||
+		strings.HasSuffix(strings.ToLower(name), ".trickplay")
 }
 
 // walkRootConcurrent traverses root using a bounded worker pool, calling os.ReadDir at most ONCE
 // per directory and building a reusable dirSnapshot for NFOs, images, subtitles, and .actors/.
 func walkRootConcurrent(ctx context.Context, absRoot string, workers int) ([]scanCandidate, map[string]*dirSnapshot, error) {
+	return walkSubtreeConcurrent(ctx, absRoot, absRoot, workers)
+}
+
+// walkSubtreeConcurrent traverses startDir under libRoot (preserving cand.root = libRoot so TV
+// series/season hierarchy resolution stays identical to a full library scan).
+func walkSubtreeConcurrent(ctx context.Context, libRoot, startDir string, workers int) ([]scanCandidate, map[string]*dirSnapshot, error) {
 	if workers < 1 {
 		workers = 1
 	}
@@ -420,6 +433,13 @@ func walkRootConcurrent(ctx context.Context, absRoot string, workers int) ([]sca
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return
+		}
+
+		// Respect Jellyfin-style .ignore sentinel file: skip this directory and its subtree.
+		for _, e := range entries {
+			if !e.IsDir() && strings.EqualFold(e.Name(), ".ignore") {
+				return
+			}
 		}
 
 		snap := &dirSnapshot{
@@ -466,7 +486,7 @@ func walkRootConcurrent(ctx context.Context, absRoot string, workers int) ([]sca
 
 			if isVid {
 				localVideos = append(localVideos, scanCandidate{
-					root:  absRoot,
+					root:  libRoot,
 					path:  fullPath,
 					dir:   dir,
 					name:  name,
@@ -533,7 +553,7 @@ func walkRootConcurrent(ctx context.Context, absRoot string, workers int) ([]sca
 		}()
 	}
 
-	enqueue(absRoot)
+	enqueue(startDir)
 	wg.Wait()
 	close(dirCh)
 	workerWG.Wait()
