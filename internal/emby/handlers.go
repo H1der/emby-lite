@@ -740,10 +740,10 @@ func (h *Handler) GetItems(c *gin.Context) {
 		q = q.Where("(LOWER(items.sort_name) LIKE ? ESCAPE '\\' OR items.pinyin_initials LIKE ? ESCAPE '\\')", prefix, prefix)
 	}
 	if nameStartsWithOrGreater != "" {
-		q = q.Where(effectiveSortNameExpr+" >= ?", strings.ToLower(nameStartsWithOrGreater))
+		q = q.Where(sortNameExprFor(h.db.Dialect)+" >= ?", strings.ToLower(nameStartsWithOrGreater))
 	}
 	if nameLessThan != "" {
-		q = q.Where(effectiveSortNameExpr+" < ?", strings.ToLower(nameLessThan))
+		q = q.Where(sortNameExprFor(h.db.Dialect)+" < ?", strings.ToLower(nameLessThan))
 	}
 	if len(years) > 0 {
 		var yi []int
@@ -812,6 +812,7 @@ func (h *Handler) GetItems(c *gin.Context) {
 			Limit:        limit,
 			Mask:         mask,
 			HasMask:      true,
+			SkipNextUp:   strings.EqualFold(strings.TrimSpace(queryCI(c, "IncludeNextUp")), "false"),
 		})
 		if isFilmlyRequest(c, p) {
 			applyFilmlyResumeCompatibility(out)
@@ -909,7 +910,7 @@ func (h *Handler) GetItems(c *gin.Context) {
 			lowerTerm := strings.ToLower(searchTerm)
 			prefixTerm := escapeSQLLike(lowerTerm) + "%"
 			listQ = listQ.Order(gorm.Expr(
-				"CASE WHEN LOWER(items.name) = ? OR LOWER(items.original_name) = ? THEN 0 WHEN LOWER(items.name) LIKE ? ESCAPE '\\' OR LOWER(items.original_name) LIKE ? ESCAPE '\\' OR items.pinyin_initials = ? THEN 1 WHEN items.pinyin_initials LIKE ? ESCAPE '\\' THEN 2 ELSE 3 END ASC, "+effectiveSortNameExpr+" ASC, LOWER(items.sort_name) ASC, items.id ASC",
+				"CASE WHEN LOWER(items.name) = ? OR LOWER(items.original_name) = ? THEN 0 WHEN LOWER(items.name) LIKE ? ESCAPE '\\' OR LOWER(items.original_name) LIKE ? ESCAPE '\\' OR items.pinyin_initials = ? THEN 1 WHEN items.pinyin_initials LIKE ? ESCAPE '\\' THEN 2 ELSE 3 END ASC, "+sortNameExprFor(h.db.Dialect)+" ASC, items.id ASC",
 				lowerTerm, lowerTerm, prefixTerm, prefixTerm, lowerTerm, prefixTerm,
 			))
 		} else {
@@ -1171,6 +1172,8 @@ func (h *Handler) GetResume(c *gin.Context) {
 	includeTypesRaw := queryCI(c, "IncludeItemTypes")
 	excludeTypesRaw := queryCI(c, "ExcludeItemTypes")
 	mediaTypesRaw := queryCI(c, "MediaTypes")
+	includeNextUpRaw := queryCI(c, "IncludeNextUp")
+	skipNextUp := strings.EqualFold(strings.TrimSpace(includeNextUpRaw), "false")
 	mask := parseDTOFields(queryAllCI(c, "Fields"))
 	filmlyMode := isFilmlyRequest(c, p)
 
@@ -1178,7 +1181,7 @@ func (h *Handler) GetResume(c *gin.Context) {
 	if mask.MediaSources {
 		originSuffix = ":" + playback.PublicOrigin(c.Request, h.cfg.Server.PublicURL)
 	}
-	cacheKey := dtoCacheVersion + ":resume:" + h.db.GetLibraryRevision() + ":" + h.getUserDataRev(c.Request.Context(), p.User.ID) + ":" + p.User.ID + ":" + visibleIDsHash(visibleIDs) + ":" + parentID + ":" + strconv.Itoa(startIndex) + ":" + strconv.Itoa(limit) + ":" + includeTypesRaw + ":" + excludeTypesRaw + ":" + mediaTypesRaw + ":" + mask.cacheKey() + ":" + strconv.FormatBool(filmlyMode) + originSuffix
+	cacheKey := dtoCacheVersion + ":resume:" + h.db.GetLibraryRevision() + ":" + h.getUserDataRev(c.Request.Context(), p.User.ID) + ":" + p.User.ID + ":" + visibleIDsHash(visibleIDs) + ":" + parentID + ":" + strconv.Itoa(startIndex) + ":" + strconv.Itoa(limit) + ":" + includeTypesRaw + ":" + excludeTypesRaw + ":" + mediaTypesRaw + ":" + includeNextUpRaw + ":" + mask.cacheKey() + ":" + strconv.FormatBool(filmlyMode) + originSuffix
 	h.writeCachedJSON(c, cacheKey, hotCacheTTL, func() (any, error) {
 		out, total := h.buildResumeDTOsWithOpts(c.Request, p, visibleIDs, resumeQueryOpts{
 			ParentID:     parentID,
@@ -1189,6 +1192,7 @@ func (h *Handler) GetResume(c *gin.Context) {
 			Limit:        limit,
 			Mask:         mask,
 			HasMask:      true,
+			SkipNextUp:   skipNextUp,
 		})
 		if filmlyMode {
 			applyFilmlyResumeCompatibility(out)
@@ -3289,10 +3293,20 @@ func isDescendingOrder(raw string) bool {
 	return strings.EqualFold(v, "Descending") || strings.EqualFold(v, "Desc")
 }
 
-// effectiveSortNameExpr normalizes sort_name for case-insensitive A-Z sorting across both
-// SQLite and PostgreSQL, using pinyin_initials when sort_name starts with non-ASCII (CJK)
-// characters so Chinese titles sort in A-Z pinyin order alongside ASCII titles.
-const effectiveSortNameExpr = "CASE WHEN LOWER(items.sort_name) <= '~' THEN LOWER(items.sort_name) WHEN items.pinyin_initials <> '' THEN items.pinyin_initials ELSE LOWER(items.sort_name) END"
+// sortNameExpr matches Emby/Jellyfin's SortName ordering: a case-insensitive ordinal
+// comparison of the stored sort_name. Pinyin initials are only used for search matching,
+// never for ordering.
+const sortNameExpr = "LOWER(items.sort_name)"
+
+// sortNameExprFor pins SortName ordering to UTF-8 code point order on PostgreSQL.
+// Jellyfin compares SortName with StringComparison.OrdinalIgnoreCase, while PostgreSQL's
+// default text collation depends on the database locale and can reorder CJK/punctuation.
+func sortNameExprFor(dialect string) string {
+	if dialect == "postgres" {
+		return sortNameExpr + ` COLLATE "C"`
+	}
+	return sortNameExpr
+}
 
 type orderBuildOpts struct {
 	Dialect              string
@@ -3323,9 +3337,10 @@ func buildOrderClauseWithOpts(sortBy, sortOrder string, opts orderBuildOpts) str
 		return "ASC"
 	}
 	fields := splitCSV(sortBy)
+	sortExpr := sortNameExprFor(opts.Dialect)
 	if len(fields) == 0 {
 		dir := dirFor(0)
-		return effectiveSortNameExpr + " " + dir + ", LOWER(items.sort_name) " + dir + ", items.id ASC"
+		return sortExpr + " " + dir + ", items.id ASC"
 	}
 	premiereExpr := "CASE WHEN items.premiere_date <> '' THEN substr(items.premiere_date, 1, 10) WHEN items.year > 0 THEN printf('%04d-01-01', items.year) ELSE '' END"
 	if opts.Dialect == "postgres" {
@@ -3342,7 +3357,7 @@ func buildOrderClauseWithOpts(sortBy, sortOrder string, opts orderBuildOpts) str
 		case "isfolder":
 			clauses = append(clauses, "CASE WHEN items.is_folder THEN 1 ELSE 0 END "+dir)
 		case "sortname", "name", "default", "seriessortname":
-			clauses = append(clauses, effectiveSortNameExpr+" "+dir+", LOWER(items.sort_name) "+dir)
+			clauses = append(clauses, sortExpr+" "+dir)
 		case "productionyear":
 			clauses = append(clauses, "CASE WHEN items.year > 0 THEN 0 ELSE 1 END ASC, items.year "+dir)
 		case "datecreated", "latestadded":
@@ -3403,7 +3418,7 @@ func buildOrderClauseWithOpts(sortBy, sortOrder string, opts orderBuildOpts) str
 	}
 	if len(clauses) == 0 {
 		dir := dirFor(0)
-		return effectiveSortNameExpr + " " + dir + ", LOWER(items.sort_name) " + dir + ", items.id ASC"
+		return sortExpr + " " + dir + ", items.id ASC"
 	}
 	if !isRandom {
 		clauses = append(clauses, "items.id ASC")

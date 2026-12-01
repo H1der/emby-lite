@@ -11,7 +11,17 @@
       </div>
       <div class="space-y-3">
         <div class="h-6 w-32 rounded-lg skeleton-shimmer"></div>
-        <PosterSkeleton :count="12" />
+        <div class="glass-rail">
+          <div v-for="i in 6" :key="i" class="w-64 sm:w-72 lg:w-80 shrink-0 snap-start">
+            <div class="glass-card rounded-2xl p-1.5">
+              <div class="aspect-video rounded-xl skeleton-shimmer"></div>
+              <div class="px-1.5 pt-2.5 pb-1 space-y-1.5">
+                <div class="h-3.5 w-4/5 rounded-md skeleton-shimmer"></div>
+                <div class="h-2.5 w-1/2 rounded-md skeleton-shimmer"></div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </template>
 
@@ -189,8 +199,8 @@
         </div>
       </section>
 
-      <!-- Continue Watching Horizontal Glass Rail -->
-      <section v-if="resumeItems.length > 0" class="space-y-3">
+      <!-- Continue Watching (merged with Next Up) Horizontal Glass Rail -->
+      <section v-if="mergedResumeItems.length > 0" class="space-y-3">
         <div class="flex items-center justify-between">
           <h2 class="text-lg sm:text-xl font-bold text-ink tracking-tight">继续观看</h2>
           <div class="hidden sm:flex items-center gap-1.5">
@@ -199,24 +209,12 @@
           </div>
         </div>
         <div ref="resumeRailRef" class="glass-rail">
-          <div v-for="item in resumeItems" :key="item.Id" class="w-36 sm:w-44 lg:w-48 shrink-0 snap-start">
-            <PosterCard :item="item" />
-          </div>
-        </div>
-      </section>
-
-      <!-- Next Up Horizontal Glass Rail -->
-      <section v-if="nextUpItems.length > 0" class="space-y-3">
-        <div class="flex items-center justify-between">
-          <h2 class="text-lg sm:text-xl font-bold text-ink tracking-tight">接下来观看</h2>
-          <div class="hidden sm:flex items-center gap-1.5">
-            <button type="button" class="rail-arrow" @click="scrollRail(nextUpRailRef, -420)">‹</button>
-            <button type="button" class="rail-arrow" @click="scrollRail(nextUpRailRef, 420)">›</button>
-          </div>
-        </div>
-        <div ref="nextUpRailRef" class="glass-rail">
-          <div v-for="item in nextUpItems" :key="item.Id" class="w-36 sm:w-44 lg:w-48 shrink-0 snap-start">
-            <PosterCard :item="item" />
+          <div
+            v-for="item in mergedResumeItems"
+            :key="item.Id"
+            class="w-64 sm:w-72 lg:w-80 shrink-0 snap-start"
+          >
+            <WideCard :item="item" />
           </div>
         </div>
       </section>
@@ -253,7 +251,7 @@ import { NButton } from 'naive-ui'
 import { apiFetchCached, getCachedData, itemImageUrl } from '../api/client'
 import { useAuthStore } from '../stores/auth'
 import PosterCard from '../components/PosterCard.vue'
-import PosterSkeleton from '../components/PosterSkeleton.vue'
+import WideCard from '../components/WideCard.vue'
 import HomeScreenSettingsModal from '../components/HomeScreenSettingsModal.vue'
 
 interface WebHomePayload {
@@ -282,7 +280,14 @@ const heroPaused = ref(false)
 let heroTimer: number | undefined
 
 const resumeRailRef = ref<HTMLElement | null>(null)
-const nextUpRailRef = ref<HTMLElement | null>(null)
+
+// Emby folds NextUp episodes into Continue Watching instead of rendering a
+// second rail, and the backend already returns that merged list. Older cached
+// payloads may still only carry `next_up`, so fall back to it when empty.
+const mergedResumeItems = computed(() => {
+  if (resumeItems.value.length > 0) return resumeItems.value
+  return nextUpItems.value
+})
 
 const currentHero = computed(() => featured.value[heroIndex.value] || null)
 

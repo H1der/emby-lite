@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"emby-lite/internal/config"
 	"emby-lite/internal/database"
@@ -63,6 +64,10 @@ func TestEmbyFullConfigLibrariesItemsUsersAndWatchMigration(t *testing.T) {
 	_ = lDB.Exec(`INSERT INTO MediaItems VALUES (200, 2, 2, NULL, NULL, 2001, 6, '人生切割术', 'Severance', '记忆分割', 2022, '2022-02-18', 8.7, 0, 0, 0, '/old-nas/TV/Severance', 'Tmdb=95396', '悬疑')`).Error
 	_ = lDB.Exec(`INSERT INTO MediaItems VALUES (201, 200, 2, 200, NULL, 2002, 7, '第 1 季', '', '', 2022, '', 0, 0, 1, 0, '/old-nas/TV/Severance/Season 01', '', '')`).Error
 	_ = lDB.Exec(`INSERT INTO MediaItems VALUES (202, 201, 2, 200, 201, 2003, 8, '好消息', '', '首集简介', 2022, '2022-02-18', 8.5, 34000000000, 1, 1, '/old-nas/TV/Severance/Season 01/S01E01.mkv', '', '')`).Error
+	// Newer Emby schemas store the item creation/modification timestamps; the migration must preserve them.
+	_ = lDB.Exec(`ALTER TABLE MediaItems ADD COLUMN DateCreated INTEGER`).Error
+	_ = lDB.Exec(`ALTER TABLE MediaItems ADD COLUMN DateModified INTEGER`).Error
+	_ = lDB.Exec(`UPDATE MediaItems SET DateCreated = 1600000000, DateModified = 1600000100 WHERE Id = 100`).Error
 	// Watch record for bob on Movie
 	_ = lDB.Exec(`INSERT INTO UserDatas VALUES ('emby-u1', 1001, 1, 0, 3, 1)`).Error
 	sqlL, _ := lDB.DB()
@@ -128,6 +133,12 @@ func TestEmbyFullConfigLibrariesItemsUsersAndWatchMigration(t *testing.T) {
 	}
 	if movie.LibraryID != movieLib.ID || movie.Year != 2014 || !strings.Contains(movie.ProviderIDsJSON, "157336") {
 		t.Fatalf("unexpected migrated movie: %+v", movie)
+	}
+	if want := time.Unix(1600000000, 0).UTC(); !movie.AddedAt.Equal(want) {
+		t.Fatalf("movie AddedAt must come from Emby DateCreated: got %v want %v", movie.AddedAt, want)
+	}
+	if want := time.Unix(1600000100, 0).UTC(); !movie.UpdatedAt.Equal(want) {
+		t.Fatalf("movie UpdatedAt must come from Emby DateModified: got %v want %v", movie.UpdatedAt, want)
 	}
 	var src model.MediaSource
 	if err := db.Gorm.Where("item_id = ?", movie.ID).First(&src).Error; err != nil {

@@ -407,10 +407,10 @@ func TestEmby410AndYambyCompatibility(t *testing.T) {
 		t.Fatalf("GetItemDetail with MediaSourceId failed: %d %s", rec.Code, rec.Body.String())
 	}
 	var detailSelected struct {
-		Width            int    `json:"Width"`
-		Height           int    `json:"Height"`
-		HasSubtitles     bool   `json:"HasSubtitles"`
-		MediaSourceCount int    `json:"MediaSourceCount"`
+		Width            int  `json:"Width"`
+		Height           int  `json:"Height"`
+		HasSubtitles     bool `json:"HasSubtitles"`
+		MediaSourceCount int  `json:"MediaSourceCount"`
 		MediaSources     []struct {
 			ID string `json:"Id"`
 		} `json:"MediaSources"`
@@ -714,7 +714,7 @@ func TestEmbyRestAPISchemaAlignment(t *testing.T) {
 		Items []struct {
 			ID       string `json:"Id"`
 			UserData struct {
-				UnplayedItemCount *int `json:"UnplayedItemCount"`
+				UnplayedItemCount *int   `json:"UnplayedItemCount"`
 				ItemID            string `json:"ItemId"`
 			} `json:"UserData"`
 		} `json:"Items"`
@@ -941,6 +941,18 @@ func TestDailyUseFixesSimilarPathRandomAndYambySearchSort(t *testing.T) {
 		t.Fatalf("DateLastContentAdded DESC expected s2 first, got %+v", latestContent.Items)
 	}
 
+	// 2b. Default (no SortBy) folder listing must follow SortName, not pinyin initials.
+	rec = doJSON(t, h, http.MethodGet, "/emby/Users/"+uid+"/Items?ParentId="+sea1.ID, tok, nil)
+	var seasonOrder struct {
+		Items []struct {
+			ID string `json:"Id"`
+		} `json:"Items"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &seasonOrder)
+	if len(seasonOrder.Items) != 2 || seasonOrder.Items[0].ID != ep1.ID || seasonOrder.Items[1].ID != ep2.ID {
+		t.Fatalf("default folder order must follow SortName, got %+v", seasonOrder.Items)
+	}
+
 	// 3. Seed 12 movies for Random shuffle + Yamby search & sort tests.
 	movies := []model.Item{
 		{ID: "mv-a", LibraryID: mvLibID, ParentID: mvLibID, Type: "Movie", Name: "阿凡达", OriginalName: "Avatar", SortName: "阿凡达", PinyinInitials: "afdavatar", Year: 2009, PremiereDate: "2009-12-18", CommunityRating: 8.8, StudiosJSON: `["20th Century Fox"]`, ScanKey: "df:mva", RandomKey: "a01", AddedAt: now.Add(-12 * time.Hour), CreatedAt: now, UpdatedAt: now},
@@ -1030,7 +1042,9 @@ func TestDailyUseFixesSimilarPathRandomAndYambySearchSort(t *testing.T) {
 		t.Fatalf("GET /Studios?SearchTerm did not filter: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 4b. Yamby sorting: Chinese SortName pinyin order (阿凡达 < 哈利 < 沙丘 < 星际穿越), NameStartsWithOrGreater=S excludes 阿凡达,
+	// 4b. Yamby sorting: SortName uses Emby's ordinal (UTF-8 code point) order, not pinyin initials
+	// (哈利 < 星际穿越 < 沙丘 < 阿凡达). NameStartsWithOrGreater compares against SortName like Emby, so CJK
+	// titles all sort after the ASCII prefix "S".
 	// PremiereDate/CommunityRating ASC put missing/0 values LAST, PlayCount DESC works, repeated SortBy params work.
 	rec = doJSON(t, h, http.MethodGet, "/emby/Users/"+uid+"/Items?ParentId="+mvLibID+"&Ids=mv-a,mv-h,mv-s,mv-x&SortBy=SortName&SortOrder=Ascending", tok, nil)
 	var nameOrder struct {
@@ -1039,7 +1053,7 @@ func TestDailyUseFixesSimilarPathRandomAndYambySearchSort(t *testing.T) {
 		} `json:"Items"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &nameOrder)
-	wantNameIDs := []string{"mv-a", "mv-h", "mv-s", "mv-x"}
+	wantNameIDs := []string{"mv-h", "mv-x", "mv-s", "mv-a"}
 	if len(nameOrder.Items) != 4 {
 		t.Fatalf("expected 4 movies, got %+v", nameOrder.Items)
 	}
@@ -1050,8 +1064,8 @@ func TestDailyUseFixesSimilarPathRandomAndYambySearchSort(t *testing.T) {
 	}
 
 	rec = doJSON(t, h, http.MethodGet, "/emby/Users/"+uid+"/Items?ParentId="+mvLibID+"&Ids=mv-a,mv-h,mv-s,mv-x&NameStartsWithOrGreater=S", tok, nil)
-	if strings.Contains(rec.Body.String(), `"mv-a"`) || !strings.Contains(rec.Body.String(), `"mv-s"`) || !strings.Contains(rec.Body.String(), `"mv-x"`) {
-		t.Fatalf("NameStartsWithOrGreater=S wrong filter for Chinese items: %s", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), `"mv-a"`) || !strings.Contains(rec.Body.String(), `"mv-h"`) || !strings.Contains(rec.Body.String(), `"mv-s"`) || !strings.Contains(rec.Body.String(), `"mv-x"`) {
+		t.Fatalf("NameStartsWithOrGreater=S should include all CJK SortNames (they compare after ASCII): %s", rec.Body.String())
 	}
 
 	rec = doJSON(t, h, http.MethodGet, "/emby/Users/"+uid+"/Items?ParentId="+mvLibID+"&Ids=mv-a,mv-h,mv-s,mv-x&SortBy=CommunityRating&SortOrder=Ascending", tok, nil)

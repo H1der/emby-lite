@@ -1817,6 +1817,22 @@ func (s *Service) ensureSeasonTx(tx *gorm.DB, lib *model.Library, series *model.
 	return &season, nil
 }
 
+// rescanAddedAt returns the AddedAt value for an existing item. A normal
+// rescan keeps the original AddedAt so re-scanning never rewrites dates. If
+// the underlying video file actually changed (size or mtime differs from the
+// stored media source), AddedAt is refreshed to the file's current mtime,
+// matching the value used when a new item is first indexed.
+func rescanAddedAt(tx *gorm.DB, itemID string, cand scanCandidate, current time.Time) time.Time {
+	var src model.MediaSource
+	if err := tx.Where("item_id = ? AND path = ?", itemID, TruncateRunes(cand.path, 1024)).First(&src).Error; err != nil {
+		return current
+	}
+	if src.FileMtime > 0 && (src.FileMtime != cand.mtime || src.FileSize != cand.size) {
+		return time.Unix(cand.mtime, 0).UTC()
+	}
+	return current
+}
+
 func (s *Service) writeMovieTx(tx *gorm.DB, lib *model.Library, p *preparedIngest, runID string, personCache map[string]string) (string, bool, error) {
 	scanKey := fmt.Sprintf("movie:%s:%s", lib.ID, filepath.Clean(p.cand.path))
 	itemID := StableID("item", scanKey)
@@ -1852,7 +1868,7 @@ func (s *Service) writeMovieTx(tx *gorm.DB, lib *model.Library, p *preparedInges
 	}
 	if !added {
 		item.ID = existing.ID
-		item.AddedAt = existing.AddedAt
+		item.AddedAt = rescanAddedAt(tx, existing.ID, p.cand, existing.AddedAt)
 		item.CreatedAt = existing.CreatedAt
 		item.RandomKey = existing.RandomKey
 		s.applyLockedFieldsTx(tx, &item, &existing)
@@ -1927,7 +1943,7 @@ func (s *Service) writeEpisodeTx(tx *gorm.DB, lib *model.Library, seriesItem, se
 	}
 	if !added {
 		epItem.ID = existing.ID
-		epItem.AddedAt = existing.AddedAt
+		epItem.AddedAt = rescanAddedAt(tx, existing.ID, p.cand, existing.AddedAt)
 		epItem.CreatedAt = existing.CreatedAt
 		epItem.RandomKey = existing.RandomKey
 	} else {

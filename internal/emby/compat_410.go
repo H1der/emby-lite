@@ -120,7 +120,7 @@ func (h *Handler) GetSectionItems(c *gin.Context) {
 		var total int64
 		_ = q.Count(&total).Error
 		var rows []model.Item
-		_ = q.Order("items.sort_name ASC, items.id ASC").Offset(startIndex).Limit(limit).Find(&rows).Error
+		_ = q.Order(sortNameExprFor(h.db.Dialect) + " ASC, items.id ASC").Offset(startIndex).Limit(limit).Find(&rows).Error
 		out := h.itemsToDTOsWithMask(c.Request, p, rows, parseDTOFields(queryAllCI(c, "Fields")))
 		c.JSON(http.StatusOK, gin.H{"Items": out, "TotalRecordCount": total, "StartIndex": startIndex})
 	default:
@@ -259,7 +259,7 @@ func (h *Handler) SearchHints(c *gin.Context) {
 	prefixTerm := escapeSQLLike(lowerTerm) + "%"
 	var rows []model.Item
 	_ = q.Order(gorm.Expr(
-		"CASE WHEN LOWER(items.name) = ? OR LOWER(items.original_name) = ? THEN 0 WHEN LOWER(items.name) LIKE ? ESCAPE '\\' OR LOWER(items.original_name) LIKE ? ESCAPE '\\' OR items.pinyin_initials = ? THEN 1 WHEN items.pinyin_initials LIKE ? ESCAPE '\\' THEN 2 ELSE 3 END ASC, "+effectiveSortNameExpr+" ASC, LOWER(items.sort_name) ASC, items.id ASC",
+		"CASE WHEN LOWER(items.name) = ? OR LOWER(items.original_name) = ? THEN 0 WHEN LOWER(items.name) LIKE ? ESCAPE '\\' OR LOWER(items.original_name) LIKE ? ESCAPE '\\' OR items.pinyin_initials = ? THEN 1 WHEN items.pinyin_initials LIKE ? ESCAPE '\\' THEN 2 ELSE 3 END ASC, "+sortNameExprFor(h.db.Dialect)+" ASC, items.id ASC",
 		lowerTerm, lowerTerm, prefixTerm, prefixTerm, lowerTerm, prefixTerm,
 	)).Offset(startIndex).Limit(limit).Find(&rows).Error
 	dtos := h.itemsToDTOs(c.Request, p, rows, false)
@@ -456,8 +456,8 @@ func (h *Handler) EmptyItemsResult(c *gin.Context) {
 func (h *Handler) GetThemeMedia(c *gin.Context) {
 	empty := gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0, "OwnerId": c.Param("itemId")}
 	c.JSON(http.StatusOK, gin.H{
-		"ThemeVideosResult": empty,
-		"ThemeSongsResult":  empty,
+		"ThemeVideosResult":     empty,
+		"ThemeSongsResult":      empty,
 		"SoundtrackSongsResult": empty,
 	})
 }

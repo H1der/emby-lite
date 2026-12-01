@@ -165,6 +165,9 @@ type embyItemRow struct {
 	CriticRating      float64
 	ProductionPlaces  []string
 	RemoteTrailers    []string
+	DateCreated       int64
+	DateModified      int64
+	DateLastSaved     int64
 }
 
 type embyUserRow struct {
@@ -625,6 +628,10 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 					if sortName == "" {
 						sortName = scanner.BuildSortName(it.Name)
 					}
+					boxAddedAt := now
+					if it.DateCreated > 0 {
+						boxAddedAt = time.Unix(it.DateCreated, 0).UTC()
+					}
 					rec := model.Item{
 						ID:              bsID,
 						LibraryID:       libID,
@@ -637,7 +644,7 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 						IsFolder:        true,
 						ScanKey:         scanKey,
 						RandomKey:       scanner.StableID("rnd", scanKey)[:12],
-						AddedAt:         now,
+						AddedAt:         boxAddedAt,
 						CreatedAt:       now,
 					}
 					bs := model.BoxSet{
@@ -761,7 +768,16 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 				}
 				pidsJSON, _ := json.Marshal(it.ProviderIDs)
 				studiosJSON, _ := json.Marshal(it.Studios)
-
+				addedAt := now
+				if it.DateCreated > 0 {
+					addedAt = time.Unix(it.DateCreated, 0).UTC()
+				}
+				modifiedAt := addedAt
+				if it.DateModified > 0 {
+					modifiedAt = time.Unix(it.DateModified, 0).UTC()
+				} else if it.DateLastSaved > 0 {
+					modifiedAt = time.Unix(it.DateLastSaved, 0).UTC()
+				}
 				seasonNum := it.ParentIndexNumber
 				episodeNum := it.IndexNumber
 				if wantType == "Season" {
@@ -800,8 +816,9 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 					DirPath:                 dirPath,
 					ScanKey:                 scanKey,
 					RandomKey:               scanner.StableID("rnd", scanKey)[:12],
-					AddedAt:                 now,
+					AddedAt:                 addedAt,
 					CreatedAt:               now,
+					UpdatedAt:               modifiedAt,
 				}
 				row := itemBatchRow{item: rec, existed: existingItem}
 
@@ -1397,6 +1414,15 @@ func tableColumns(sqlDB *sql.DB, table string) map[string]bool {
 	return cols
 }
 
+// parseEmbyUnixSeconds accepts Unix seconds, .NET ticks, or ISO text as stored by
+// different Emby schemas and returns Unix seconds (0 when absent).
+func parseEmbyUnixSeconds(raw string) int64 {
+	if t := parseEmbyTimestamp(raw); t != nil {
+		return t.Unix()
+	}
+	return 0
+}
+
 func readEmbyLibraryItems(sqlDB *sql.DB, mappings []PathMapping) ([]embyLibraryDef, []embyItemRow, []string) {
 	table := ""
 	cols := tableColumns(sqlDB, "MediaItems")
@@ -1426,6 +1452,12 @@ func readEmbyLibraryItems(sqlDB *sql.DB, mappings []PathMapping) ([]embyLibraryD
 			return "COALESCE(" + name + ", 0)"
 		}
 		return "0"
+	}
+	colOrText := func(name string) string {
+		if cols[strings.ToLower(name)] {
+			return "COALESCE(CAST(" + name + " AS TEXT), '0')"
+		}
+		return "'0'"
 	}
 
 	idCol := "Id"
@@ -1484,7 +1516,7 @@ func readEmbyLibraryItems(sqlDB *sql.DB, mappings []PathMapping) ([]embyLibraryD
 	q := fmt.Sprintf(`SELECT
 		%s, %s, %s, %s, %s, %s, %s,
 		%s, %s, %s, %s, %s, %s, %s,
-		%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+		%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
 		FROM %s`,
 		colOrEmpty(idCol), colOrEmpty("ParentId"), colOrEmpty("TopParentId"),
 		colOrEmpty("SeriesId"), colOrEmpty("SeasonId"), colOrEmpty(udKeyCol), colOrEmpty("type"),
@@ -1495,6 +1527,7 @@ func readEmbyLibraryItems(sqlDB *sql.DB, mappings []PathMapping) ([]embyLibraryD
 		colOrEmpty("ProviderIds"), colOrEmpty("Genres"), colOrEmpty("Studios"),
 		colOrEmpty("Status"), colOrZero("DisplayOrder"), colOrEmpty("CustomRating"),
 		colOrZero("CriticRating"), colOrEmpty("ProductionLocations"), colOrEmpty("RemoteTrailers"),
+		colOrText("DateCreated"), colOrText("DateModified"), colOrText("DateLastSaved"),
 		table,
 	)
 
@@ -1514,6 +1547,7 @@ func readEmbyLibraryItems(sqlDB *sql.DB, mappings []PathMapping) ([]embyLibraryD
 		var status, customRating, productionPlaces, remoteTrailers string
 		var year, idxNum, parentIdxNum, displayOrder int
 		var runtimeTicks int64
+		var dateCreatedRaw, dateModifiedRaw, dateLastSavedRaw string
 		var rating, criticRating float64
 
 		if err := rows.Scan(
@@ -1522,9 +1556,14 @@ func readEmbyLibraryItems(sqlDB *sql.DB, mappings []PathMapping) ([]embyLibraryD
 			&rating, &officialRating, &runtimeTicks, &idxNum, &parentIdxNum, &rawPath,
 			&rawPids, &rawGenres, &rawStudios,
 			&status, &displayOrder, &customRating, &criticRating, &productionPlaces, &remoteTrailers,
+			&dateCreatedRaw, &dateModifiedRaw, &dateLastSavedRaw,
 		); err != nil {
 			continue
 		}
+
+		dateCreated := parseEmbyUnixSeconds(dateCreatedRaw)
+		dateModified := parseEmbyUnixSeconds(dateModifiedRaw)
+		dateLastSaved := parseEmbyUnixSeconds(dateLastSavedRaw)
 
 		mappedPath := applyPathMappings(rawPath, mappings)
 		kind := classifyEmbyType(rawType, enumKind)
@@ -1614,6 +1653,9 @@ func readEmbyLibraryItems(sqlDB *sql.DB, mappings []PathMapping) ([]embyLibraryD
 			CriticRating:      criticRating,
 			ProductionPlaces:  splitPipe(productionPlaces),
 			RemoteTrailers:    splitPipe(remoteTrailers),
+			DateCreated:       dateCreated,
+			DateModified:      dateModified,
+			DateLastSaved:     dateLastSaved,
 			Tags:              extras.tags[id],
 			Images:            extras.images[id],
 			Chapters:          extras.chapters[id],

@@ -139,7 +139,7 @@
                     <n-tag v-if="lib.hidden" size="tiny" type="warning">隐藏</n-tag>
                     <n-tag v-if="lib.show_in_my_media === false" size="tiny" type="warning">不显示:我的媒体库</n-tag>
                     <n-tag v-if="lib.show_in_resume === false" size="tiny" type="warning">不显示:继续观看</n-tag>
-                    <n-tag v-if="lib.show_in_next_up === false" size="tiny" type="warning">不显示:正在观看</n-tag>
+                    <n-tag v-if="lib.show_in_next_up === false" size="tiny" type="warning">不显示:接下来观看</n-tag>
                     <n-tag v-if="lib.show_in_latest === false" size="tiny" type="warning">不显示:最近添加</n-tag>
                     <n-tag v-if="lib.scanning" size="tiny" type="success">扫描中</n-tag>
                   </div>
@@ -503,7 +503,7 @@
             <div class="grid grid-cols-2 gap-2">
               <n-checkbox v-model:checked="libForm.show_in_my_media">在「我的媒体库」中展示</n-checkbox>
               <n-checkbox v-model:checked="libForm.show_in_resume">在「继续观看」中展示</n-checkbox>
-              <n-checkbox v-model:checked="libForm.show_in_next_up">在「正在观看」中展示</n-checkbox>
+              <n-checkbox v-model:checked="libForm.show_in_next_up">在「接下来观看」中展示</n-checkbox>
               <n-checkbox v-model:checked="libForm.show_in_latest">在「最近添加」中展示</n-checkbox>
             </div>
             <div class="text-[11px] text-ink-muted">

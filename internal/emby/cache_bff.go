@@ -225,6 +225,10 @@ type resumeQueryOpts struct {
 	Detail       bool
 	Mask         dtoFieldMask
 	HasMask      bool
+	// SkipNextUp keeps the legacy behavior for callers that explicitly want
+	// only in-progress rows (e.g. the WebHome endpoint, which renders a
+	// separate Next Up rail).
+	SkipNextUp bool
 }
 
 func (h *Handler) buildResumeDTOs(r *http.Request, p *auth.Principal, visibleIDs []string, limit int) []map[string]any {
@@ -254,6 +258,9 @@ func (h *Handler) buildResumeDTOsWithOpts(r *http.Request, p *auth.Principal, vi
 		if len(effectiveIDs) == 0 {
 			return []map[string]any{}, 0
 		}
+	}
+	if !opts.SkipNextUp {
+		return h.buildResumeDTOsMerged(r, p, effectiveIDs, opts)
 	}
 	base := h.db.Read().Table("items").
 		Joins("JOIN user_data ON user_data.item_id = items.id").
@@ -523,7 +530,10 @@ func (h *Handler) WebHome(c *gin.Context) {
 		if err != nil {
 			return nil, err
 		}
-		resume := h.buildResumeDTOs(c.Request, p, visibleIDs, 12)
+		// Continue Watching mirrors Emby: a single rail that folds NextUp episodes
+		// in after the last played episode of each series. The separate next_up
+		// list is kept for clients that still render two rails (Yamby et al).
+		resume, _ := h.buildResumeDTOsWithOpts(c.Request, p, visibleIDs, resumeQueryOpts{Limit: 16})
 		nextUp := h.buildNextUpDTOs(c.Request, p, visibleIDs, 12)
 		latest := h.buildLatestDTOs(c.Request, p, visibleIDs, "", 24)
 		counts := h.buildCounts(visibleIDs)
