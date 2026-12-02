@@ -117,7 +117,7 @@ emby-lite/
 | **媒体库与虚拟库** | `libraries` | `id`, `name`, `kind`（movies/tvshows/mixed/boxsets）, `paths_json`（支持多根路径）, `hidden`, `auto_merge_versions`（多版本自动合并）, `auto_group_series`（跨目录剧集自动合并，对应 Emby `EnableAutomaticSeriesGrouping`）, `sort_order`, `scan_schedule`, `cover_revision`, `status`, `last_scanned_at` |
 | | `virtual_libraries` | `id`, `name`, `rule_json`（按类型/标签/库组合/最近添加等动态规则）, `sort_order`, `enabled`, `cover_revision` |
 | | `library_covers` | `library_id`, `kind`（custom/collage）, `mime`, `data`, `revision`, `source_hash` |
-| **媒体条目与源** | `items` | `id`, `library_id`, `parent_id`, `series_id`, `season_id`, `type`（Movie/Series/Season/Episode/Folder）, `name`, `original_name`, `sort_name`, `pinyin_initials`, `overview`, `year`, `premiere_date`, `season_num`, `episode_num`, `community_rating`, `official_rating`, `runtime_ticks`, `provider_ids_json`, `added_at`, `random_key`, `soft_deleted_at` |
+| **媒体条目与源** | `items` | `id`, `library_id`, `parent_id`, `series_id`, `season_id`, `type`（Movie/Series/Season/Episode/Folder）, `name`, `original_name`, `sort_name`, `pinyin_initials`, `overview`, `year`, `premiere_date`, `season_num`, `episode_num`, `community_rating`, `official_rating`, `runtime_ticks`, `provider_ids_json`, `dir_path`（`Folder` 的目录路径，也是子树前缀匹配依据）, `scan_key`（`folder:<库ID>:<目录>` 与 `movie:`/`episode:`/`series:`/`season:` 前缀区分来源）, `added_at`, `random_key`, `soft_deleted_at` |
 | | `media_sources` | `id`, `item_id`, `source_type`（local/strm）, `path`, `strm_url`, `file_size`, `file_mtime`, `fingerprint`（移动识别）, `version_label`（支持同电影多版本如 4K/1080p）, `container`, `video_codec`, `hdr_type`, `probe_json`（音轨/内封字幕/码率）, `probed_at` |
 | | `media_subtitles` | `id`, `media_source_id`, `item_id`, `stream_index`, `is_external`, `path`, `language`, `title`, `codec`（srt/ass/ssa/vtt）, `is_default`, `is_forced` |
 | **元数据与人工干预** | `item_genres` / `item_tags` | 规范化多对多关联，支撑 Emby `/Genres`、`/Tags`、`/Items/Filters2` 高效筛选 |
@@ -194,7 +194,7 @@ emby-lite/
 | 模块 | 核心路由（均支持 `/` 与 `/emby` 前缀） | 关键语义 |
 | --- | --- | --- |
 | **系统与认证** | `GET /health`、`GET /System/Ping`、`GET /System/Info/Public`、`GET /System/Info`、`GET /System/Endpoint`、`GET /Users/Public`、`POST /Users/AuthenticateByName`、`GET /Users/Me`、`GET /Users/:userId`、`POST /Sessions/Logout` | 兼容 JSON 与 Form 登录；`/Users/Public` 返回空数组防枚举；返回稳定 `ServerId` 与协议版本 `4.8.x` |
-| **库与浏览** | `GET /Users/:userId/Views`、`GET /Library/MediaFolders`、`GET /Library/VirtualFolders[/Query]`、`GET /Library/SelectableMediaFolders`、`GET /Users/:userId/Items/Root`、`GET [/Users/:userId]/Items`、`GET /Items/:itemId/Children`、`GET [/Users/:userId]/Items/:itemId`、`GET [/Users/:userId]/Items/Latest`、`GET [/Users/:userId]/Items/Resume` | 支持 `ParentId`、`Recursive`、`Ids`、`SearchTerm`、`NameStartsWith`、`IncludeItemTypes`、`SortBy/SortOrder`、`Filters`、`Genres/Tags/Years/PersonIds`、`StartIndex/Limit`、签名 `Cursor` 分页与 `Fields` 按需裁剪 |
+| **库与浏览** | `GET /Users/:userId/Views`、`GET /Library/MediaFolders`、`GET /Library/VirtualFolders[/Query]`、`GET /Library/SelectableMediaFolders`、`GET /Users/:userId/Items/Root`、`GET [/Users/:userId]/Items`、`GET /Items/:itemId/Children`、`GET [/Users/:userId]/Items/:itemId`、`GET [/Users/:userId]/Items/Latest`、`GET [/Users/:userId]/Items/Resume` | 支持 `ParentId`、`Recursive`、`Ids`、`SearchTerm`、`NameStartsWith`、`IncludeItemTypes`、`SortBy/SortOrder`、`Filters`、`Genres/Tags/Years/PersonIds`、`StartIndex/Limit`、签名 `Cursor` 分页与 `Fields` 按需裁剪；`ParentId` 指向 `Folder` 时按目录作用域返回其直接子项（`Recursive`/`SearchTerm` 走 `dir_path` 前缀覆盖整棵子树），`IncludeItemTypes=Video` 展开为 `Movie,Episode`，`/Items/Filters?ParentId=<文件夹>` 的筛选项也按该目录作用域统计 |
 | **剧集与发现** | `GET /Shows/:seriesId/Seasons`、`GET /Shows/:seriesId/Episodes`、`GET /Shows/NextUp`、`GET /Items/:itemId/Similar`、`GET /Movies/Recommendations`、`GET /Items/Counts`、`GET /Persons[/:id]`、`GET /Genres[/:id]`、`GET /Tags[/:id]`、`GET /Items/Filters[2]`、`GET /DisplayPreferences/:id` | 正确按季/集号排序；单集标题遵循 NFO → TMDB zh-CN → 已有名称优先级 |
 | **图片与字幕** | `GET/HEAD /Items/:itemId/Images/:type[/:index]`、`GET/HEAD /Persons/:id/Images/:type`、`GET/HEAD /Genres/:id/Images/:type`、`GET/HEAD /Users/:userId/Images/Primary`、`GET/HEAD /Videos/:itemId/:sourceId/Subtitles/:index/Stream.:ext` | 服务端签名 `tag` 作为受限图片凭据（仍校验当前权限）；支持 `maxWidth`/`maxHeight` 与 `ETag/304`；外挂字幕原样输出 `srt/ass/ssa/vtt` |
 | **播放与下载** | `GET/POST /Items/:itemId/PlaybackInfo`、`GET/HEAD /Videos/:itemId/stream[.:ext]`、`GET/HEAD /Videos/:itemId/original[.:ext]`、`GET/HEAD /Items/:itemId/Download` | `SupportsDirectPlay=true`、`SupportsDirectStream=true`、`SupportsTranscoding=false`；本地文件走 `http.ServeContent` Range/206；STRM 走 302（支持 Fast Path Hook）；`/Download` 默认关闭，按用户/权限组 `can_download` 放行；所有转码/HLS 路径返回 400 |
@@ -213,7 +213,8 @@ emby-lite/
 
 1. **增量扫描 v2（零改名接管 Emby 目录）**：
    - 借鉴 `LMBY` 与 `go-emby` 的 `scan_v2`：按 `(path, size, mtime)` 快速跳过未变更文件；目录内 NFO/海报/字幕变更通过 `dep_hash` 精确触发单目录增量刷新；支持通过文件指纹识别「文件移动/重命名」而不丢失观看进度、收藏和人工锁定字段。
-   - 命名解析器兼容常见 Emby/TMM/MoviePilot 目录结构（电影目录、多版本命名、剧集 `Season XX` / `第X季` / `第一季` / `S01E01` / 特别篇 `Season 00` / `特别篇` / 合集），并在扫描、刮削与旧库迁移后通过统一合并引擎 `ConsolidateLibrary` 自动合并跨文件夹同剧集（含跨目录分季聚合）及同片/同集多版本源，同时兼容 Emby `POST /Videos/MergeVersions` 与 `DELETE /Videos/:id/AlternateSources` 手动合并/拆分。
+   - 命名解析器兼容常见 Emby/TMM/MoviePilot 目录结构（电影目录、多版本命名、剧集 `Season XX` / `第X季` / `第一季` / `S01E01` / 特别篇 `Season 00` / 特别篇 / 合集），并在扫描、刮削与旧库迁移后通过统一合并引擎 `ConsolidateLibrary` 自动合并跨文件夹同剧集（含跨目录分季聚合）及同片/同集多版本源，同时兼容 Emby `POST /Videos/MergeVersions` 与 `DELETE /Videos/:id/AlternateSources` 手动合并/拆分。
+   - 目录条目（`Folder`）：扫描在写影视条目之前先把库内目录物化为可浏览的 `Folder`（`internal/scanner/folders.go`），使 `ParentId=<文件夹>` 返回该目录自己的子项而不是整个库的影视列表；单片目录按 Emby `CollapseSingleItemFolders` 语义折叠为影片本身（已有 Folder 行不会被收回），剧集/季容器目录由 `Series`/`Season` 条目代表因此不建 Folder，`scan_key` 固定为 `folder:<库ID>:<目录>` 以便增量扫描与迁移共用；目录被删除时按 `dir_path` 在扫描作用域内软删对应 Folder（局部扫描不误删作用域外的行）。
 2. **原生媒体探测（`internal/nativeprobe`）**：
    - 纯 Go 解析 MKV/WebM（EBML）与 MP4/MOV（ISO BMFF）容器头，提取时长、分辨率、视频编码、HDR（HDR10/DV/HLG）、音轨语言/声道、内封字幕流。
    - 对 `.strm` 远程链接采用**有界 HTTP Range 请求**（例如仅读头部 + 尾部小块字节）探测，绝不下载整片，且可通过开关关闭或延迟到首次 `PlaybackInfo` 后台异步探测。
@@ -233,6 +234,7 @@ emby-lite/
    - 确认导入不会在 HTTP 请求里执行：`POST /api/admin/migration/emby/import` 只做入队并返回 `202 + task_id`，真正的导入由 `internal/task` 的 `migrate_emby` worker 执行（与大库扫描同一条 DB 持久化队列），因此关闭或刷新浏览器不会中断迁移，服务重启后未完成的任务也会被恢复。进度按「已读取 → 媒体库 → 影视条目 → 用户 → 观看进度」阶段回调（限流 400ms 落库一次，避免数万条 UPDATE），前端用 `GET /api/admin/tasks/:id` 轮询或经 SSE 显示条目级进度，`POST /api/admin/tasks/:id/cancel` 在当前阶段结束时（条目/用户/观看记录的循环内）响应取消。
    - 写入策略按批事务 + upsert：条目在内存里攒满 500 条后在一个事务里完成「items 批量 upsert（`ON CONFLICT(scan_key) DO UPDATE`）→ 只为命中已有行时清理 `items_fts` 再批量插入 → 分类整体删除后 `CreateInBatches` → 媒体源/图片 upsert」；存在性判断由一次性装载 `items(id, scan_key)` 建 map 取代逐条 `First`，写入失败时整批回退成逐行重试并计入 `items_failed`/`watch_failed`（完成消息会提示，不再静默丢行）。视频与图片探测走 `mediaProbeCache`：同一目录的 `ReadDir` 结果与文件 `Stat` 结果在 5 分钟 TTL 内复用，避免几百集同目录剧集重复列目录。实测 58313 条目库由 2 分 30 秒降至约 35 秒，逐行比对迁移产物的 items/媒体源/分类/观看记录/FTS 内容与旧实现完全一致。
    - 同时兼容两代库结构：Emby 4.8 及更早的 `TypedBaseItems`（文本类型名 + `TopParentId`/`SeriesId`/`SeasonId` 列），与 Emby 4.9+ 的 `MediaItems`（数字 `type` 枚举，媒体库是 `type=4` 的 CollectionFolder、目录与分类/工作室全部走 `ItemLinks2`，无父级/剧集列）。后者按 `ItemLinks2` Type 8 还原库路径、Type 2/3 还原分类与工作室，父级链推导剧集/季层级并按最长库路径前缀（缺失路径的季继承上级）归属媒体库，`LocalUsersv2.data` JSON 读取用户名、`UserDataKeys2` 关联 `UserDatas` 还原观看进度；Emby 密码为加密存储无法迁移，导入后统一使用默认密码并在预检报告中提示。
+   - 目录层级（Emby `type=3` / 文本 `.folder`）也按 `Folder` 条目迁移：Folder 先于影视条目写入（按 `dir_path` 深度排序）以便父级可解析，路径等于某个媒体库根的 Folder 由库条目本身代表（其子项直接挂库），`scan_key` 复用扫描器的 `folder:<库ID>:<目录>` 命名，因此迁移后的库再次扫描会接管这些条目而不是重复创建；`Series`/`Movie` 的 `parent_id` 指向映射后的 Folder，保证迁移后点开文件夹看到的是该目录自己的内容。
    - 备份支持 SQLite 在线备份（`.db`）、PostgreSQL `pg_dump`（有客户端时）或**通用可移植 JSON/ZIP 归档**（支持 SQLite ↔ PostgreSQL 跨库迁移）。
 
 ---
@@ -247,7 +249,7 @@ emby-lite/
 | --- | --- | --- |
 | **引导与认证** | `/setup`、`/login` | 首启管理员初始化向导（仅空库可见）、登录页 |
 | **媒体消费端** | `/` | 首页（继续观看＝合并「接下来观看」的横版卡片、我的媒体库/虚拟库、最近添加） |
-| | `/library/:id` | 海报墙（多维筛选：类型/年份/标签/已看状态、排序、字母索引、虚拟滚动/分页） |
+| | `/library/:id` | 海报墙（多维筛选：类型/年份/标签/已看状态、排序、字母索引、虚拟滚动/分页）；`id` 为媒体库时展示库根内容，为 `Folder` 时展示该目录子项并提供返回上一级 |
 | | `/item/:id` | 电影/剧集详情（海报/背景、演职员、多版本源信息、季/集切换、收藏/已看、播放与外部播放器调起） |
 | | `/play/:id` | Web 原生 `<video>` 直出播放器（支持浏览器原生格式 + VTT/ASS 字幕、进度心跳、片头跳过按钮、不兼容时引导调起外部播放器或复制直链） |
 | | `/search`、`/favorites`、`/person/:id`、`/profile` | 全局搜索、我的收藏、人物作品页、个人资料/密码/我的设备 |

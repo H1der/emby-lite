@@ -709,8 +709,11 @@ func (h *Handler) GetItems(c *gin.Context) {
 		if recursive || searchTerm != "" || containsCI(includeTypes, "Episode") || containsCI(includeTypes, "Season") {
 			q = q.Where("items.library_id = ?", parentID)
 		} else {
-			q = q.Where("items.library_id = ? AND (items.parent_id = ? OR (items.parent_id = '' AND items.type IN ?))",
-				parentID, parentID, []string{"Movie", "Series", "BoxSet"})
+			// Direct children of the library: folders (Emby Folder items), movies,
+			// series and box sets all hang off the library id. Legacy rows written
+			// before parent ids were tracked keep parent_id = '' and are matched too.
+			q = q.Where("items.library_id = ? AND (items.parent_id = ? OR items.parent_id = '')",
+				parentID, parentID)
 		}
 	} else if parentID != "" && parentID != "root" {
 		// BoxSet members are linked through box_set_items instead of parent_id (both recursive and direct).
@@ -735,6 +738,16 @@ func (h *Handler) GetItems(c *gin.Context) {
 				}
 			case "Season":
 				q = q.Where("items.season_id = ?", parentID)
+			case "Folder":
+				// Browsing a folder returns that folder's own children (sub folders,
+				// movies, series...). Recursive/search requests walk the whole subtree,
+				// which is expressed through the directory prefix we keep on every item.
+				if recursive || searchTerm != "" {
+					q = q.Where("(items.parent_id = ? OR items.dir_path = ? OR items.dir_path LIKE ? ESCAPE '\\')",
+						parentID, pItem.DirPath, escapeSQLLike(pItem.DirPath)+string(filepath.Separator)+"%")
+				} else {
+					q = q.Where("items.parent_id = ?", parentID)
+				}
 			default:
 				q = q.Where("items.parent_id = ?", parentID)
 			}
@@ -750,7 +763,7 @@ func (h *Handler) GetItems(c *gin.Context) {
 	}
 
 	if len(includeTypes) > 0 {
-		q = q.Where("items.type IN ?", includeTypes)
+		q = q.Where("items.type IN ?", expandEmbyItemTypes(includeTypes))
 	}
 	if len(excludeTypes) > 0 {
 		q = q.Where("items.type NOT IN ?", excludeTypes)
@@ -1949,6 +1962,58 @@ func (h *Handler) GetGenres(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"Items": items, "TotalRecordCount": total, "StartIndex": start})
 }
 
+// expandEmbyItemTypes maps Emby's aggregate item type names onto the concrete
+// item types emby-lite stores. Emby clients commonly ask for
+// `IncludeItemTypes=Movie,Series,Video,Folder` when browsing a folder; "Video"
+// is not a stored type but means "movie or episode".
+func expandEmbyItemTypes(types []string) []string {
+	out := make([]string, 0, len(types)+1)
+	seen := make(map[string]bool, len(types)+1)
+	add := func(t string) {
+		if t == "" || seen[t] {
+			return
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	for _, t := range types {
+		switch {
+		case strings.EqualFold(t, "Video"):
+			add("Movie")
+			add("Episode")
+		case strings.EqualFold(t, "Folder"), strings.EqualFold(t, "CollectionFolder"), strings.EqualFold(t, "UserView"):
+			add("Folder")
+		default:
+			add(t)
+		}
+	}
+	return out
+}
+
+// parentLibraryID resolves the library a ParentId belongs to so filters (genres,
+// tags, years) can be scoped correctly. A ParentId may be a library id, an item
+// id (series, folder...) or something unknown; only visible libraries count.
+func (h *Handler) parentLibraryID(visibleIDs []string, parentID string) string {
+	if parentID == "" || parentID == "root" || strings.HasPrefix(parentID, "vlib-") {
+		return ""
+	}
+	for _, vid := range visibleIDs {
+		if vid == parentID {
+			return parentID
+		}
+	}
+	item := h.getItemByID(parentID)
+	if item == nil || item.LibraryID == "" {
+		return ""
+	}
+	for _, vid := range visibleIDs {
+		if vid == item.LibraryID {
+			return item.LibraryID
+		}
+	}
+	return ""
+}
+
 func (h *Handler) collectGenreNames(visibleIDs []string, parentID string) []string {
 	var names []string
 	if len(visibleIDs) > 0 {
@@ -1956,8 +2021,8 @@ func (h *Handler) collectGenreNames(visibleIDs []string, parentID string) []stri
 			Select("DISTINCT item_genres.genre").
 			Joins("JOIN items ON items.id = item_genres.item_id").
 			Where("items.library_id IN ? AND items.soft_deleted_at IS NULL", visibleIDs)
-		if parentID != "" && parentID != "root" && !strings.HasPrefix(parentID, "vlib-") {
-			gq = gq.Where("items.library_id = ?", parentID)
+		if libID := h.parentLibraryID(visibleIDs, parentID); libID != "" {
+			gq = gq.Where("items.library_id = ?", libID)
 		}
 		_ = gq.Order("item_genres.genre ASC").Pluck("genre", &names).Error
 	}
@@ -1997,8 +2062,8 @@ func (h *Handler) collectTagNames(visibleIDs []string, parentID string) []string
 			Select("DISTINCT item_tags.tag").
 			Joins("JOIN items ON items.id = item_tags.item_id").
 			Where("items.library_id IN ? AND items.soft_deleted_at IS NULL", visibleIDs)
-		if parentID != "" && parentID != "root" && !strings.HasPrefix(parentID, "vlib-") {
-			tq = tq.Where("items.library_id = ?", parentID)
+		if libID := h.parentLibraryID(visibleIDs, parentID); libID != "" {
+			tq = tq.Where("items.library_id = ?", libID)
 		}
 		_ = tq.Order("item_tags.tag ASC").Pluck("tag", &names).Error
 	}
@@ -2102,11 +2167,11 @@ func (h *Handler) GetFilters(c *gin.Context) {
 			rq := h.db.Read().Model(&model.Item{}).
 				Select("DISTINCT official_rating").
 				Where("library_id IN ? AND soft_deleted_at IS NULL AND official_rating <> ''", visibleIDs)
-			if parentID != "" && parentID != "root" && !strings.HasPrefix(parentID, "vlib-") {
-				gq = gq.Where("items.library_id = ?", parentID)
-				tq = tq.Where("items.library_id = ?", parentID)
-				yq = yq.Where("library_id = ?", parentID)
-				rq = rq.Where("library_id = ?", parentID)
+			if libID := h.parentLibraryID(visibleIDs, parentID); libID != "" {
+				gq = gq.Where("items.library_id = ?", libID)
+				tq = tq.Where("items.library_id = ?", libID)
+				yq = yq.Where("library_id = ?", libID)
+				rq = rq.Where("library_id = ?", libID)
 			}
 			_ = gq.Order("item_genres.genre ASC").Pluck("genre", &genres).Error
 			_ = tq.Order("item_tags.tag ASC").Pluck("tag", &tags).Error

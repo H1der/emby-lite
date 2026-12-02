@@ -821,6 +821,8 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 	var candidates []scanCandidate
 	allSnapshots := make(map[string]*dirSnapshot, 128)
 	seenPaths := make(map[string]bool, 256)
+	videoCounts := make(map[string]int, 128)
+	absRoots := make([]string, 0, len(paths))
 	var scanErr error
 
 	for _, root := range paths {
@@ -843,11 +845,13 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 		if walkErr != nil && scanErr == nil {
 			scanErr = walkErr
 		}
+		absRoots = append(absRoots, absRoot)
 		for k, v := range snaps {
 			allSnapshots[k] = v
 		}
 		for _, c := range cands {
 			seenPaths[c.path] = true
+			videoCounts[c.dir]++
 			candidates = append(candidates, c)
 		}
 	}
@@ -995,6 +999,32 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 		}
 	}
 
+	// Stage 4c: Materialize directory entries (Emby Folder items) so that browsing a
+	// folder returns that folder's own children instead of the library listing. This
+	// runs even when no media file changed, because directory-only changes (a folder
+	// added or emptied) still need to be reflected.
+	var plan *folderPlan
+	if scanErr == nil && ctx.Err() == nil {
+		metaOpts := lib.EffectiveMetadataOptions()
+		readImages := metaOpts.HasImageFetcher(model.FetcherLocalImages)
+		skipDirs := tvContainerDirs(&lib, candidates)
+		plan = buildFolderPlan(lib.ID, absRoots, allSnapshots, skipDirs, videoCounts, s.loadExistingFolders(lib.ID))
+		if len(plan.nodes) > 0 {
+			folderErr := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
+				return s.ensureFoldersTx(tx, &lib, plan, readImages, time.Now().UTC())
+			})
+			if folderErr != nil {
+				slog.Warn("failed to write folder items", "library", lib.Name, "err", folderErr)
+			} else {
+				for _, node := range plan.nodes {
+					if id, ok := plan.byDir[node.dir]; ok {
+						seenItems[id] = true
+					}
+				}
+			}
+		}
+	}
+
 	// Stage 5: Concurrent I/O preparation (NFO parsing, pure-Go native header probing, image/sub discovery).
 	if len(toIngest) > 0 && ctx.Err() == nil {
 		prepared := make([]*preparedIngest, len(toIngest))
@@ -1081,7 +1111,7 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 			batchPeople := cloneStringMap(personCache)
 			batchErr := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
 				for sdir, ps := range preparedSeriesMap {
-					seriesItem, err := s.ensureSeriesTx(tx, &lib, ps, batchPeople)
+					seriesItem, err := s.ensureSeriesTx(tx, &lib, ps, batchPeople, plan)
 					if err != nil {
 						return err
 					}
@@ -1121,7 +1151,7 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 					var seriesItem *model.Item
 					err := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
 						var txErr error
-						seriesItem, txErr = s.ensureSeriesTx(tx, &lib, ps, itemPeople)
+						seriesItem, txErr = s.ensureSeriesTx(tx, &lib, ps, itemPeople, plan)
 						return txErr
 					})
 					if err != nil {
@@ -1166,7 +1196,7 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 				}
 				return s.writeEpisodeTx(tx, &lib, seriesItem, seasonItem, p, runID)
 			}
-			return s.writeMovieTx(tx, &lib, p, runID, pCache)
+			return s.writeMovieTx(tx, &lib, p, runID, pCache, plan)
 		}
 
 		const batchSize = 64
@@ -1268,6 +1298,9 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 	if scanErr == nil {
 		removed := s.cleanupMissing(&lib, existingScanFiles, seenPaths, seenItems)
 		stats.ItemsRemoved = removed
+		if plan != nil {
+			stats.ItemsRemoved += s.cleanupStaleFolders(&lib, plan, seenItems)
+		}
 	}
 
 	// Stage 8: Auto-group cross-folder TV series & auto-merge multi-version movies/episodes.
@@ -1764,7 +1797,7 @@ func (s *Service) relocateMovedItemTx(tx *gorm.DB, lib *model.Library, oldSF *mo
 	return true, nil
 }
 
-func (s *Service) ensureSeriesTx(tx *gorm.DB, lib *model.Library, ps *preparedSeries, personCache map[string]string) (*model.Item, error) {
+func (s *Service) ensureSeriesTx(tx *gorm.DB, lib *model.Library, ps *preparedSeries, personCache map[string]string, plan *folderPlan) (*model.Item, error) {
 	scanKey := fmt.Sprintf("series:%s:%s", lib.ID, filepath.Clean(ps.dir))
 	id := StableID("item", scanKey)
 	now := time.Now().UTC()
@@ -1774,7 +1807,7 @@ func (s *Service) ensureSeriesTx(tx *gorm.DB, lib *model.Library, ps *preparedSe
 	series := model.Item{
 		ID:              id,
 		LibraryID:       lib.ID,
-		ParentID:        lib.ID,
+		ParentID:        plan.parentItemID(lib, ps.dir),
 		Type:            "Series",
 		Name:            ps.title,
 		OriginalName:    ps.origTitle,
@@ -1884,7 +1917,7 @@ func rescanAddedAt(tx *gorm.DB, itemID string, cand scanCandidate, current time.
 	return current
 }
 
-func (s *Service) writeMovieTx(tx *gorm.DB, lib *model.Library, p *preparedIngest, runID string, personCache map[string]string) (string, bool, error) {
+func (s *Service) writeMovieTx(tx *gorm.DB, lib *model.Library, p *preparedIngest, runID string, personCache map[string]string, plan *folderPlan) (string, bool, error) {
 	scanKey := fmt.Sprintf("movie:%s:%s", lib.ID, filepath.Clean(p.cand.path))
 	itemID := StableID("item", scanKey)
 	now := time.Now().UTC()
@@ -1896,7 +1929,7 @@ func (s *Service) writeMovieTx(tx *gorm.DB, lib *model.Library, p *preparedInges
 	item := model.Item{
 		ID:              itemID,
 		LibraryID:       lib.ID,
-		ParentID:        lib.ID,
+		ParentID:        plan.itemParentID(lib, p.cand.dir),
 		Type:            "Movie",
 		Name:            p.title,
 		OriginalName:    p.origTitle,

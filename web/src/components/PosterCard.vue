@@ -1,6 +1,6 @@
 <template>
   <router-link
-    :to="{ name: 'item', params: { id: item.Id } }"
+    :to="targetRoute"
     class="glass-card glass-card-interactive group block rounded-2xl overflow-hidden p-1.5 select-none"
     :class="compact ? 'p-1' : 'p-1.5'"
   >
@@ -17,7 +17,7 @@
         v-else
         class="w-full h-full flex flex-col items-center justify-center text-ink-muted text-xs px-3 text-center gap-2 bg-gradient-to-br from-sky-100/70 via-indigo-50/70 to-teal-100/60 dark:from-slate-800 dark:via-slate-900 dark:to-slate-800"
       >
-        <span class="text-2xl opacity-55">🎬</span>
+        <span class="text-2xl opacity-55">{{ isFolder ? '📁' : '🎬' }}</span>
         <span class="line-clamp-3 font-medium">{{ item.Name }}</span>
       </div>
 
@@ -34,7 +34,19 @@
         <div
           class="w-11 h-11 rounded-full bg-white/85 dark:bg-slate-900/80 backdrop-blur-md shadow-lg border border-white/80 dark:border-white/15 flex items-center justify-center text-sky-600 dark:text-sky-400 scale-90 group-hover:scale-100 transition-transform duration-300"
         >
-          <svg class="w-5 h-5 translate-x-0.5" viewBox="0 0 24 24" fill="currentColor">
+          <svg
+            v-if="isFolder"
+            class="w-5 h-5"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.4"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M9 18l6-6-6-6" />
+          </svg>
+          <svg v-else class="w-5 h-5 translate-x-0.5" viewBox="0 0 24 24" fill="currentColor">
             <path d="M8 5.14v14l11-7-11-7z" />
           </svg>
         </div>
@@ -112,6 +124,16 @@ const props = withDefaults(defineProps<{ item: any; compact?: boolean }>(), {
   compact: false,
 })
 
+// Emby models every browsable directory as a Folder item (type=3). Clicking such a
+// card must open the folder listing, not the media detail page.
+const isFolder = computed(() => props.item?.Type === 'Folder')
+
+const targetRoute = computed(() =>
+  isFolder.value
+    ? { name: 'library', params: { id: props.item.Id } }
+    : { name: 'item', params: { id: props.item.Id } },
+)
+
 const posterUrl = computed(() => {
   const tag = props.item.ImageTags?.Primary
   if (tag) return itemImageUrl(props.item.Id, 'Primary', tag, 360)
@@ -127,6 +149,10 @@ const progressPct = computed(() => {
 })
 
 const subtitleLeft = computed(() => {
+  if (props.item.Type === 'Folder') {
+    const count = props.item.ChildCount
+    return typeof count === 'number' && count > 0 ? `${count} 项` : '文件夹'
+  }
   if (props.item.Type === 'Episode' && props.item.SeriesName) {
     return props.item.SeriesName
   }
@@ -137,6 +163,7 @@ const subtitleLeft = computed(() => {
 })
 
 const typeBadge = computed(() => {
+  if (props.item.Type === 'Folder') return '文件夹'
   if (props.item.Type === 'Series') return '剧集'
   if (props.item.Type === 'Episode') return '单集'
   return ''

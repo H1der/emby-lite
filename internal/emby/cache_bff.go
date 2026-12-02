@@ -22,7 +22,8 @@ import (
 const (
 	hotCacheTTL = 60 * time.Second
 	// v6: item DTOs now carry BaseItemDto.Collections and dtoFieldMask gained a bit.
-	dtoCacheVersion = "v6"
+	// v7: folder browsing (Emby Folder items, ChildCount, Video type expansion).
+	dtoCacheVersion = "v7"
 )
 
 type jsonFlightCall struct {

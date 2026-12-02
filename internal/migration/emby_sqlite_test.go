@@ -578,7 +578,9 @@ func TestEmby49MediaItemsSchemaMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Import failed: %v", err)
 	}
-	if again.ItemsSkipped != 8 || again.PeopleImported != 0 {
+	// 7 media items + the box set + the two library-root folders (type 3 rows whose
+	// path equals a library root are represented by the library itself, not an item).
+	if again.ItemsSkipped != 10 || again.PeopleImported != 0 {
 		t.Fatalf("unexpected second import report: %+v", again)
 	}
 	if err := db.Gorm.Where("id = ?", nolan.ID).First(&nolan).Error; err != nil || nolan.ThumbPath != nolanImg {
@@ -619,7 +621,7 @@ func TestEmby49MediaItemsSchemaMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("repair Import failed: %v", err)
 	}
-	if repair.ItemsSkipped != 8 || repair.PeopleImported != 8 {
+	if repair.ItemsSkipped != 10 || repair.PeopleImported != 8 {
 		t.Fatalf("unexpected repair report: %+v", repair)
 	}
 	var repaired []model.ItemPerson

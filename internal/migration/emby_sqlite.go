@@ -443,10 +443,6 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 	// 1. Migrate Libraries
 	existingLibs := s.loadExistingLibraryMap()
 	embyLibIDToLocal := map[string]string{}
-	type libPathEntry struct {
-		libID string
-		path  string
-	}
 	var allLibPaths []libPathEntry
 	var fallbackLibID string
 	var boxsetsLibID string
@@ -593,7 +589,9 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 			}
 		}
 
-		order := []string{"Series", "Season", "Movie", "Episode", "BoxSet"}
+		// Folders come first: every other type may hang under a migrated directory,
+		// so the parent ids have to exist before their children are resolved.
+		order := []string{"Folder", "Series", "Season", "Movie", "Episode", "BoxSet"}
 		now := time.Now().UTC()
 		itemKinds := make(map[string]string, len(items))
 		seasonToSeriesLocal := make(map[string]string)
@@ -613,8 +611,27 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 				report.Warnings = append(report.Warnings, fmt.Sprintf("条目写入失败 %d 条，首个错误：%v", failed, firstErr))
 			}
 		})
+		// Parents must be written before their children, so folder rows are walked
+		// shallowest path first instead of in the source table's arbitrary order.
+		folderRows := make([]embyItemRow, 0, 32)
+		for _, it := range items {
+			if it.ItemType == "Folder" {
+				folderRows = append(folderRows, it)
+			}
+		}
+		sort.SliceStable(folderRows, func(i, j int) bool {
+			di, dj := pathDepth(folderRows[i].Path), pathDepth(folderRows[j].Path)
+			if di != dj {
+				return di < dj
+			}
+			return folderRows[i].Path < folderRows[j].Path
+		})
 		for _, wantType := range order {
-			for _, it := range items {
+			typeRows := items
+			if wantType == "Folder" {
+				typeRows = folderRows
+			}
+			for _, it := range typeRows {
 				if it.ItemType != wantType {
 					continue
 				}
@@ -629,6 +646,19 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 				if libID == "" {
 					report.ItemsSkipped++
 					continue
+				}
+				if wantType == "Folder" {
+					if strings.TrimSpace(it.Path) == "" {
+						report.ItemsSkipped++
+						continue
+					}
+					// A directory that *is* a library root is represented by the
+					// library item itself; children hang directly off it.
+					if rootLib := rootLibraryForPath(allLibPaths, it.Path); rootLib != "" {
+						embyItemToLocal[it.EmbyID] = rootLib
+						report.ItemsSkipped++
+						continue
+					}
 				}
 				if wantType == "BoxSet" {
 					scanKey := buildMigratedScanKey(wantType, libID, "", it)
@@ -753,6 +783,14 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 					}
 				}
 
+				// Series and Movies may live inside a migrated directory; hang them
+				// under it so folder browsing returns them.
+				if wantType == "Folder" || wantType == "Series" || wantType == "Movie" {
+					if pid := embyItemToLocal[it.ParentID]; pid != "" && itemKinds[it.ParentID] == "Folder" {
+						parentID = pid
+					}
+				}
+
 				scanKey := buildMigratedScanKey(wantType, libID, seriesID, it)
 				localID := scanner.StableID("item", scanKey)
 
@@ -778,7 +816,7 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 				}
 				dirPath := ""
 				if it.Path != "" {
-					if wantType == "Series" || wantType == "Season" {
+					if wantType == "Series" || wantType == "Season" || wantType == "Folder" {
 						dirPath = it.Path
 					} else {
 						dirPath = filepath.Dir(it.Path)
@@ -827,7 +865,7 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 					Status:                  it.Status,
 					DisplayOrder:            it.DisplayOrder,
 					RuntimeTicks:            it.RunTimeTicks,
-					IsFolder:                wantType == "Series" || wantType == "Season",
+					IsFolder:                wantType == "Series" || wantType == "Season" || wantType == "Folder",
 					ProductionLocationsJSON: mustJSONString(it.ProductionPlaces),
 					ProviderIDsJSON:         string(pidsJSON),
 					StudiosJSON:             string(studiosJSON),
@@ -2096,6 +2134,12 @@ func classifyEmbyType(raw string, enumKind bool) string {
 			return "Episode"
 		case 9:
 			return "BoxSet"
+		case 3:
+			// Emby 4.9+ BaseItemKind.Folder: a plain directory that clients browse
+			// into (library folders and per-title folders both use it).
+			if enumKind {
+				return "Folder"
+			}
 		case 1, 2:
 			if !enumKind {
 				return "CollectionFolder"
@@ -2117,6 +2161,8 @@ func classifyEmbyType(raw string, enumKind bool) string {
 		return "Episode"
 	case strings.HasSuffix(lower, ".boxset") || lower == "boxset":
 		return "BoxSet"
+	case strings.HasSuffix(lower, ".folder") || lower == "folder":
+		return "Folder"
 	default:
 		return ""
 	}
@@ -2181,7 +2227,35 @@ func splitPipe(raw string) []string {
 	return out
 }
 
+// pathDepth counts path separators so parent directories sort before children.
+func pathDepth(p string) int {
+	return strings.Count(filepath.Clean(p), string(filepath.Separator))
+}
+
+// libPathEntry binds a configured library root to its local library.
+type libPathEntry struct {
+	libID string
+	path  string
+}
+
+// rootLibraryForPath reports the library whose configured root is exactly path.
+func rootLibraryForPath(entries []libPathEntry, path string) string {
+	norm := normalizeSlashLower(path)
+	if norm == "" {
+		return ""
+	}
+	for _, entry := range entries {
+		if entry.path == norm {
+			return entry.libID
+		}
+	}
+	return ""
+}
+
 func buildMigratedScanKey(itemType, libID, seriesID string, it embyItemRow) string {
+	if itemType == "Folder" && it.Path != "" {
+		return scanner.FolderScanKey(libID, it.Path)
+	}
 	if it.Path != "" && (itemType == "Movie" || itemType == "Episode" || itemType == "Series") {
 		return fmt.Sprintf("%s:%s:%s", strings.ToLower(itemType), libID, filepath.Clean(it.Path))
 	}

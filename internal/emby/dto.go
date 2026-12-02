@@ -299,6 +299,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 	var seriesTypeIDs []string
 	var seasonTypeIDs []string
 	var boxsetTypeIDs []string
+	var folderTypeIDs []string
 	needLightSource := !mask.MediaSources && (mask.Path || mask.Container)
 	for i := range items {
 		it := &items[i]
@@ -338,6 +339,12 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			} else if it.Type == "BoxSet" {
 				boxsetTypeIDs = append(boxsetTypeIDs, it.ID)
 			}
+		}
+		// Folders always report how many children they hold: clients (and our own web
+		// UI) use it to render "N 项" on a folder card, and Emby's ItemFields set is
+		// not consistent about requesting Counts for folder listings.
+		if it.Type == "Folder" {
+			folderTypeIDs = append(folderTypeIDs, it.ID)
 		}
 	}
 
@@ -612,6 +619,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		seriesEpCounts     map[string]int64
 		seasonEpCounts     map[string]int64
 		boxsetMemberCounts map[string]int64
+		folderChildCounts  map[string]int64
 		chaptersByItem     map[string][]model.ItemChapter
 		// collectionsByItem holds the box sets an item belongs to (BaseItemDto.Collections).
 		// Emby clients read it on item detail pages; an empty slice means "no collections".
@@ -779,6 +787,23 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			Scan(&cnts).Error
 		for _, cr := range cnts {
 			boxsetMemberCounts[cr.BoxSetID] = cr.Cnt
+		}
+	}
+
+	if len(folderTypeIDs) > 0 {
+		folderChildCounts = make(map[string]int64, len(folderTypeIDs))
+		type folderCntRow struct {
+			ParentID string
+			Cnt      int64
+		}
+		var cnts []folderCntRow
+		_ = rdb.Table("items").
+			Select("parent_id, COUNT(*) AS cnt").
+			Where("parent_id IN ? AND soft_deleted_at IS NULL", folderTypeIDs).
+			Group("parent_id").
+			Scan(&cnts).Error
+		for _, cr := range cnts {
+			folderChildCounts[cr.ParentID] = cr.Cnt
 		}
 	}
 
@@ -1198,6 +1223,9 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 				} else if item.Type == "BoxSet" {
 					m["ChildCount"] = boxsetMemberCounts[item.ID]
 				}
+			}
+			if item.Type == "Folder" {
+				m["ChildCount"] = folderChildCounts[item.ID]
 			}
 		}
 

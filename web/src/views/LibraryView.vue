@@ -4,6 +4,17 @@
     <div class="glass-panel rounded-3xl p-4 sm:p-5 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex items-center gap-3 min-w-0">
+          <button
+            v-if="parentType === 'Folder' && parentBackId"
+            type="button"
+            class="shrink-0 w-7 h-7 rounded-lg glass-pill text-ink-secondary hover:text-sky-600 dark:hover:text-sky-400 transition flex items-center justify-center"
+            title="返回上一层"
+            @click="goParent"
+          >
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M15 18l-6-6 6-6" />
+            </svg>
+          </button>
           <h1 class="text-xl sm:text-2xl font-bold text-ink tracking-tight truncate">{{ title }}</h1>
           <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold neu-inset text-ink-secondary shrink-0">
             {{ total }} 项
@@ -179,7 +190,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { NInput, NSelect } from 'naive-ui'
 import { apiFetch, apiFetchCached } from '../api/client'
 import { useAuthStore } from '../stores/auth'
@@ -190,6 +201,7 @@ const PAGE_SIZE = 48
 const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('')
 
 const route = useRoute()
+const router = useRouter()
 const auth = useAuthStore()
 
 const title = ref('媒体库')
@@ -206,6 +218,10 @@ const favOnly = ref(route.query.fav === '1')
 const unplayedOnly = ref(false)
 const typeFilter = ref<string>('all')
 const collectionType = ref('')
+// When the current ParentId is an Emby Folder item we are browsing a directory,
+// not a library: show a back affordance to the parent folder/library.
+const parentType = ref('')
+const parentBackId = ref('')
 const selectedGenre = ref<string | null>(null)
 const selectedYear = ref<number | null>(null)
 const letter = ref('')
@@ -302,16 +318,24 @@ async function loadMetaAndFilters() {
     const info = await apiFetchCached(`/emby/Items/${libId}`, { ttlMs: 60000 }).catch(() => null)
     title.value = info?.Name || '媒体库'
     collectionType.value = String(info?.CollectionType || '')
+    parentType.value = String(info?.Type || '')
+    parentBackId.value = String(info?.ParentId || '')
     if (collectionType.value === 'boxsets') {
       if (typeFilter.value !== 'all' && typeFilter.value !== 'BoxSet') typeFilter.value = 'all'
     } else if (typeFilter.value === 'BoxSet') {
       typeFilter.value = 'all'
     }
   } else if (favOnly.value) {
+    parentType.value = ''
+    parentBackId.value = ''
     title.value = '我的收藏'
   } else if (search.value.trim()) {
+    parentType.value = ''
+    parentBackId.value = ''
     title.value = `搜索：${search.value.trim()}`
   } else {
+    parentType.value = ''
+    parentBackId.value = ''
     title.value = '全部影视'
   }
 
@@ -357,6 +381,11 @@ async function loadMore() {
   } finally {
     loadingMore.value = false
   }
+}
+
+function goParent() {
+  if (!parentBackId.value) return
+  router.push({ name: 'library', params: { id: parentBackId.value } })
 }
 
 function toggleSortOrder() {

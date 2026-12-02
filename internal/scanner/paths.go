@@ -121,6 +121,8 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 	var candidates []scanCandidate
 	allSnapshots := make(map[string]*dirSnapshot, 32)
 	seenPaths := make(map[string]bool, 64)
+	videoCounts := make(map[string]int, 32)
+	scannedDirs := make([]string, 0, len(scopes))
 	var scanErr error
 
 	for _, sc := range scopes {
@@ -136,12 +138,14 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 		if !fi.IsDir() {
 			continue
 		}
+		scannedDirs = append(scannedDirs, sc.target)
 		if sc.shallow {
 			cands, snap := scanSingleDirShallow(sc.libRoot, sc.target)
 			if snap != nil {
 				allSnapshots[sc.target] = snap
 			}
 			for _, c := range cands {
+				videoCounts[c.dir]++
 				if !seenPaths[c.path] {
 					seenPaths[c.path] = true
 					candidates = append(candidates, c)
@@ -158,6 +162,7 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 			allSnapshots[k] = v
 		}
 		for _, c := range cands {
+			videoCounts[c.dir]++
 			if !seenPaths[c.path] {
 				seenPaths[c.path] = true
 				candidates = append(candidates, c)
@@ -278,6 +283,31 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 		}
 	}
 
+	// plan holds the directory entries (Emby Folder items) materialized for this run.
+	// It is built for the walked scopes even when no media file changed, so that
+	// directory-only changes (a folder added or emptied) are still reflected.
+	var plan *folderPlan
+	if ctx.Err() == nil {
+		metaOpts := lib.EffectiveMetadataOptions()
+		readImages := metaOpts.HasImageFetcher(model.FetcherLocalImages)
+		skipDirs := tvContainerDirs(&lib, candidates)
+		plan = buildFolderPlanScoped(lib.ID, roots, scannedDirs, allSnapshots, skipDirs, videoCounts, s.loadExistingFolders(lib.ID))
+		if len(plan.nodes) > 0 {
+			folderErr := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
+				return s.ensureFoldersTx(tx, &lib, plan, readImages, time.Now().UTC())
+			})
+			if folderErr != nil {
+				slog.Warn("failed to write folder items during partial scan", "library", lib.Name, "err", folderErr)
+			} else {
+				for _, node := range plan.nodes {
+					if id, ok := plan.byDir[node.dir]; ok {
+						seenItems[id] = true
+					}
+				}
+			}
+		}
+	}
+
 	// Prepare and ingest changed/new items.
 	if len(toIngest) > 0 && ctx.Err() == nil {
 		prepared := make([]*preparedIngest, len(toIngest))
@@ -358,7 +388,7 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 			var seriesItem *model.Item
 			err := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
 				var txErr error
-				seriesItem, txErr = s.ensureSeriesTx(tx, &lib, ps, itemPeople)
+				seriesItem, txErr = s.ensureSeriesTx(tx, &lib, ps, itemPeople, plan)
 				return txErr
 			})
 			if err != nil {
@@ -413,7 +443,7 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 					}
 					itemID, added, txErr = s.writeEpisodeTx(tx, &lib, seriesItem, seasonItem, p, runID)
 				} else {
-					itemID, added, txErr = s.writeMovieTx(tx, &lib, p, runID, itemPeople)
+					itemID, added, txErr = s.writeMovieTx(tx, &lib, p, runID, itemPeople, plan)
 				}
 				return txErr
 			})
@@ -438,6 +468,9 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 	if scanErr == nil {
 		removed := s.cleanupMissing(&lib, scopedExisting, seenPaths, seenItems)
 		stats.ItemsRemoved = removed
+		if plan != nil {
+			stats.ItemsRemoved += s.cleanupStaleFolders(&lib, plan, seenItems)
+		}
 		if removed > 0 {
 			s.cleanupEmptyTVContainers(&lib)
 		}
@@ -536,7 +569,7 @@ func (s *Service) refreshTouchedSeriesMetadata(lib *model.Library, scopes []scan
 		metaOpts := lib.EffectiveMetadataOptions()
 		ps := prepareSeriesData(ser.DirPath, snap, metaOpts.HasMetadataFetcher(model.FetcherLocalNFO), metaOpts.HasImageFetcher(model.FetcherLocalImages))
 		err := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
-			_, txErr := s.ensureSeriesTx(tx, lib, ps, personCache)
+			_, txErr := s.ensureSeriesTx(tx, lib, ps, personCache, nil)
 			return txErr
 		})
 		if err == nil {
