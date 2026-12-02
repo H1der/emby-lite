@@ -40,6 +40,7 @@ type extractFunc func(
 	knownContainer string,
 	knownHDRType string,
 	wantedKinds map[string]bool,
+	providerOrder []string,
 ) ([]imgpipe.ExtractedImage, error)
 
 // Service orchestrates Jellyfin-style fallback cover extraction (Embedded Image Extractor + Screen Grabber)
@@ -114,6 +115,10 @@ func (s *Service) ExtractLibraryCovers(
 	}
 	if lib.Kind == "boxsets" {
 		return &Stats{}, nil
+	}
+	providerOrder := lib.EffectiveMetadataOptions().OrderedDynamicImageFetchers()
+	if len(providerOrder) == 0 {
+		return nil, errors.New("该媒体库未启用内嵌图像提取或视频截帧，请先在「编辑媒体库 → 元数据与图片获取源」中开启")
 	}
 	libPrefix := ""
 	if name := strings.TrimSpace(lib.Name); name != "" {
@@ -236,6 +241,7 @@ func (s *Service) ExtractLibraryCovers(
 					j.src.Container,
 					j.src.HDRType,
 					j.wantedKinds,
+					providerOrder,
 				)
 				if err != nil || len(results) == 0 {
 					failedCount.Add(1)
@@ -300,6 +306,15 @@ func (s *Service) ExtractItemCover(ctx context.Context, itemID string, force boo
 		return nil, err
 	}
 
+	var lib model.Library
+	if err := s.db.Read().Where("id = ?", item.LibraryID).First(&lib).Error; err != nil {
+		return nil, err
+	}
+	providerOrder := lib.EffectiveMetadataOptions().OrderedDynamicImageFetchers()
+	if len(providerOrder) == 0 {
+		return nil, errors.New("所属媒体库未启用内嵌图像提取或视频截帧，请先在「编辑媒体库 → 元数据与图片获取源」中开启")
+	}
+
 	stats := &Stats{Total: 1}
 	targetItem := item
 	if item.Type == "Series" || item.Type == "Season" {
@@ -360,6 +375,7 @@ func (s *Service) ExtractItemCover(ctx context.Context, itemID string, force boo
 		src.Container,
 		src.HDRType,
 		wanted,
+		providerOrder,
 	)
 	if err != nil {
 		stats.Failed = 1

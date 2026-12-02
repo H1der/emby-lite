@@ -168,3 +168,102 @@ func TestExtractedCoverServingAspectRatioAndCollage(t *testing.T) {
 		t.Fatalf("expected ffmpeg_available in dashboard response: %+v", dash)
 	}
 }
+
+func TestLibraryMetadataOptionsCRUDAndEnforcement(t *testing.T) {
+	srv, tmp := setupTestServer(t)
+	h := srv.Handler
+
+	recSetup := doJSON(t, h, http.MethodPost, "/api/web/setup", "", map[string]any{
+		"username":    "admin",
+		"password":    "SecretPass123!",
+		"server_name": "EmbyLite Fetcher Opts Test",
+	})
+	if recSetup.Code != http.StatusCreated {
+		t.Fatalf("setup failed: %d %s", recSetup.Code, recSetup.Body.String())
+	}
+	recAuth := doJSON(t, h, http.MethodPost, "/emby/Users/AuthenticateByName", "", map[string]any{
+		"Username": "admin",
+		"Pw":       "SecretPass123!",
+	})
+	var authResp struct {
+		AccessToken string `json:"AccessToken"`
+	}
+	_ = json.Unmarshal(recAuth.Body.Bytes(), &authResp)
+	token := authResp.AccessToken
+
+	mediaDir := filepath.Join(tmp, "media-home")
+	_ = os.MkdirAll(mediaDir, 0o755)
+	_ = os.WriteFile(filepath.Join(mediaDir, "Clip.2025.mp4"), []byte("fake"), 0o644)
+	_ = os.WriteFile(filepath.Join(mediaDir, "Clip.2025.nfo"), []byte("<movie><title>NFO Custom Title</title></movie>"), 0o644)
+	_ = os.WriteFile(filepath.Join(mediaDir, "poster.jpg"), []byte("fakejpg"), 0o644)
+
+	// 1. Create library with default metadata_options: embedded & screen_grabber must be OFF by default.
+	recCreate := doJSON(t, h, http.MethodPost, "/api/admin/libraries", token, map[string]any{
+		"name":  "默认电影库",
+		"kind":  "movies",
+		"paths": []string{mediaDir},
+	})
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("create library failed: %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var created struct {
+		ID              string                       `json:"id"`
+		MetadataOptions model.LibraryMetadataOptions `json:"metadata_options"`
+	}
+	if err := json.Unmarshal(recCreate.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create resp: %v", err)
+	}
+	if created.MetadataOptions.HasDynamicCoverFetcher() {
+		t.Fatalf("expected embedded & screen_grabber disabled by default, got %+v", created.MetadataOptions)
+	}
+	if !created.MetadataOptions.HasMetadataFetcher(model.FetcherLocalNFO) || !created.MetadataOptions.HasImageFetcher(model.FetcherLocalImages) {
+		t.Fatalf("expected local_nfo and local_images enabled by default, got %+v", created.MetadataOptions)
+	}
+
+	// 2. Update library: disable local_nfo, local_images, and tmdb; enable screen_grabber before embedded.
+	recUpdate := doJSON(t, h, http.MethodPut, "/api/admin/libraries/"+created.ID, token, map[string]any{
+		"name":  "自制录像库",
+		"kind":  "movies",
+		"paths": []string{mediaDir},
+		"metadata_options": map[string]any{
+			"metadata_fetchers":      []string{},
+			"metadata_fetcher_order": []string{"tmdb", "local_nfo"},
+			"image_fetchers":         []string{"screen_grabber", "embedded"},
+			"image_fetcher_order":    []string{"screen_grabber", "embedded", "local_images", "tmdb"},
+			"auto_scrape_on_scan":    false,
+		},
+	})
+	if recUpdate.Code != http.StatusOK {
+		t.Fatalf("update library failed: %d %s", recUpdate.Code, recUpdate.Body.String())
+	}
+	var updated struct {
+		MetadataOptions model.LibraryMetadataOptions `json:"metadata_options"`
+	}
+	_ = json.Unmarshal(recUpdate.Body.Bytes(), &updated)
+	dyn := updated.MetadataOptions.OrderedDynamicImageFetchers()
+	if len(dyn) != 2 || dyn[0] != model.FetcherScreenGrabber || dyn[1] != model.FetcherEmbedded {
+		t.Fatalf("expected custom dynamic order [screen_grabber embedded], got %v", dyn)
+	}
+
+	// 3. Scrape must be rejected when TMDB is disabled for this library.
+	recScrape := doJSON(t, h, http.MethodPost, "/api/admin/libraries/"+created.ID+"/scrape", token, nil)
+	if recScrape.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 scraping library with TMDB disabled, got %d %s", recScrape.Code, recScrape.Body.String())
+	}
+
+	// 4. Scan respects disabled local_nfo & local_images (falls back to filename title and skips poster.jpg).
+	recScan := doJSON(t, h, http.MethodPost, "/api/admin/libraries/"+created.ID+"/scan?sync=true", token, nil)
+	if recScan.Code != http.StatusOK {
+		t.Fatalf("sync scan failed: %d %s", recScan.Code, recScan.Body.String())
+	}
+	var items []model.Item
+	srv.DB.Read().Where("library_id = ? AND type = ?", created.ID, "Movie").Find(&items)
+	if len(items) != 1 || items[0].Name == "NFO Custom Title" {
+		t.Fatalf("expected NFO ignored when local_nfo disabled, got %+v", items)
+	}
+	var imgCount int64
+	srv.DB.Read().Model(&model.ItemImage{}).Where("item_id = ? AND source_type = ?", items[0].ID, "local").Count(&imgCount)
+	if imgCount != 0 {
+		t.Fatalf("expected local poster.jpg skipped when local_images disabled, got count=%d", imgCount)
+	}
+}

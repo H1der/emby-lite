@@ -103,7 +103,8 @@ type Library struct {
 	SortOrder             int        `gorm:"default:0;not null" json:"sort_order"`
 	EnableRealtimeMonitor bool       `gorm:"default:true;not null" json:"enable_realtime_monitor"`
 	ScanSchedule          string     `gorm:"size:64" json:"scan_schedule"`
-	CoverRevision     string     `gorm:"size:64" json:"cover_revision"`
+	MetadataOptionsJSON   string     `gorm:"type:text" json:"-"`
+	CoverRevision         string     `gorm:"size:64" json:"cover_revision"`
 	Status            string     `gorm:"size:32;default:idle" json:"status"`
 	LastError         string     `gorm:"type:text" json:"last_error"`
 	ItemCount         int64      `gorm:"default:0" json:"item_count"`

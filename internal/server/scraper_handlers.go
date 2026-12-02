@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"emby-lite/internal/model"
 	"emby-lite/internal/scraper"
 
 	"github.com/gin-gonic/gin"
@@ -40,6 +41,14 @@ func (a *AdminHandler) TestTMDBConnection(c *gin.Context) {
 
 func (a *AdminHandler) ScrapeLibrary(c *gin.Context) {
 	id := c.Param("id")
+	var lib model.Library
+	if err := a.db.Read().Select("id, name, kind, metadata_options_json").Where("id = ?", id).First(&lib).Error; err == nil {
+		opts := lib.EffectiveMetadataOptions()
+		if !opts.HasMetadataFetcher(model.FetcherTMDB) && !opts.HasImageFetcher(model.FetcherTMDB) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "该媒体库未启用 TMDB 元数据或图片获取源，请先在「编辑媒体库 → 元数据与图片获取源」中开启"})
+			return
+		}
+	}
 	force := strings.EqualFold(c.Query("force"), "true")
 	if c.Query("sync") == "true" {
 		stats, err := a.scraper.ScrapeLibrary(c.Request.Context(), id, force, nil)

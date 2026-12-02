@@ -219,8 +219,14 @@ func (s *Service) ScrapeLibrary(ctx context.Context, libraryID string, force boo
 
 	libPrefix := ""
 	var lib model.Library
-	if err := s.db.Read().Select("name").Where("id = ?", libraryID).First(&lib).Error; err == nil && strings.TrimSpace(lib.Name) != "" {
-		libPrefix = fmt.Sprintf("【%s】", strings.TrimSpace(lib.Name))
+	if err := s.db.Read().Select("id, name, metadata_options_json").Where("id = ?", libraryID).First(&lib).Error; err == nil {
+		if strings.TrimSpace(lib.Name) != "" {
+			libPrefix = fmt.Sprintf("【%s】", strings.TrimSpace(lib.Name))
+		}
+		opts := lib.EffectiveMetadataOptions()
+		if !opts.HasMetadataFetcher(model.FetcherTMDB) && !opts.HasImageFetcher(model.FetcherTMDB) {
+			return nil, errors.New("该媒体库未启用 TMDB 元数据或图片获取源，请先在「编辑媒体库 → 元数据与图片获取源」中开启")
+		}
 	}
 
 	var items []model.Item
@@ -275,6 +281,10 @@ func (s *Service) ScrapeItem(ctx context.Context, itemID string, force bool) (st
 		return "", err
 	}
 	if item.Type != "Movie" && item.Type != "Series" {
+		return "skipped", nil
+	}
+	wantMeta, wantImages := s.libraryTMDBFlags(item.LibraryID)
+	if !wantMeta && !wantImages {
 		return "skipped", nil
 	}
 
@@ -381,6 +391,12 @@ func (s *Service) ApplyTMDBMatch(ctx context.Context, item *model.Item, mediaTyp
 		return err
 	}
 
+	wantMeta, wantImages := s.libraryTMDBFlags(item.LibraryID)
+	if !wantMeta && !wantImages {
+		return nil
+	}
+
+	if wantMeta {
 	locks := s.GetLockedFields(item.ID)
 	isLocked := func(field string) bool { return locks[strings.ToLower(field)] }
 
@@ -527,18 +543,34 @@ func (s *Service) ApplyTMDBMatch(ctx context.Context, item *model.Item, mediaTyp
 		}
 	}
 
-	// Remote Images: only fill if NO local or uploaded image already exists for that kind!
-	if detail.PosterPath != "" {
-		s.upsertRemoteImageIfMissing(item.ID, "Primary", client.ImageURL("w780", detail.PosterPath))
-	}
-	if detail.BackdropPath != "" {
-		s.upsertRemoteImageIfMissing(item.ID, "Backdrop", client.ImageURL("w1280", detail.BackdropPath))
+	} // end wantMeta
+
+	// Remote Images: only fill if TMDB image fetcher is enabled and NO local or uploaded image already exists for that kind!
+	if wantImages {
+		if detail.PosterPath != "" {
+			s.upsertRemoteImageIfMissing(item.ID, "Primary", client.ImageURL("w780", detail.PosterPath))
+		}
+		if detail.BackdropPath != "" {
+			s.upsertRemoteImageIfMissing(item.ID, "Backdrop", client.ImageURL("w1280", detail.BackdropPath))
+		}
 	}
 
-	if cfg.WriteNFO {
+	if wantMeta && cfg.WriteNFO {
 		_ = s.WriteItemNFO(item)
 	}
 	return nil
+}
+
+func (s *Service) libraryTMDBFlags(libraryID string) (wantMeta, wantImages bool) {
+	if strings.TrimSpace(libraryID) == "" {
+		return true, true
+	}
+	var lib model.Library
+	if err := s.db.Read().Select("id, metadata_options_json").Where("id = ?", libraryID).First(&lib).Error; err != nil {
+		return true, true
+	}
+	opts := lib.EffectiveMetadataOptions()
+	return opts.HasMetadataFetcher(model.FetcherTMDB), opts.HasImageFetcher(model.FetcherTMDB)
 }
 
 func (s *Service) upsertRemoteImageIfMissing(itemID, kind, remoteURL string) {

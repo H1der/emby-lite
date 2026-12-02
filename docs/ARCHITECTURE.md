@@ -35,7 +35,7 @@
 | ORM & 数据库 | `gorm.io/gorm`、`glebarez/sqlite`（纯 Go，基于 `modernc.org/sqlite`）、`gorm.io/driver/postgres`（`pgx/v5`） | 全程 `CGO_ENABLED=0`；Emby 旧库迁移也复用纯 Go SQLite 驱动 |
 | 缓存层（可选） | `redis/go-redis/v9` + 进程内 LRU/TTL（降级实现） | 统一 `CacheStore` 接口，未配置 Redis 时无缝退化为内存缓存 |
 | 媒体探测 | 自研 `internal/nativeprobe`（纯 Go MP4/MKV/AVI/TS + 有界 HTTP Range）+ `ffprobe` 兜底 | 纯 Go 快探覆盖主流封装，`ffprobe` 兜底冷门容器与内嵌附件流探测 |
-| 图片流水线与封面提取 | 标准库 `image` + `golang.org/x/image` + 纯 Go WebP 解码 + 磁盘内容寻址缓存 + `ffmpeg` 封面提取（`internal/image/video_extractor.go` + `internal/cover`） | 支持按需缩放、ETag/304、媒体库拼贴封面；无元数据本地视频自动走容器内嵌图提取 + 10% 位置 `thumbnail=n=24` / HDR 色调映射截帧 |
+| 图片流水线与封面提取 | 标准库 `image` + `golang.org/x/image` + 纯 Go WebP 解码 + 磁盘内容寻址缓存 + `ffmpeg` 封面提取（`internal/image/video_extractor.go` + `internal/cover`） | 支持按需缩放、ETag/304、媒体库拼贴封面；对照 Jellyfin 支持按媒体库配置元数据/图片获取源及优先级（默认关闭内嵌提取与截帧，开启后仅对无封面本地视频按顺序提取） |
 | 鉴权与加密 | `golang.org/x/crypto/argon2`（口令哈希）、HMAC-SHA256（图片签名 Tag / 游标签名）、AES-GCM（敏感设置加密存库） | 密钥与 API Token 只写不回显 |
 | 配置与日志 | `log/slog`（结构化日志 + 文件滚动）、YAML/TOML 配置 + 环境变量覆盖 | 优先级：内置默认 < 配置文件 < 环境变量 < 管理后台动态设置 |
 | 前端 | Vue 3 + TypeScript + Vite + Pinia + Vue Router + Tailwind CSS + Naive UI | 浅色拟态毛玻璃（Glacial Glass + Soft Neumorphism）为主、支持浅色/深色一键切换与多分辨率三态自适应布局（手机底栏/平板图标栏/桌面可折叠侧边栏/2K-4K 宽屏多列网格），含 Ctrl+K 实时搜索、无限滚动多维筛选、`/api/web/home` 聚合与前端 SWR 缓存；产物通过 `go:embed` 内嵌二进制 |

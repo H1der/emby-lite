@@ -330,6 +330,9 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 		}
 		prepWG.Wait()
 
+		metaOpts := lib.EffectiveMetadataOptions()
+		readNFO := metaOpts.HasMetadataFetcher(model.FetcherLocalNFO)
+		readImages := metaOpts.HasImageFetcher(model.FetcherLocalImages)
 		preparedSeriesMap := make(map[string]*preparedSeries, len(seriesDirs))
 		for sdir := range seriesDirs {
 			snap := allSnapshots[sdir]
@@ -337,13 +340,13 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 				snap = snapshotSingleDir(sdir)
 				allSnapshots[sdir] = snap
 			}
-			preparedSeriesMap[sdir] = prepareSeriesData(sdir, snap)
+			preparedSeriesMap[sdir] = prepareSeriesData(sdir, snap, readNFO, readImages)
 		}
 		preparedSeasonMap := make(map[seasonKey]*preparedSeason, len(seasonKeys))
 		for sk := range seasonKeys {
 			seasonSnap := allSnapshots[sk.seasonDir]
 			seriesSnap := allSnapshots[sk.seriesDir]
-			preparedSeasonMap[sk] = prepareSeasonData(sk.seriesDir, sk.seasonDir, sk.seasonNum, seasonSnap, seriesSnap)
+			preparedSeasonMap[sk] = prepareSeasonData(sk.seriesDir, sk.seasonDir, sk.seasonNum, seasonSnap, seriesSnap, readNFO, readImages)
 		}
 
 		ensuredSeries := make(map[string]*model.Item, len(seriesDirs))
@@ -530,7 +533,8 @@ func (s *Service) refreshTouchedSeriesMetadata(lib *model.Library, scopes []scan
 		if !snap.hasSeriesSidecars() {
 			continue
 		}
-		ps := prepareSeriesData(ser.DirPath, snap)
+		metaOpts := lib.EffectiveMetadataOptions()
+		ps := prepareSeriesData(ser.DirPath, snap, metaOpts.HasMetadataFetcher(model.FetcherLocalNFO), metaOpts.HasImageFetcher(model.FetcherLocalImages))
 		err := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
 			_, txErr := s.ensureSeriesTx(tx, lib, ps, personCache)
 			return txErr

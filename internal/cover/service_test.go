@@ -46,7 +46,21 @@ func TestExtractLibraryCoversPriorityAndPropagation(t *testing.T) {
 	defer db.Close()
 
 	now := time.Now().UTC()
-	lib := model.Library{ID: "lib-home", Name: "Home Videos", Kind: "mixed", PathsJSON: `["/media"]`, CreatedAt: now, UpdatedAt: now}
+	// 0. Default library has embedded/screen_grabber disabled -> ExtractLibraryCovers must reject instead of running on every file.
+	defaultLib := model.Library{ID: "lib-default", Name: "Default Movies", Kind: "movies", PathsJSON: `["/media/def"]`, CreatedAt: now, UpdatedAt: now}
+	db.Gorm.Create(&defaultLib)
+
+	opts := model.DefaultLibraryMetadataOptions()
+	opts.ImageFetchers = []string{model.FetcherLocalImages, model.FetcherTMDB, model.FetcherEmbedded, model.FetcherScreenGrabber}
+	lib := model.Library{
+		ID:                  "lib-home",
+		Name:                "Home Videos",
+		Kind:                "mixed",
+		PathsJSON:           `["/media"]`,
+		MetadataOptionsJSON: model.EncodeMetadataOptions(opts),
+		CreatedAt:           now,
+		UpdatedAt:           now,
+	}
 	db.Gorm.Create(&lib)
 
 	// 1. Movie with NO cover (local file) -> should be extracted
@@ -104,8 +118,10 @@ func TestExtractLibraryCoversPriorityAndPropagation(t *testing.T) {
 
 	svc := NewService(db, nil, tmp, true)
 	calledIDs := map[string]int{}
-	svc.extractFn = func(_ context.Context, _ string, outDir, itemID string, _ bool, _ float64, _, _ string, _ map[string]bool) ([]imgpipe.ExtractedImage, error) {
+	var seenOrder []string
+	svc.extractFn = func(_ context.Context, _ string, outDir, itemID string, _ bool, _ float64, _, _ string, _ map[string]bool, providerOrder []string) ([]imgpipe.ExtractedImage, error) {
 		calledIDs[itemID]++
+		seenOrder = append([]string(nil), providerOrder...)
 		out := filepath.Join(outDir, itemID+"_primary.jpg")
 		writeFakeJPEG(t, out, 1280, 720)
 		method := "screen_grab"
@@ -122,9 +138,17 @@ func TestExtractLibraryCoversPriorityAndPropagation(t *testing.T) {
 		}}, nil
 	}
 
+	// Library with default options (neither embedded nor screen_grabber enabled) must not run extraction.
+	if _, err := svc.ExtractLibraryCovers(context.Background(), defaultLib.ID, false, nil); err == nil {
+		t.Fatalf("expected error when library has no cover extractors enabled")
+	}
+
 	stats, err := svc.ExtractLibraryCovers(context.Background(), lib.ID, false, nil)
 	if err != nil {
 		t.Fatalf("ExtractLibraryCovers failed: %v", err)
+	}
+	if len(seenOrder) != 2 || seenOrder[0] != model.FetcherEmbedded || seenOrder[1] != model.FetcherScreenGrabber {
+		t.Fatalf("expected providerOrder [embedded screen_grabber], got %v", seenOrder)
 	}
 	if stats.Extracted != 2 || stats.Embedded != 1 || stats.Grabbed != 1 || stats.Propagated != 2 || stats.Skipped != 3 {
 		t.Fatalf("unexpected stats: %+v", stats)

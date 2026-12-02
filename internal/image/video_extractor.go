@@ -641,9 +641,9 @@ func formatFFmpegSeconds(d time.Duration) string {
 	return fmt.Sprintf("%.3f", secs)
 }
 
-// ExtractCoversForMedia performs Jellyfin-style cover extraction for a local video file:
-// 1) Embedded container attachments / attached_pic streams (Primary, and Backdrop/Logo for non-episodes)
-// 2) Video Screen Grabber fallback for Primary if no embedded Primary was extracted and Primary is wanted.
+// ExtractCoversForMedia performs Jellyfin-style cover extraction for a local video file,
+// running only the enabled providers in providerOrder (supported: "embedded", "screen_grabber";
+// empty defaults to ["embedded", "screen_grabber"]).
 //
 // wantedKinds restricts which image kinds to produce (nil/empty means Primary only for episodes, or Primary+Backdrop+Logo for movies).
 func (e *VideoExtractor) ExtractCoversForMedia(
@@ -656,9 +656,13 @@ func (e *VideoExtractor) ExtractCoversForMedia(
 	knownContainer string,
 	knownHDRType string,
 	wantedKinds map[string]bool,
+	providerOrder []string,
 ) ([]ExtractedImage, error) {
 	if !e.Available() {
 		return nil, errors.New("ffmpeg unavailable")
+	}
+	if len(providerOrder) == 0 {
+		providerOrder = []string{"embedded", "screen_grabber"}
 	}
 	fi, err := os.Stat(inputPath)
 	if err != nil || !fi.Mode().IsRegular() {
@@ -699,64 +703,88 @@ func (e *VideoExtractor) ExtractCoversForMedia(
 	}
 
 	var results []ExtractedImage
-	gotPrimary := false
+	obtainedKinds := map[string]bool{}
+	wantPrimary := len(wantedKinds) == 0 || wantedKinds["Primary"]
+	var lastGrabErr error
 
-	// Tier 1: EmbeddedImageProvider (Order 99)
-	candidates := SelectEmbeddedCandidates(summary, isEpisode, wantedKinds)
-	for _, cand := range candidates {
+	for _, provider := range providerOrder {
 		if ctx.Err() != nil {
 			return results, ctx.Err()
 		}
-		targetPath := coverOutputPath(outputDir, itemID, cand.Kind, cand.Ext)
-		w, h, extErr := e.extractEmbeddedCandidate(ctx, inputPath, targetPath, cand)
-		if extErr != nil {
-			continue
-		}
-		method := "embedded_stream"
-		if cand.IsAttachment {
-			method = "embedded_attachment"
-		}
-		results = append(results, ExtractedImage{
-			Kind:   cand.Kind,
-			Path:   targetPath,
-			Ext:    cand.Ext,
-			Width:  w,
-			Height: h,
-			Method: method,
-		})
-		if cand.Kind == "Primary" {
-			gotPrimary = true
+		switch strings.ToLower(strings.TrimSpace(provider)) {
+		case "embedded":
+			// Remaining wanted kinds not yet obtained
+			remWanted := map[string]bool{}
+			if len(wantedKinds) == 0 {
+				remWanted["Primary"] = !obtainedKinds["Primary"]
+				if !isEpisode {
+					remWanted["Backdrop"] = !obtainedKinds["Backdrop"]
+					remWanted["Logo"] = !obtainedKinds["Logo"]
+				}
+			} else {
+				for k, v := range wantedKinds {
+					if v && !obtainedKinds[k] {
+						remWanted[k] = true
+					}
+				}
+			}
+			candidates := SelectEmbeddedCandidates(summary, isEpisode, remWanted)
+			for _, cand := range candidates {
+				if ctx.Err() != nil {
+					return results, ctx.Err()
+				}
+				if obtainedKinds[cand.Kind] {
+					continue
+				}
+				targetPath := coverOutputPath(outputDir, itemID, cand.Kind, cand.Ext)
+				w, h, extErr := e.extractEmbeddedCandidate(ctx, inputPath, targetPath, cand)
+				if extErr != nil {
+					continue
+				}
+				method := "embedded_stream"
+				if cand.IsAttachment {
+					method = "embedded_attachment"
+				}
+				results = append(results, ExtractedImage{
+					Kind:   cand.Kind,
+					Path:   targetPath,
+					Ext:    cand.Ext,
+					Width:  w,
+					Height: h,
+					Method: method,
+				})
+				obtainedKinds[cand.Kind] = true
+			}
+
+		case "screen_grabber":
+			if !wantPrimary || obtainedKinds["Primary"] {
+				continue
+			}
+			// Skip if ffprobe confirmed the file has no video stream at all (e.g. audio-only).
+			if e.HasFFprobe() && summary.VideoStream == nil && len(summary.Attachments) == 0 && len(summary.EmbeddedImages) == 0 && summary.Container != "" {
+				continue
+			}
+			targetPath := coverOutputPath(outputDir, itemID, "Primary", ".jpg")
+			w, h, grabErr := e.extractVideoFrame(ctx, inputPath, targetPath, summary)
+			if grabErr != nil {
+				lastGrabErr = grabErr
+				continue
+			}
+			results = append(results, ExtractedImage{
+				Kind:   "Primary",
+				Path:   targetPath,
+				Ext:    ".jpg",
+				Width:  w,
+				Height: h,
+				Method: "screen_grab",
+			})
+			obtainedKinds["Primary"] = true
 		}
 	}
 
-	// Tier 2: VideoImageProvider / Screen Grabber (Order 100) for Primary
-	wantPrimary := len(wantedKinds) == 0 || wantedKinds["Primary"]
-	if wantPrimary && !gotPrimary {
-		// Skip if ffprobe confirmed the file has no video stream at all (e.g. audio-only).
-		if e.HasFFprobe() && summary.VideoStream == nil && len(summary.Attachments) == 0 && len(summary.EmbeddedImages) == 0 {
-			// Still allow fallback attempt only if probe had no container info; otherwise skip audio-only.
-			if summary.Container != "" {
-				return results, nil
-			}
-		}
-		targetPath := coverOutputPath(outputDir, itemID, "Primary", ".jpg")
-		w, h, grabErr := e.extractVideoFrame(ctx, inputPath, targetPath, summary)
-		if grabErr != nil {
-			if len(results) > 0 {
-				return results, nil
-			}
-			return nil, grabErr
-		}
-		results = append(results, ExtractedImage{
-			Kind:   "Primary",
-			Path:   targetPath,
-			Ext:    ".jpg",
-			Width:  w,
-			Height: h,
-			Method: "screen_grab",
-		})
+	if len(results) == 0 && lastGrabErr != nil {
+		return nil, lastGrabErr
 	}
-
 	return results, nil
 }
 

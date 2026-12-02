@@ -88,17 +88,40 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		if !coverSvc.AutoEnabled() || strings.TrimSpace(libraryID) == "" {
 			return
 		}
-		msg := "自动提取缺失影片封面"
 		var lib model.Library
-		if err := db.Read().Select("name, kind").Where("id = ?", libraryID).First(&lib).Error; err == nil {
-			if lib.Kind == "boxsets" {
-				return
-			}
-			if name := strings.TrimSpace(lib.Name); name != "" {
-				msg = "自动提取封面：" + name
-			}
+		if err := db.Read().Select("id, name, kind, metadata_options_json").Where("id = ?", libraryID).First(&lib).Error; err != nil {
+			return
+		}
+		if lib.Kind == "boxsets" || !lib.EffectiveMetadataOptions().HasDynamicCoverFetcher() {
+			return
+		}
+		msg := "自动提取缺失影片封面"
+		if name := strings.TrimSpace(lib.Name); name != "" {
+			msg = "自动提取封面：" + name
 		}
 		_, _, _ = taskQueue.Enqueue("extract_covers", 3, map[string]any{
+			"library_id": libraryID,
+			"force":      false,
+		}, msg)
+	}
+
+	enqueueAutoScrape := func(libraryID string) {
+		if strings.TrimSpace(libraryID) == "" || !scraperSvc.Client().HasCredentials() {
+			return
+		}
+		var lib model.Library
+		if err := db.Read().Select("id, name, kind, metadata_options_json").Where("id = ?", libraryID).First(&lib).Error; err != nil {
+			return
+		}
+		opts := lib.EffectiveMetadataOptions()
+		if lib.Kind == "boxsets" || !opts.AutoScrapeOnScan || (!opts.HasMetadataFetcher(model.FetcherTMDB) && !opts.HasImageFetcher(model.FetcherTMDB)) {
+			return
+		}
+		msg := "扫描后自动刮削 TMDB"
+		if name := strings.TrimSpace(lib.Name); name != "" {
+			msg = "自动刮削：" + name
+		}
+		_, _, _ = taskQueue.Enqueue("scrape", 4, map[string]any{
 			"library_id": libraryID,
 			"force":      false,
 		}, msg)
@@ -115,6 +138,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 			report(progress, total, msg)
 		})
 		if err == nil && stats != nil && (stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 || stats.ItemsMoved > 0) {
+			enqueueAutoScrape(p.LibraryID)
 			enqueueAutoCovers(p.LibraryID)
 		}
 		return err
@@ -131,6 +155,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 			report(progress, total, msg)
 		})
 		if err == nil && stats != nil && (stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 || stats.ItemsMoved > 0) {
+			enqueueAutoScrape(p.LibraryID)
 			enqueueAutoCovers(p.LibraryID)
 		}
 		return err
@@ -210,8 +235,16 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		}
 		if rep.ItemsFailed > 0 || rep.WatchFailed > 0 {
 			// Batched writes report how many rows had to be dropped; surfacing them keeps a
-			// silently lossy migration from looking like a clean one.
+			// silently lossy migration from looking like a clean one. The first error is
+			// included because a bare count gives the admin nothing to act on.
 			summary += fmt.Sprintf("，写入失败：条目 %d 条、观看记录 %d 条", rep.ItemsFailed, rep.WatchFailed)
+			if len(rep.Warnings) > 0 {
+				first := []rune(rep.Warnings[0])
+				if len(first) > 160 {
+					first = append(first[:160], '…')
+				}
+				summary += fmt.Sprintf("（首个错误：%s）", string(first))
+			}
 		}
 		report(lastProgress, lastTotal, summary)
 		if len(rep.Warnings) > 0 {

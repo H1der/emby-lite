@@ -116,7 +116,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.21",
+		"version":     "0.3.22",
 	})
 }
 
@@ -292,9 +292,10 @@ type libraryPayload struct {
 	ShowInLatest          *bool    `json:"show_in_latest"`
 	AutoMergeVersions     *bool    `json:"auto_merge_versions"`
 	AutoGroupSeries       *bool    `json:"auto_group_series"`
-	SortOrder             *int     `json:"sort_order"`
-	EnableRealtimeMonitor *bool    `json:"enable_realtime_monitor"`
-	ScanSchedule          string   `json:"scan_schedule"`
+	SortOrder             *int                          `json:"sort_order"`
+	EnableRealtimeMonitor *bool                         `json:"enable_realtime_monitor"`
+	ScanSchedule          string                        `json:"scan_schedule"`
+	MetadataOptions       *model.LibraryMetadataOptions `json:"metadata_options"`
 }
 
 func (a *AdminHandler) ListLibraries(c *gin.Context) {
@@ -322,6 +323,7 @@ func (a *AdminHandler) ListLibraries(c *gin.Context) {
 			"sort_order":              l.SortOrder,
 			"enable_realtime_monitor": l.EnableRealtimeMonitor,
 			"scan_schedule":           l.ScanSchedule,
+			"metadata_options":        l.EffectiveMetadataOptions(),
 			"status":                  l.Status,
 			"last_error":              l.LastError,
 			"item_count":              l.ItemCount,
@@ -392,6 +394,10 @@ func (a *AdminHandler) CreateLibrary(c *gin.Context) {
 			sortOrder = maxOrder + 1
 		}
 	}
+	metaOpts := model.DefaultLibraryMetadataOptions()
+	if body.MetadataOptions != nil {
+		metaOpts = body.MetadataOptions.Normalize()
+	}
 	pathsBytes, _ := json.Marshal(cleanPaths(body.Paths))
 	lib := model.Library{
 		ID:                    strings.ReplaceAll(uuid.NewString(), "-", ""),
@@ -408,6 +414,7 @@ func (a *AdminHandler) CreateLibrary(c *gin.Context) {
 		SortOrder:             sortOrder,
 		EnableRealtimeMonitor: enableRealtime,
 		ScanSchedule:          scanSchedule,
+		MetadataOptionsJSON:   model.EncodeMetadataOptions(metaOpts),
 		Status:                "idle",
 	}
 	if err := a.db.Gorm.Create(&lib).Error; err != nil {
@@ -450,6 +457,7 @@ func (a *AdminHandler) CreateLibrary(c *gin.Context) {
 		"auto_group_series":       lib.AutoGroupSeries,
 		"enable_realtime_monitor": lib.EnableRealtimeMonitor,
 		"scan_schedule":           lib.ScanSchedule,
+		"metadata_options":        lib.EffectiveMetadataOptions(),
 	})
 }
 
@@ -508,6 +516,9 @@ func (a *AdminHandler) UpdateLibrary(c *gin.Context) {
 		lib.EnableRealtimeMonitor = false
 	}
 	lib.ScanSchedule = scanSchedule
+	if body.MetadataOptions != nil {
+		lib.MetadataOptionsJSON = model.EncodeMetadataOptions(*body.MetadataOptions)
+	}
 	if err := a.db.Gorm.Save(&lib).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -532,6 +543,7 @@ func (a *AdminHandler) UpdateLibrary(c *gin.Context) {
 		"auto_group_series":       lib.AutoGroupSeries,
 		"enable_realtime_monitor": lib.EnableRealtimeMonitor,
 		"scan_schedule":           lib.ScanSchedule,
+		"metadata_options":        lib.EffectiveMetadataOptions(),
 		"consolidated":            merged,
 	})
 }
@@ -738,6 +750,15 @@ func (a *AdminHandler) ExtractLibraryCovers(c *gin.Context) {
 		return
 	}
 	id := c.Param("id")
+	var lib model.Library
+	if err := a.db.Read().Select("id, name, kind, metadata_options_json").Where("id = ?", id).First(&lib).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "library not found"})
+		return
+	}
+	if lib.Kind == "boxsets" || !lib.EffectiveMetadataOptions().HasDynamicCoverFetcher() {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "该媒体库未启用内嵌图像提取或视频截帧，请先在「编辑媒体库 → 元数据与图片获取源」中开启"})
+		return
+	}
 	force := strings.EqualFold(c.Query("force"), "true")
 	if c.Query("sync") == "true" {
 		stats, err := a.covers.ExtractLibraryCovers(c.Request.Context(), id, force, nil)
@@ -749,7 +770,7 @@ func (a *AdminHandler) ExtractLibraryCovers(c *gin.Context) {
 		return
 	}
 	msg := "等待提取影片封面"
-	if libName := a.libraryNameByID(id); libName != "" {
+	if libName := strings.TrimSpace(lib.Name); libName != "" {
 		msg = "等待提取封面：" + libName
 	}
 	t, created, err := a.tasks.Enqueue("extract_covers", 4, map[string]any{

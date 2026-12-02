@@ -1048,6 +1048,9 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 		prepWG.Wait()
 
 		// Prepare unique Series & Seasons ONCE (instead of once per episode!).
+		metaOpts := lib.EffectiveMetadataOptions()
+		readNFO := metaOpts.HasMetadataFetcher(model.FetcherLocalNFO)
+		readImages := metaOpts.HasImageFetcher(model.FetcherLocalImages)
 		preparedSeriesMap := make(map[string]*preparedSeries, len(seriesDirs))
 		for sdir := range seriesDirs {
 			snap := allSnapshots[sdir]
@@ -1056,13 +1059,13 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 				snap = snapshotSingleDir(sdir)
 				allSnapshots[sdir] = snap
 			}
-			preparedSeriesMap[sdir] = prepareSeriesData(sdir, snap)
+			preparedSeriesMap[sdir] = prepareSeriesData(sdir, snap, readNFO, readImages)
 		}
 		preparedSeasonMap := make(map[seasonKey]*preparedSeason, len(seasonKeys))
 		for sk := range seasonKeys {
 			seasonSnap := allSnapshots[sk.seasonDir]
 			seriesSnap := allSnapshots[sk.seriesDir]
-			preparedSeasonMap[sk] = prepareSeasonData(sk.seriesDir, sk.seasonDir, sk.seasonNum, seasonSnap, seriesSnap)
+			preparedSeasonMap[sk] = prepareSeasonData(sk.seriesDir, sk.seasonDir, sk.seasonNum, seasonSnap, seriesSnap, readNFO, readImages)
 		}
 
 		// Stage 6: Batched transactional DB writer!
@@ -1401,6 +1404,10 @@ func (s *Service) prepareCandidate(ctx context.Context, lib *model.Library, cand
 		providerIDs: map[string]string{},
 	}
 
+	metaOpts := lib.EffectiveMetadataOptions()
+	readNFO := metaOpts.HasMetadataFetcher(model.FetcherLocalNFO)
+	readImages := metaOpts.HasImageFetcher(model.FetcherLocalImages)
+
 	if isTV {
 		seasonNum := ParseSeasonDir(parentName)
 		var seriesDir, seasonDir string
@@ -1419,7 +1426,11 @@ func (s *Service) prepareCandidate(ctx context.Context, lib *model.Library, cand
 		p.seasonDir = seasonDir
 
 		parsed := ParseEpisodeName(fileName, parentName)
-		epNFO, hasEpNFO := snap.readNFO(stem + ".nfo")
+		var epNFO *NFO
+		var hasEpNFO bool
+		if readNFO {
+			epNFO, hasEpNFO = snap.readNFO(stem + ".nfo")
+		}
 		if hasEpNFO {
 			if epNFO.Season > 0 || (epNFO.Season == 0 && seasonNum == 0) {
 				parsed.Season = epNFO.Season
@@ -1462,7 +1473,9 @@ func (s *Service) prepareCandidate(ctx context.Context, lib *model.Library, cand
 			}
 			p.providerIDs = epNFO.ProviderIDs()
 		}
-		p.images = snap.discoverEpisodeThumb(stem)
+		if readImages {
+			p.images = snap.discoverEpisodeThumb(stem)
+		}
 		p.subtitles = snap.findSidecarSubtitles(stem)
 		p.mediaSource = s.prepareMediaSource(ctx, cand.path, "", epNFO)
 		if p.runtimeTicks == 0 && p.mediaSource.durationSecs > 0 {
@@ -1473,7 +1486,11 @@ func (s *Service) prepareCandidate(ctx context.Context, lib *model.Library, cand
 
 	// Movie branch
 	parsed := ParseMovieName(fileName, parentName)
-	nfo, hasNFO := snap.readNFO(stem+".nfo", "movie.nfo")
+	var nfo *NFO
+	var hasNFO bool
+	if readNFO {
+		nfo, hasNFO = snap.readNFO(stem+".nfo", "movie.nfo")
+	}
 	p.nfo = nfo
 	p.hasNFO = hasNFO
 	p.title = parsed.Title
@@ -1508,7 +1525,9 @@ func (s *Service) prepareCandidate(ctx context.Context, lib *model.Library, cand
 	}
 	p.sortTitle = TruncateRunes(p.sortTitle, 512)
 	p.pinyin = PinyinInitials(p.title + " " + p.origTitle)
-	p.images = snap.discoverImages(stem)
+	if readImages {
+		p.images = snap.discoverImages(stem)
+	}
 	p.subtitles = snap.findSidecarSubtitles(stem)
 	p.mediaSource = s.prepareMediaSource(ctx, cand.path, parsed.VersionLabel, nfo)
 	if p.runtimeTicks == 0 && p.mediaSource.durationSecs > 0 {
@@ -1596,13 +1615,17 @@ func (s *Service) prepareMediaSource(ctx context.Context, filePath, versionLabel
 	return ms
 }
 
-func prepareSeriesData(seriesDir string, snap *dirSnapshot) *preparedSeries {
+func prepareSeriesData(seriesDir string, snap *dirSnapshot, readNFO, readImages bool) *preparedSeries {
 	dirName := filepath.Base(seriesDir)
 	title, year := extractTitleAndYear(dirName)
 	if title == "" {
 		title = dirName
 	}
-	nfo, hasNFO := snap.readNFO("tvshow.nfo")
+	var nfo *NFO
+	var hasNFO bool
+	if readNFO {
+		nfo, hasNFO = snap.readNFO("tvshow.nfo")
+	}
 	ps := &preparedSeries{
 		dir:         seriesDir,
 		title:       title,
@@ -1639,21 +1662,29 @@ func prepareSeriesData(seriesDir string, snap *dirSnapshot) *preparedSeries {
 	}
 	ps.sortTitle = TruncateRunes(ps.sortTitle, 512)
 	ps.pinyin = PinyinInitials(ps.title + " " + ps.origTitle)
-	ps.images = snap.discoverImages("")
+	if readImages {
+		ps.images = snap.discoverImages("")
+	}
 	return ps
 }
 
-func prepareSeasonData(seriesDir, seasonDir string, seasonNum int, seasonSnap, seriesSnap *dirSnapshot) *preparedSeason {
+func prepareSeasonData(seriesDir, seasonDir string, seasonNum int, seasonSnap, seriesSnap *dirSnapshot, readNFO, readImages bool) *preparedSeason {
 	name := fmt.Sprintf("第 %d 季", seasonNum)
 	if seasonNum == 0 {
 		name = "特别篇"
 	}
 	overview := ""
-	if nfo, ok := seasonSnap.readNFO("season.nfo"); ok {
-		if t := strings.TrimSpace(nfo.Title); t != "" {
-			name = t
+	if readNFO {
+		if nfo, ok := seasonSnap.readNFO("season.nfo"); ok {
+			if t := strings.TrimSpace(nfo.Title); t != "" {
+				name = t
+			}
+			overview = SanitizeUTF8(nfo.EffectivePlot())
 		}
-		overview = SanitizeUTF8(nfo.EffectivePlot())
+	}
+	var poster *fileMeta
+	if readImages {
+		poster = discoverSeasonPosterFromSnapshots(seasonSnap, seriesSnap, seasonNum)
 	}
 	return &preparedSeason{
 		seriesDir: seriesDir,
@@ -1661,7 +1692,7 @@ func prepareSeasonData(seriesDir, seasonDir string, seasonNum int, seasonSnap, s
 		seasonNum: seasonNum,
 		name:      TruncateRunes(name, 512),
 		overview:  overview,
-		poster:    discoverSeasonPosterFromSnapshots(seasonSnap, seriesSnap, seasonNum),
+		poster:    poster,
 	}
 }
 
@@ -1714,7 +1745,7 @@ func (s *Service) relocateMovedItemTx(tx *gorm.DB, lib *model.Library, oldSF *mo
 		if err := s.syncSidecarSubtitlesTx(tx, item.ID, src.ID, stem, snap.findSidecarSubtitles(stem)); err != nil {
 			return false, err
 		}
-		if item.Type == "Movie" {
+		if item.Type == "Movie" && lib.EffectiveMetadataOptions().HasImageFetcher(model.FetcherLocalImages) {
 			if err := s.syncImagesTx(tx, item.ID, snap.discoverImages(stem)); err != nil {
 				return false, err
 			}

@@ -155,6 +155,9 @@
                     </n-tag>
                     <n-tag v-if="lib.auto_merge_versions && lib.kind !== 'boxsets'" size="tiny" type="default">多版本合并</n-tag>
                     <n-tag v-if="lib.auto_group_series && (lib.kind === 'tvshows' || lib.kind === 'mixed')" size="tiny" type="default">跨目录剧集合并</n-tag>
+                    <n-tag v-if="lib.kind !== 'boxsets' && libHasImageFetcher(lib, 'embedded')" size="tiny" type="info">内嵌封面</n-tag>
+                    <n-tag v-if="lib.kind !== 'boxsets' && libHasImageFetcher(lib, 'screen_grabber')" size="tiny" type="info">视频截帧</n-tag>
+                    <n-tag v-if="lib.kind !== 'boxsets' && lib.metadata_options?.auto_scrape_on_scan" size="tiny" type="success">入库自动刮削</n-tag>
                     <n-tag v-if="lib.hidden" size="tiny" type="warning">隐藏</n-tag>
                     <n-tag v-if="lib.show_in_my_media === false" size="tiny" type="warning">不显示:我的媒体库</n-tag>
                     <n-tag v-if="lib.show_in_resume === false" size="tiny" type="warning">不显示:继续观看</n-tag>
@@ -173,8 +176,19 @@
                 <n-button size="small" secondary @click="openEditLibrary(lib)">编辑</n-button>
                 <n-button v-if="lib.kind !== 'boxsets'" size="small" secondary @click="consolidateLibrary(lib.id)">合并整理</n-button>
                 <n-button size="small" secondary @click="probeLibrary(lib.id)">探测</n-button>
-                <n-button v-if="lib.kind !== 'boxsets'" size="small" secondary @click="extractLibraryCovers(lib.id)">提取封面</n-button>
-                <n-button size="small" type="info" secondary @click="scrapeLibrary(lib.id)">刮削</n-button>
+                <n-button
+                  v-if="lib.kind !== 'boxsets' && libHasDynamicCoverFetcher(lib)"
+                  size="small"
+                  secondary
+                  @click="extractLibraryCovers(lib.id)"
+                >提取封面</n-button>
+                <n-button
+                  v-if="lib.kind !== 'boxsets' && libHasTMDB(lib)"
+                  size="small"
+                  type="info"
+                  secondary
+                  @click="scrapeLibrary(lib.id)"
+                >刮削</n-button>
                 <n-button size="small" type="primary" @click="scanLibrary(lib.id)">扫描</n-button>
                 <n-button size="small" type="error" quaternary @click="deleteLibrary(lib.id)">删除</n-button>
               </div>
@@ -534,6 +548,68 @@
             </div>
           </div>
         </n-form-item>
+        <n-form-item v-if="libForm.kind !== 'boxsets'" label="元数据与图片获取源（对照 Jellyfin，按库独立配置）">
+          <div class="w-full space-y-3">
+            <div class="rounded-xl neu-inset p-3 space-y-2">
+              <div class="text-xs font-semibold text-ink">元数据下载器（勾选启用，↑/↓ 调整优先级）</div>
+              <div
+                v-for="(fid, fIdx) in libForm.metadata_options.metadata_fetcher_order"
+                :key="'mf-' + fid"
+                class="flex items-center justify-between gap-2 py-1"
+              >
+                <div class="min-w-0">
+                  <n-checkbox
+                    :checked="libForm.metadata_options.metadata_fetchers.includes(fid)"
+                    @update:checked="(val) => toggleFetcher(libForm.metadata_options.metadata_fetchers, fid, val)"
+                  >
+                    <span class="text-xs text-ink font-medium">{{ metadataFetcherMeta[fid]?.label || fid }}</span>
+                  </n-checkbox>
+                  <div class="text-[11px] text-ink-muted pl-6">{{ metadataFetcherMeta[fid]?.desc || '' }}</div>
+                </div>
+                <div class="flex items-center gap-0.5 shrink-0">
+                  <n-button size="tiny" quaternary :disabled="fIdx === 0" @click="moveFetcherOrder(libForm.metadata_options.metadata_fetcher_order, fIdx, -1)">↑</n-button>
+                  <n-button size="tiny" quaternary :disabled="fIdx === libForm.metadata_options.metadata_fetcher_order.length - 1" @click="moveFetcherOrder(libForm.metadata_options.metadata_fetcher_order, fIdx, 1)">↓</n-button>
+                </div>
+              </div>
+              <div class="pt-1 border-t border-black/5 dark:border-white/10">
+                <n-checkbox v-model:checked="libForm.metadata_options.auto_scrape_on_scan">
+                  <span class="text-xs text-ink">扫描有新增/变更后自动触发 TMDB 刮削</span>
+                </n-checkbox>
+              </div>
+            </div>
+
+            <div class="rounded-xl neu-inset p-3 space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-semibold text-ink">图片获取程序（勾选启用，↑/↓ 调整优先级）</span>
+                <n-tag size="tiny" :type="dash.ffmpeg_available ? 'success' : 'default'">
+                  {{ dash.ffmpeg_available ? 'FFmpeg 可用' : '未检测到 FFmpeg' }}
+                </n-tag>
+              </div>
+              <div
+                v-for="(fid, fIdx) in libForm.metadata_options.image_fetcher_order"
+                :key="'if-' + fid"
+                class="flex items-center justify-between gap-2 py-1"
+              >
+                <div class="min-w-0">
+                  <n-checkbox
+                    :checked="libForm.metadata_options.image_fetchers.includes(fid)"
+                    @update:checked="(val) => toggleFetcher(libForm.metadata_options.image_fetchers, fid, val)"
+                  >
+                    <span class="text-xs text-ink font-medium">{{ imageFetcherMeta[fid]?.label || fid }}</span>
+                  </n-checkbox>
+                  <div class="text-[11px] text-ink-muted pl-6">{{ imageFetcherMeta[fid]?.desc || '' }}</div>
+                </div>
+                <div class="flex items-center gap-0.5 shrink-0">
+                  <n-button size="tiny" quaternary :disabled="fIdx === 0" @click="moveFetcherOrder(libForm.metadata_options.image_fetcher_order, fIdx, -1)">↑</n-button>
+                  <n-button size="tiny" quaternary :disabled="fIdx === libForm.metadata_options.image_fetcher_order.length - 1" @click="moveFetcherOrder(libForm.metadata_options.image_fetcher_order, fIdx, 1)">↓</n-button>
+                </div>
+              </div>
+              <div class="text-[11px] text-ink-muted pt-1 border-t border-black/5 dark:border-white/10">
+                默认仅启用本地伴生图片与 TMDB，不会对每个入库视频执行 FFmpeg 截帧；按需为无元数据/自制视频库开启「内嵌图像提取器」或「视频画面截帧」即可。
+              </div>
+            </div>
+          </div>
+        </n-form-item>
         <n-form-item v-if="libForm.kind !== 'boxsets'" label="自动组合">
           <div class="w-full space-y-2.5">
             <div>
@@ -697,6 +773,84 @@ const editingLibId = ref('')
 const libDragIdx = ref(-1)
 const libDragOverIdx = ref(-1)
 const reorderingLibs = ref(false)
+const defaultMetadataOrder = ['local_nfo', 'tmdb']
+const defaultImageOrder = ['local_images', 'tmdb', 'embedded', 'screen_grabber']
+const metadataFetcherMeta: Record<string, { label: string; desc: string }> = {
+  local_nfo: { label: '本地 NFO（Nfo）', desc: '扫描时优先读取影片同目录的 movie.nfo / tvshow.nfo / <文件名>.nfo' },
+  tmdb: { label: 'TheMovieDb (TMDB)', desc: '允许通过 TMDB 刮削标题、简介、评分、分类与演职人员' },
+}
+const imageFetcherMeta: Record<string, { label: string; desc: string }> = {
+  local_images: { label: '本地伴生图片', desc: '扫描时优先使用同目录 poster.jpg / fanart.jpg / <文件名>-thumb.jpg 等图片' },
+  tmdb: { label: 'TheMovieDb (TMDB)', desc: '允许在缺少本地图片时使用 TMDB 远程海报与背景图' },
+  embedded: { label: '内嵌图像提取器 (Embedded Image Extractor)', desc: '从 MKV 附件或 MP4 内嵌封面流提取封面（默认关闭，仅补缺）' },
+  screen_grabber: { label: '视频画面截帧 (Screen Grabber)', desc: '使用 FFmpeg 在 10% 位置智能选帧并做 HDR 色调映射生成封面（默认关闭，仅补缺）' },
+}
+
+function defaultLibMetadataOptions() {
+  return {
+    metadata_fetchers: ['local_nfo', 'tmdb'],
+    metadata_fetcher_order: [...defaultMetadataOrder],
+    image_fetchers: ['local_images', 'tmdb'],
+    image_fetcher_order: [...defaultImageOrder],
+    auto_scrape_on_scan: false,
+  }
+}
+
+function normalizeLibMetadataOptions(raw: any) {
+  const def = defaultLibMetadataOptions()
+  if (!raw || typeof raw !== 'object') return def
+  const mfOrder = Array.isArray(raw.metadata_fetcher_order) && raw.metadata_fetcher_order.length
+    ? [...new Set([...raw.metadata_fetcher_order, ...defaultMetadataOrder])].filter((id) => defaultMetadataOrder.includes(id))
+    : [...defaultMetadataOrder]
+  const ifOrder = Array.isArray(raw.image_fetcher_order) && raw.image_fetcher_order.length
+    ? [...new Set([...raw.image_fetcher_order, ...defaultImageOrder])].filter((id) => defaultImageOrder.includes(id))
+    : [...defaultImageOrder]
+  return {
+    metadata_fetchers: Array.isArray(raw.metadata_fetchers)
+      ? raw.metadata_fetchers.filter((id: string) => defaultMetadataOrder.includes(id))
+      : [...def.metadata_fetchers],
+    metadata_fetcher_order: mfOrder,
+    image_fetchers: Array.isArray(raw.image_fetchers)
+      ? raw.image_fetchers.filter((id: string) => defaultImageOrder.includes(id))
+      : [...def.image_fetchers],
+    image_fetcher_order: ifOrder,
+    auto_scrape_on_scan: Boolean(raw.auto_scrape_on_scan),
+  }
+}
+
+function toggleFetcher(list: string[], id: string, checked: boolean) {
+  const idx = list.indexOf(id)
+  if (checked && idx === -1) {
+    list.push(id)
+  } else if (!checked && idx !== -1) {
+    list.splice(idx, 1)
+  }
+}
+
+function moveFetcherOrder(order: string[], idx: number, delta: number) {
+  const target = idx + delta
+  if (target < 0 || target >= order.length) return
+  const [item] = order.splice(idx, 1)
+  order.splice(target, 0, item)
+}
+
+function libHasImageFetcher(lib: any, id: string): boolean {
+  const list = lib?.metadata_options?.image_fetchers
+  if (!Array.isArray(list)) return id === 'local_images' || id === 'tmdb'
+  return list.includes(id)
+}
+
+function libHasDynamicCoverFetcher(lib: any): boolean {
+  return libHasImageFetcher(lib, 'embedded') || libHasImageFetcher(lib, 'screen_grabber')
+}
+
+function libHasTMDB(lib: any): boolean {
+  const mf = lib?.metadata_options?.metadata_fetchers
+  const imf = lib?.metadata_options?.image_fetchers
+  if (!Array.isArray(mf) && !Array.isArray(imf)) return true
+  return (Array.isArray(mf) && mf.includes('tmdb')) || (Array.isArray(imf) && imf.includes('tmdb'))
+}
+
 const libForm = reactive({
   name: '',
   kind: 'movies',
@@ -710,6 +864,7 @@ const libForm = reactive({
   auto_group_series: true,
   enable_realtime_monitor: true,
   scan_schedule: '',
+  metadata_options: defaultLibMetadataOptions(),
 })
 const scheduleOptions = [
   { label: '关闭（仅靠实时监控 / 全局计划任务）', value: '' },
@@ -1077,6 +1232,7 @@ function openCreateLibrary() {
   libForm.auto_group_series = true
   libForm.enable_realtime_monitor = true
   libForm.scan_schedule = ''
+  libForm.metadata_options = defaultLibMetadataOptions()
   showLibModal.value = true
 }
 
@@ -1094,6 +1250,7 @@ function openEditLibrary(lib: any) {
   libForm.auto_group_series = lib.auto_group_series !== false
   libForm.enable_realtime_monitor = lib.enable_realtime_monitor !== false
   libForm.scan_schedule = lib.scan_schedule || ''
+  libForm.metadata_options = normalizeLibMetadataOptions(lib.metadata_options)
   showLibModal.value = true
 }
 
@@ -1189,6 +1346,7 @@ async function saveLibrary() {
     auto_group_series: libForm.auto_group_series,
     enable_realtime_monitor: libForm.enable_realtime_monitor,
     scan_schedule: libForm.scan_schedule,
+    metadata_options: libForm.metadata_options,
   }
   if (editingLibId.value) {
     const res = await apiFetch(`/api/admin/libraries/${editingLibId.value}`, { method: 'PUT', body: JSON.stringify(payload) })
