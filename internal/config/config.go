@@ -19,8 +19,18 @@ type Config struct {
 	Redis    RedisConfig    `yaml:"redis"`
 	Storage  StorageConfig  `yaml:"storage"`
 	Scanner  ScannerConfig  `yaml:"scanner"`
+	Media    MediaConfig    `yaml:"media"`
 	Auth     AuthConfig     `yaml:"auth"`
 	Log      LogConfig      `yaml:"log"`
+}
+
+type MediaConfig struct {
+	FFmpegPath        string `yaml:"ffmpeg_path"`
+	FFprobePath       string `yaml:"ffprobe_path"`
+	CoverConcurrency  int    `yaml:"cover_concurrency"`
+	CoverTimeoutMs    int    `yaml:"cover_timeout_ms"`
+	AutoExtractCovers bool   `yaml:"auto_extract_covers"`
+	CoverPerfTradeoff bool   `yaml:"cover_perf_tradeoff"`
 }
 
 type ScannerConfig struct {
@@ -99,6 +109,9 @@ func Default() *Config {
 		},
 		Scanner: ScannerConfig{
 			LibraryMonitorDelay: 60,
+		},
+		Media: MediaConfig{
+			AutoExtractCovers: true,
 		},
 		Auth: AuthConfig{
 			TokenTTLHours:      24 * 30,
@@ -230,6 +243,24 @@ func applyEnv(cfg *Config) {
 	}
 	if v, ok := envIntFirst("LIBRARY_MONITOR_DELAY", "EMBY_LITE_LIBRARY_MONITOR_DELAY"); ok && v > 0 {
 		cfg.Scanner.LibraryMonitorDelay = v
+	}
+	if v := envFirst("FFMPEG_PATH", "EMBY_LITE_FFMPEG_PATH"); v != "" {
+		cfg.Media.FFmpegPath = v
+	}
+	if v := envFirst("FFPROBE_PATH", "EMBY_LITE_FFPROBE_PATH"); v != "" {
+		cfg.Media.FFprobePath = v
+	}
+	if v, ok := envIntFirst("COVER_CONCURRENCY", "EMBY_LITE_COVER_CONCURRENCY"); ok && v > 0 {
+		cfg.Media.CoverConcurrency = v
+	}
+	if v, ok := envIntFirst("COVER_EXTRACT_TIMEOUT_MS", "EMBY_LITE_COVER_EXTRACT_TIMEOUT_MS"); ok && v > 0 {
+		cfg.Media.CoverTimeoutMs = v
+	}
+	if v := envFirst("AUTO_EXTRACT_COVERS", "EMBY_LITE_AUTO_EXTRACT_COVERS"); v != "" {
+		cfg.Media.AutoExtractCovers = strings.EqualFold(v, "true") || v == "1"
+	}
+	if v := envFirst("COVER_PERF_TRADE_OFF", "EMBY_LITE_COVER_PERF_TRADE_OFF"); v != "" {
+		cfg.Media.CoverPerfTradeoff = strings.EqualFold(v, "true") || v == "1"
 	}
 
 	if v := envFirst("ADMIN_USER", "EMBY_LITE_ADMIN_USER"); v != "" {

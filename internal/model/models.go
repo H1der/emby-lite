@@ -242,7 +242,7 @@ type ItemImage struct {
 	ItemID     string `gorm:"size:64;index:idx_item_images_lookup;not null"`
 	Kind       string `gorm:"size:32;index:idx_item_images_lookup;not null"` // Primary | Backdrop | Thumb | Logo | Banner
 	IndexNum   int    `gorm:"default:0;not null"`
-	SourceType string `gorm:"size:16;not null"` // local | remote | upload
+	SourceType string `gorm:"size:16;not null"` // local | remote | upload | extracted
 	SourceRef  string `gorm:"size:1024;not null"`
 	Tag        string `gorm:"size:64;not null"`
 	Width      int

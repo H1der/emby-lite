@@ -2231,7 +2231,7 @@ func (h *Handler) GetItemImage(c *gin.Context) {
 				Where("items.library_id = ? AND items.soft_deleted_at IS NULL AND item_images.kind = ?", lib.ID, "Primary").
 				Order("items.added_at DESC").
 				First(&firstImg).Error
-			if err == nil && firstImg.SourceType == "local" {
+			if err == nil && (firstImg.SourceType == "local" || firstImg.SourceType == "extracted" || firstImg.SourceType == "upload") {
 				h.serveLocalImage(c, firstImg.SourceRef, firstImg.Tag, maxWidth, maxHeight, quality)
 				return
 			}
@@ -2279,7 +2279,7 @@ func (h *Handler) GetItemImage(c *gin.Context) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	if img.SourceType == "local" {
+	if img.SourceType == "local" || img.SourceType == "extracted" || img.SourceType == "upload" {
 		h.serveLocalImage(c, img.SourceRef, img.Tag, maxWidth, maxHeight, quality)
 		return
 	}

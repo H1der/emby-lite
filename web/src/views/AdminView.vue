@@ -83,9 +83,12 @@
             <span>扫描并发：<strong class="text-ink">{{ dash.scan_concurrency ?? 4 }} 线程</strong></span>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <span>媒体探测：<strong class="text-ink">纯 Go 原生容器头并发快探 (MP4/MKV/Range)</strong></span>
+            <span>媒体探测与封面引擎：<strong class="text-ink">纯 Go 容器头快探 + FFmpeg 内嵌/截帧提取</strong></span>
             <n-tag size="tiny" :type="dash.ffprobe_available ? 'info' : 'default'">
-              {{ dash.ffprobe_available ? '异步 ffprobe 兜底可用' : '纯静态零外部依赖' }}
+              {{ dash.ffprobe_available ? 'ffprobe 可用' : 'ffprobe 未安装' }}
+            </n-tag>
+            <n-tag size="tiny" :type="dash.ffmpeg_available ? 'success' : 'default'">
+              {{ dash.ffmpeg_available ? `ffmpeg 封面提取可用（${dash.cover_concurrency ?? 2} 并发）` : 'ffmpeg 未安装（无元数据视频跳过截帧）' }}
             </n-tag>
           </div>
           <div class="flex flex-wrap items-center gap-2">
@@ -170,6 +173,7 @@
                 <n-button size="small" secondary @click="openEditLibrary(lib)">编辑</n-button>
                 <n-button v-if="lib.kind !== 'boxsets'" size="small" secondary @click="consolidateLibrary(lib.id)">合并整理</n-button>
                 <n-button size="small" secondary @click="probeLibrary(lib.id)">探测</n-button>
+                <n-button v-if="lib.kind !== 'boxsets'" size="small" secondary @click="extractLibraryCovers(lib.id)">提取封面</n-button>
                 <n-button size="small" type="info" secondary @click="scrapeLibrary(lib.id)">刮削</n-button>
                 <n-button size="small" type="primary" @click="scanLibrary(lib.id)">扫描</n-button>
                 <n-button size="small" type="error" quaternary @click="deleteLibrary(lib.id)">删除</n-button>
@@ -832,6 +836,7 @@ function taskTypeLabel(tp: string): string {
   if (tp === 'scan') return '媒体库扫描'
   if (tp === 'scan_paths') return '局部增量刷新'
   if (tp === 'probe') return '媒体信息探测'
+  if (tp === 'extract_covers') return '提取影片封面'
   if (tp === 'scrape') return 'TMDB 刮削'
   if (tp === 'migrate_emby') return '从旧 Emby 迁移'
   return tp
@@ -1234,6 +1239,16 @@ async function scrapeLibrary(id: string) {
   await apiFetch(`/api/admin/libraries/${id}/scrape`, { method: 'POST' })
   message.success('TMDB 刮削任务已加入队列')
   await loadTasks()
+}
+
+async function extractLibraryCovers(id: string) {
+  try {
+    await apiFetch(`/api/admin/libraries/${id}/covers/extract`, { method: 'POST' })
+    message.success('无封面影片提取任务已加入队列')
+    await loadTasks()
+  } catch (e: any) {
+    message.error(e.message || '提取封面任务入队失败')
+  }
 }
 
 async function scanAll() {

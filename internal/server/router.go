@@ -15,6 +15,7 @@ import (
 	"emby-lite/internal/backup"
 	"emby-lite/internal/cache"
 	"emby-lite/internal/config"
+	"emby-lite/internal/cover"
 	"emby-lite/internal/database"
 	"emby-lite/internal/emby"
 	"emby-lite/internal/files"
@@ -44,6 +45,7 @@ type Server struct {
 	Playback  *playback.Service
 	Tasks     *task.Queue
 	Images    *imgpipe.Pipeline
+	Covers    *cover.Service
 	Scraper   *scraper.Service
 	Monitor   *monitor.LibraryMonitor
 	Scheduler *scheduler.Scheduler
@@ -56,8 +58,19 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		gin.SetMode(gin.ReleaseMode)
 	}
 
-	prober := nativeprobe.New(nativeprobe.Options{EnableFFprobeFallback: true})
+	prober := nativeprobe.New(nativeprobe.Options{
+		EnableFFprobeFallback: true,
+		FFprobePath:           cfg.Media.FFprobePath,
+	})
 	imgPipeline := imgpipe.NewPipeline(cfg.Storage.CacheDir)
+	videoExtractor := imgpipe.NewVideoExtractor(imgpipe.ExtractorOptions{
+		FFmpegPath:   cfg.Media.FFmpegPath,
+		FFprobePath:  cfg.Media.FFprobePath,
+		Concurrency:  cfg.Media.CoverConcurrency,
+		TimeoutMs:    cfg.Media.CoverTimeoutMs,
+		PerfTradeoff: cfg.Media.CoverPerfTradeoff,
+	})
+	coverSvc := cover.NewService(db, videoExtractor, cfg.Storage.DataDir, cfg.Media.AutoExtractCovers)
 	authSvc := auth.NewService(db, cacheStore, cfg)
 	scanSvc := scanner.NewService(db, prober)
 	if cfg.Scanner.Concurrency > 0 {
@@ -71,6 +84,26 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	auditLog := audit.NewLogger(db)
 	taskQueue := task.NewQueue(db)
 
+	enqueueAutoCovers := func(libraryID string) {
+		if !coverSvc.AutoEnabled() || strings.TrimSpace(libraryID) == "" {
+			return
+		}
+		msg := "自动提取缺失影片封面"
+		var lib model.Library
+		if err := db.Read().Select("name, kind").Where("id = ?", libraryID).First(&lib).Error; err == nil {
+			if lib.Kind == "boxsets" {
+				return
+			}
+			if name := strings.TrimSpace(lib.Name); name != "" {
+				msg = "自动提取封面：" + name
+			}
+		}
+		_, _, _ = taskQueue.Enqueue("extract_covers", 3, map[string]any{
+			"library_id": libraryID,
+			"force":      false,
+		}, msg)
+	}
+
 	taskQueue.Register("scan", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
 		var p struct {
 			LibraryID string `json:"library_id"`
@@ -78,9 +111,12 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		if err := json.Unmarshal(payload, &p); err != nil {
 			return err
 		}
-		_, err := scanSvc.ScanLibraryWithProgress(ctx, p.LibraryID, func(progress, total int, msg string) {
+		stats, err := scanSvc.ScanLibraryWithProgress(ctx, p.LibraryID, func(progress, total int, msg string) {
 			report(progress, total, msg)
 		})
+		if err == nil && stats != nil && (stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 || stats.ItemsMoved > 0) {
+			enqueueAutoCovers(p.LibraryID)
+		}
 		return err
 	})
 	taskQueue.Register("scan_paths", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
@@ -91,9 +127,12 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		if err := json.Unmarshal(payload, &p); err != nil {
 			return err
 		}
-		_, err := scanSvc.ScanPaths(ctx, p.LibraryID, p.Paths, func(progress, total int, msg string) {
+		stats, err := scanSvc.ScanPaths(ctx, p.LibraryID, p.Paths, func(progress, total int, msg string) {
 			report(progress, total, msg)
 		})
+		if err == nil && stats != nil && (stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 || stats.ItemsMoved > 0) {
+			enqueueAutoCovers(p.LibraryID)
+		}
 		return err
 	})
 	taskQueue.Register("probe", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
@@ -118,6 +157,22 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 			return err
 		}
 		_, err := scraperSvc.ScrapeLibrary(ctx, p.LibraryID, p.Force, func(progress, total int, msg string) {
+			report(progress, total, msg)
+		})
+		if err == nil {
+			enqueueAutoCovers(p.LibraryID)
+		}
+		return err
+	})
+	taskQueue.Register("extract_covers", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
+		var p struct {
+			LibraryID string `json:"library_id"`
+			Force     bool   `json:"force"`
+		}
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return err
+		}
+		_, err := coverSvc.ExtractLibraryCovers(ctx, p.LibraryID, p.Force, func(progress, total int, msg string) {
 			report(progress, total, msg)
 		})
 		return err
@@ -193,6 +248,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	embyHandler.SetAutomation(libMonitor, libScheduler, taskQueue)
 	adminHandler := NewAdminHandler(db, cacheStore, cfg, authSvc, scanSvc, pbSvc, taskQueue, imgPipeline, scraperSvc, fileMgr, backupSvc, migSvc, auditLog)
 	adminHandler.SetAutomation(libMonitor, libScheduler)
+	adminHandler.SetCoverService(coverSvc)
 
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -231,10 +287,12 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		adminAPI.POST("/libraries/:id/consolidate", adminHandler.ConsolidateLibrary)
 		adminAPI.POST("/libraries/:id/probe", adminHandler.ProbeLibrary)
 		adminAPI.POST("/libraries/:id/scrape", adminHandler.ScrapeLibrary)
+		adminAPI.POST("/libraries/:id/covers/extract", adminHandler.ExtractLibraryCovers)
 		adminAPI.POST("/libraries/:id/cover/generate", adminHandler.GenerateLibraryCover)
 		adminAPI.POST("/libraries/:id/cover", adminHandler.UploadLibraryCover)
 		adminAPI.DELETE("/libraries/:id/cover", adminHandler.DeleteLibraryCover)
 		adminAPI.POST("/items/:id/scrape", adminHandler.ScrapeSingleItem)
+		adminAPI.POST("/items/:id/cover/extract", adminHandler.ExtractItemCover)
 		adminAPI.POST("/scan-all", adminHandler.ScanAll)
 
 		adminAPI.GET("/virtual-libraries", adminHandler.ListVirtualLibraries)
@@ -325,6 +383,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		Playback:  pbSvc,
 		Tasks:     taskQueue,
 		Images:    imgPipeline,
+		Covers:    coverSvc,
 		Scraper:   scraperSvc,
 		Monitor:   libMonitor,
 		Scheduler: libScheduler,

@@ -8,13 +8,13 @@
 
 ## 1. 项目定位与参考取舍
 
-`emby-lite` 是一个**轻量、零外部强制依赖、纯直连/302 播放的 Emby API 兼容媒体服务器**。它面向个人 NAS、家庭共享与小规模多用户场景，核心目标是用一个 `CGO_ENABLED=0` 静态单二进制（内嵌 Vue 3 前端），同时提供**高兼容度的 Emby 协议服务**与**现代化 Web 管理/浏览后台**。
+`emby-lite` 是一个**轻量、纯直连/302 播放的 Emby API 兼容媒体服务器**。它面向个人 NAS、家庭共享与小规模多用户场景，核心目标是用一个 `CGO_ENABLED=0` 静态单二进制（内嵌 Vue 3 前端），同时提供**高兼容度的 Emby 协议服务**与**现代化 Web 管理/浏览后台**。
 
 ### 1.1 核心边界
 
 - **播放定位**：仅做**本地文件 HTTP Range（206）直出**与 **`.strm` / 远程源 302 重定向**，不做服务端视频转码、转封装或 HLS 切片。主打 Infuse、VidHub、SenPlayer、Fileball、Yamby、AfuseKt、Emby 官方客户端等第三方播放器。
 - **媒体源边界**：聚焦本地挂载目录与 `.strm` 文件，不做下载器/PT 订阅整理，但预留**直连源加速 / 302 路由扩展点（Fast Path Hook）**。
-- **运行时形态**：严格保持 `CGO_ENABLED=0` 静态单二进制；不强依赖 `ffmpeg`、`ffprobe` 或 `libvips`。媒体探测优先走纯 Go 容器头解析，检测到 `ffprobe` 时可按需兜底；图片处理纯 Go 实现。
+- **运行时形态**：Go 主程序保持 `CGO_ENABLED=0` 静态单二进制（内嵌前端，无 Node 依赖）；当外部依赖能带来更好性能或能力时允许引入（Docker 镜像内置 `ffmpeg` / `ffprobe`）：媒体探测优先走纯 Go 容器头快探，冷门容器由 `ffprobe` 兜底；无本地/在线元数据的影片对照 Jellyfin 实现 `ffmpeg` 容器内嵌封面提取与视频截帧（`thumbnail=n=24` + HDR 色调映射），缩放缓存由纯 Go 图片管线完成。
 - **部署弹性**：开箱即用的单容器 SQLite 起步，无缝升级到 PostgreSQL 与可选 Redis 热缓存。
 
 ### 1.2 参考项目取舍矩阵
@@ -34,8 +34,8 @@
 | 后端语言 & Web | Go 1.24+、`gin-gonic/gin` | 高性能路由、中间件清晰，支持大小写宽容与 `/emby` 双前缀分发 |
 | ORM & 数据库 | `gorm.io/gorm`、`glebarez/sqlite`（纯 Go，基于 `modernc.org/sqlite`）、`gorm.io/driver/postgres`（`pgx/v5`） | 全程 `CGO_ENABLED=0`；Emby 旧库迁移也复用纯 Go SQLite 驱动 |
 | 缓存层（可选） | `redis/go-redis/v9` + 进程内 LRU/TTL（降级实现） | 统一 `CacheStore` 接口，未配置 Redis 时无缝退化为内存缓存 |
-| 媒体探测 | 自研 `internal/nativeprobe`（纯 Go MP4/MKV/AVI/TS + 有界 HTTP Range）+ 可选 `ffprobe` 兜底 | 无外部依赖也可完整识别常见编码、HDR、音轨、内封字幕 |
-| 图片流水线 | 标准库 `image` + `golang.org/x/image` + 纯 Go WebP 编解码 + 磁盘内容寻址缓存 | 零 CGO 依赖，支持按需缩放、ETag/304、媒体库拼贴封面 |
+| 媒体探测 | 自研 `internal/nativeprobe`（纯 Go MP4/MKV/AVI/TS + 有界 HTTP Range）+ `ffprobe` 兜底 | 纯 Go 快探覆盖主流封装，`ffprobe` 兜底冷门容器与内嵌附件流探测 |
+| 图片流水线与封面提取 | 标准库 `image` + `golang.org/x/image` + 纯 Go WebP 解码 + 磁盘内容寻址缓存 + `ffmpeg` 封面提取（`internal/image/video_extractor.go` + `internal/cover`） | 支持按需缩放、ETag/304、媒体库拼贴封面；无元数据本地视频自动走容器内嵌图提取 + 10% 位置 `thumbnail=n=24` / HDR 色调映射截帧 |
 | 鉴权与加密 | `golang.org/x/crypto/argon2`（口令哈希）、HMAC-SHA256（图片签名 Tag / 游标签名）、AES-GCM（敏感设置加密存库） | 密钥与 API Token 只写不回显 |
 | 配置与日志 | `log/slog`（结构化日志 + 文件滚动）、YAML/TOML 配置 + 环境变量覆盖 | 优先级：内置默认 < 配置文件 < 环境变量 < 管理后台动态设置 |
 | 前端 | Vue 3 + TypeScript + Vite + Pinia + Vue Router + Tailwind CSS + Naive UI | 浅色拟态毛玻璃（Glacial Glass + Soft Neumorphism）为主、支持浅色/深色一键切换与多分辨率三态自适应布局（手机底栏/平板图标栏/桌面可折叠侧边栏/2K-4K 宽屏多列网格），含 Ctrl+K 实时搜索、无限滚动多维筛选、`/api/web/home` 聚合与前端 SWR 缓存；产物通过 `go:embed` 内嵌二进制 |

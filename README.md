@@ -1,16 +1,16 @@
 # Emby-Lite
 
-轻量、零外部强制依赖、纯直连 / 302 播放的 Emby API 兼容媒体服务器（`Go + Gin + GORM + SQLite/PostgreSQL + 可选 Redis + Vue 3`）。
+轻量、纯直连 / 302 播放的 Emby API 兼容媒体服务器（`Go + Gin + GORM + SQLite/PostgreSQL + 可选 Redis + Vue 3`）。
 
 ## 当前实现状态（M1–M5 全部里程碑已完成）
 
-- **静态单二进制（`CGO_ENABLED=0`）**：内置 Vue 3 + Naive UI + Tailwind CSS 前端（`go:embed`），运行期零 Node / `libvips` / 强制 `ffmpeg` 依赖。
+- **静态单二进制（`CGO_ENABLED=0`）**：内置 Vue 3 + Naive UI + Tailwind CSS 前端（`go:embed`），Docker 运行镜像内置 `ffmpeg` / `ffprobe` 用于冷门容器探测与无源数据影片封面提取（宿主机二进制运行未安装 `ffmpeg` 时自动降级跳过截帧）。
 - **双数据库 + 可选 Redis**：支持零依赖 SQLite（WAL + FTS5 全文检索，基于无 CGO `glebarez/sqlite`）与 PostgreSQL（`pg_trgm` 模糊检索），可选 Redis 热缓存（未配置时自动降级为进程内 LRU/TTL 缓存）。
 - **增量扫描 v2、自动刷新与原生探测**：零改名接管 Emby 目录、文件指纹移动识别（移目录保留条目 ID 与观看进度/收藏）；对照 Jellyfin 实现递归目录实时监控（`fsnotify` + `FileRefresher` 事件防抖合并 + `IgnorePatterns` 与 `.ignore` 过滤 + 局部增量刷新 `ScanPaths`）、全局计划任务（默认 12 小时）与按库独立定时扫描（`scan_schedule`），以及 `/Library/Media/Updated`、`/Library/Movies|Series/Added|Updated`、`/Library/PhysicalPaths`、`/ScheduledTasks/*` 全套入库通知与计划任务接口；自研纯 Go `nativeprobe` 容器头解析（MP4/MKV/HDR/音轨/字幕 + `.strm` 有界 HTTP Range），检测到 `ffprobe` 时自动兜底。
 - **TMDB 刮削与人工干预**：AES-GCM 加密凭据（只写不回显 + 连接测试 + 镜像/代理支持）、`provider_cache` 持久化缓存（重刮零 API 调用）、自动打分匹配 + 低分人工匹配队列（并列对比候选海报/手工搜 TMDB）、元数据手工编辑 + 字段级锁定（扫描与重刮均不覆盖锁定字段）与可选 NFO 回写。
 - **多用户权限、虚拟库、拼贴封面与片头跳过**：权限组模板与库级白名单、用户独立权限编辑、历史设备封禁/踢下线与活跃播放会话终止；虚拟库/组合库动态规则聚合（同步呈现在 Emby Views 且严守用户库隔离）；纯 Go 媒体库 16:9 拼贴封面自动生成与自定义上传；片头/片尾跳过标记（Emby 客户端 `Chapters` 原生兼容 + Web 播放器悬浮「跳过片头」按钮）。
 - **运维、迁移与文件管理**：受限 Web 文件管理器（`/api/files/*`，防路径越界与符号链接逃逸）、Emby 旧配置整库迁移向导（纯 Go 无 CGO，自动识别 `root/default` 媒体库 `options.xml`/`.mblink`、`library.db` 影视元数据（`ItemPeople2` 全部演职人员、标签、章节、媒体流/外挂字幕、BoxSet 合集，合集库可像媒体库一样浏览、筛选并查看成员）与层级、`users.db` 用户、用户设置与观看进度/收藏，支持原生完整映射 + `library.db`/`users.db` 原始库快照（`snapshot_dir`），兼容 Emby 4.8 `TypedBaseItems` 与 4.9+ `MediaItems`/`ItemLinks2` 两代库结构，支持路径前缀映射、可视化目录选择与预检报告；确认导入后投递到 DB 持久化后台任务队列执行，关闭或刷新页面不会中断，向导与「后台任务」页均可实时查看条目级进度并随时取消；写入按批事务 + 主键 upsert 合并（每批 500 条一个事务，逐条 `Save` 与存在性查询被替换为一次批量装载主键表），条目视频/图片探测在同一目录内复用 5 分钟缓存，实测 5.8 万条目库由约 2 分 30 秒降到约 35 秒）、可移植 ZIP 跨库备份恢复（支持 SQLite ↔ PostgreSQL）与 SQLite 在线快照、API Key 管理（最小权限隔离 `/api/admin/*`）与管理员操作审计日志。
-- **图片管线与后台任务**：纯 Go 按需缩放（`maxWidth`/`maxHeight`）+ 本地/远程图回源内容寻址磁盘缓存 + ETag/304 + 一键清理；DB 持久化任务队列（去重/取消/重启恢复）+ SSE 实时进度推送。
+- **图片管线、无源数据封面提取与后台任务**：纯 Go 按需缩放（`maxWidth`/`maxHeight`）+ 本地/远程图回源内容寻址磁盘缓存 + ETag/304 + 一键清理；对照 Jellyfin 实现两级无元数据影片封面兜底（`EmbeddedImageProvider` 容器附件/内嵌图提取 → `VideoImageProvider` / Screen Grabber `ffmpeg` 10% 处 `bwdif`/`scale`/`thumbnail=n=24`/HDR 色调映射截帧与两段重试，支持扫描/刮削后自动异步补齐与后台手动触发，优先级严格低于本地伴生图与 TMDB 远程海报）；DB 持久化任务队列（去重/取消/重启恢复）+ SSE 实时进度推送。
 - **Emby API 兼容（对齐 Emby 4.10.2.0）**：支持 `/` 与 `/emby` 双前缀及大小写/多斜杠宽容路由、全套 Emby 鉴权头与查询参数、4.10 `HomeSections` / `Sections/:section/Items` / `MediaSegments` / `Search/Hints` / `Filters2` / `Studios` / `/embywebsocket` 保活、`NameLongIdPair` 整数 ID 与严苛 DTO 类型对齐（适配 Yamby / Infuse / VidHub / SenPlayer / Fileball / AfuseKt）、签名游标分页（`Cursor` / `NextCursor` / `X-Next-Cursor`）、Items 浏览/FTS5/pg_trgm/拼音搜索、剧集季/集/NextUp、人物列表/详情/头像、图片与外挂字幕流、PlaybackInfo、本地 HTTP Range(206) 直出、`.strm` 302 重定向、按用户可控下载开关（默认关闭）、播放进度与收藏/已看状态。
 
 - **首页「继续观看」合并「接下来观看」（v0.3.17+）**：`/emby/Users/:id/Items/Resume` 默认按 Emby 4.10 实测行为合并 NextUp——每部剧只出一条：仍在观看就保留该集，已播完则顺延到下一集未播剧集；`IncludeNextUp=false` 可退回仅进度条目。Web 首页单条 16:9 横版「继续观看」轨道（`web/src/components/WideCard.vue`）。

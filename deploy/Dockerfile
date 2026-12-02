@@ -24,9 +24,9 @@ COPY web/embed.go ./web/embed.go
 COPY --from=web-builder /src/web/dist ./web/dist
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/emby-lite ./cmd/emby-lite
 
-# ---- Stage 3: Minimal runtime image (no ffmpeg, no libvips, no Node) ----
+# ---- Stage 3: Minimal runtime image (Alpine + ffmpeg/ffprobe for embedded/frame cover extraction & probe fallback) ----
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata su-exec
+RUN apk add --no-cache ca-certificates tzdata su-exec ffmpeg
 WORKDIR /app
 COPY --from=go-builder /out/emby-lite /usr/local/bin/emby-lite
 COPY deploy/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh

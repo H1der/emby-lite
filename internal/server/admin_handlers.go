@@ -14,6 +14,7 @@ import (
 	"emby-lite/internal/backup"
 	"emby-lite/internal/cache"
 	"emby-lite/internal/config"
+	"emby-lite/internal/cover"
 	"emby-lite/internal/database"
 	"emby-lite/internal/files"
 	imgpipe "emby-lite/internal/image"
@@ -46,6 +47,7 @@ type AdminHandler struct {
 	audit     *audit.Logger
 	monitor   *monitor.LibraryMonitor
 	scheduler *scheduler.Scheduler
+	covers    *cover.Service
 }
 
 func NewAdminHandler(
@@ -85,6 +87,10 @@ func (a *AdminHandler) SetAutomation(mon *monitor.LibraryMonitor, sched *schedul
 	a.scheduler = sched
 }
 
+func (a *AdminHandler) SetCoverService(c *cover.Service) {
+	a.covers = c
+}
+
 func (a *AdminHandler) RequireAdmin() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		p, err := a.auth.AuthenticateRequest(c.Request)
@@ -110,7 +116,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.20",
+		"version":     "0.3.21",
 	})
 }
 
@@ -245,7 +251,15 @@ func (a *AdminHandler) Dashboard(c *gin.Context) {
 		"has_trgm":          a.db.HasTrgm,
 		"cache":             a.cache.BackendName(),
 		"ffprobe_available": a.scanner.Prober().HasFFprobe(),
-		"scan_concurrency":  a.scanner.Concurrency(),
+		"ffmpeg_available":  a.covers != nil && a.covers.Available(),
+		"cover_concurrency": func() int {
+			if a.covers != nil {
+				return a.covers.Concurrency()
+			}
+			return 0
+		}(),
+		"auto_extract_covers": a.covers != nil && a.covers.AutoEnabled(),
+		"scan_concurrency":    a.scanner.Concurrency(),
 		"image_cache_files": imgStats.FileCount,
 		"image_cache_bytes": imgStats.TotalBytes,
 		"scanning":          a.scanner.IsScanning() || (a.tasks != nil && (a.tasks.HasActive("scan") || a.tasks.HasActive("scan_paths"))),
@@ -716,6 +730,52 @@ func (a *AdminHandler) ProbeLibrary(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusAccepted, gin.H{"started": created, "library_id": id, "task": a.enrichTask(*t)})
+}
+
+func (a *AdminHandler) ExtractLibraryCovers(c *gin.Context) {
+	if a.covers == nil || !a.covers.Available() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "未检测到可用的 ffmpeg，无法提取影片封面"})
+		return
+	}
+	id := c.Param("id")
+	force := strings.EqualFold(c.Query("force"), "true")
+	if c.Query("sync") == "true" {
+		stats, err := a.covers.ExtractLibraryCovers(c.Request.Context(), id, force, nil)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "stats": stats})
+			return
+		}
+		c.JSON(http.StatusOK, stats)
+		return
+	}
+	msg := "等待提取影片封面"
+	if libName := a.libraryNameByID(id); libName != "" {
+		msg = "等待提取封面：" + libName
+	}
+	t, created, err := a.tasks.Enqueue("extract_covers", 4, map[string]any{
+		"library_id": id,
+		"force":      force,
+	}, msg)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{"started": created, "library_id": id, "task": a.enrichTask(*t)})
+}
+
+func (a *AdminHandler) ExtractItemCover(c *gin.Context) {
+	if a.covers == nil || !a.covers.Available() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "未检测到可用的 ffmpeg，无法提取影片封面"})
+		return
+	}
+	id := c.Param("id")
+	force := strings.EqualFold(c.Query("force"), "true")
+	stats, err := a.covers.ExtractItemCover(c.Request.Context(), id, force)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "stats": stats})
+		return
+	}
+	c.JSON(http.StatusOK, stats)
 }
 
 func (a *AdminHandler) ScanAll(c *gin.Context) {

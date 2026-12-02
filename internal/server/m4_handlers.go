@@ -302,7 +302,7 @@ func (a *AdminHandler) GenerateLibraryCover(c *gin.Context) {
 		q := a.db.Gorm.Table("item_images").
 			Select("item_images.source_ref").
 			Joins("JOIN items ON items.id = item_images.item_id").
-			Where("items.soft_deleted_at IS NULL AND item_images.kind = ? AND item_images.source_type = ?", "Primary", "local")
+			Where("items.soft_deleted_at IS NULL AND item_images.kind = ? AND item_images.source_type IN ?", "Primary", []string{"local", "extracted", "upload"})
 		if len(rule.LibraryIDs) > 0 {
 			q = q.Where("items.library_id IN ?", rule.LibraryIDs)
 		}
@@ -322,7 +322,7 @@ func (a *AdminHandler) GenerateLibraryCover(c *gin.Context) {
 		_ = a.db.Gorm.Table("item_images").
 			Select("item_images.source_ref").
 			Joins("JOIN items ON items.id = item_images.item_id").
-			Where("items.library_id = ? AND items.soft_deleted_at IS NULL AND item_images.kind = ? AND item_images.source_type = ?", libID, "Primary", "local").
+			Where("items.library_id = ? AND items.soft_deleted_at IS NULL AND item_images.kind = ? AND item_images.source_type IN ?", libID, "Primary", []string{"local", "extracted", "upload"}).
 			Order("items.added_at DESC").
 			Limit(4).
 			Pluck("source_ref", &posterPaths).Error

@@ -570,7 +570,9 @@ func (s *Service) hasCompleteMetadata(item *model.Item) bool {
 		return false
 	}
 	var imgCount int64
-	s.db.Gorm.Model(&model.ItemImage{}).Where("item_id = ? AND kind = ?", item.ID, "Primary").Count(&imgCount)
+	s.db.Gorm.Model(&model.ItemImage{}).
+		Where("item_id = ? AND kind = ? AND source_type IN ?", item.ID, "Primary", []string{"local", "remote", "upload"}).
+		Count(&imgCount)
 	return imgCount > 0
 }
 

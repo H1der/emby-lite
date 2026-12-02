@@ -785,12 +785,17 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 
 		imageTags := map[string]string{}
 		backdropTags := []string{}
+		var primaryImgWidth, primaryImgHeight int
 		for _, img := range imagesByItem[item.ID] {
 			signed := h.signTag(p, item.ID, img.Kind, img.Tag)
 			if strings.EqualFold(img.Kind, "Backdrop") {
 				backdropTags = append(backdropTags, signed)
 			} else if _, exists := imageTags[img.Kind]; !exists {
 				imageTags[img.Kind] = signed
+				if strings.EqualFold(img.Kind, "Primary") && img.Width > 0 && img.Height > 0 {
+					primaryImgWidth = img.Width
+					primaryImgHeight = img.Height
+				}
 			}
 		}
 
@@ -827,6 +832,9 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		aspectRatio := 2.0 / 3.0
 		if item.Type == "Episode" {
 			aspectRatio = 16.0 / 9.0
+		}
+		if primaryImgWidth > 0 && primaryImgHeight > 0 {
+			aspectRatio = float64(primaryImgWidth) / float64(primaryImgHeight)
 		}
 
 		modifiedAt := item.UpdatedAt
