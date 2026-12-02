@@ -300,6 +300,10 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 	var seasonTypeIDs []string
 	var boxsetTypeIDs []string
 	var folderTypeIDs []string
+	// folderDirs keeps the directories behind Folder items so their child count can
+	// include items that live in that directory but hang off another parent (Emby
+	// allows an episode to sit under a Season while its file lives in the folder).
+	folderDirs := make(map[string]string, 8)
 	needLightSource := !mask.MediaSources && (mask.Path || mask.Container)
 	for i := range items {
 		it := &items[i]
@@ -345,6 +349,9 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		// not consistent about requesting Counts for folder listings.
 		if it.Type == "Folder" {
 			folderTypeIDs = append(folderTypeIDs, it.ID)
+			if dir := strings.TrimSpace(it.DirPath); dir != "" {
+				folderDirs[dir] = it.ID
+			}
 		}
 	}
 
@@ -804,6 +811,30 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			Scan(&cnts).Error
 		for _, cr := range cnts {
 			folderChildCounts[cr.ParentID] = cr.Cnt
+		}
+		if len(folderDirs) > 0 {
+			dirs := make([]string, 0, len(folderDirs))
+			for dir := range folderDirs {
+				dirs = append(dirs, dir)
+			}
+			type dirCntRow struct {
+				DirPath string
+				Cnt     int64
+			}
+			var dirCnts []dirCntRow
+			// Only the extra items are counted here: anything already parented to a
+			// folder was included by the parent_id query above.
+			_ = rdb.Table("items").
+				Select("dir_path, COUNT(*) AS cnt").
+				Where("dir_path IN ? AND soft_deleted_at IS NULL AND type IN ? AND parent_id NOT IN ?",
+					dirs, []string{"Movie", "Episode"}, folderTypeIDs).
+				Group("dir_path").
+				Scan(&dirCnts).Error
+			for _, dc := range dirCnts {
+				if id, ok := folderDirs[dc.DirPath]; ok {
+					folderChildCounts[id] += dc.Cnt
+				}
+			}
 		}
 	}
 

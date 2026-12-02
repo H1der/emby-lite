@@ -648,3 +648,97 @@ func TestEmby49MediaItemsSchemaMigration(t *testing.T) {
 		t.Fatalf("boxsets library kind was not upgraded: %q", upgradedLib.Kind)
 	}
 }
+
+// TestEmbyMigrationKeepsGroupingFolderHierarchy mirrors the real library shape that
+// broke the client's folder tab: Emby stores a grouping directory (type=3) whose
+// children are series directories (also type=3), and each of those owns one series
+// (type=6). Flattening every series onto the library root leaves the grouping folder
+// browsable but empty, so the migration must keep the intermediate Folder items and
+// hang the series under them.
+func TestEmbyMigrationKeepsGroupingFolderHierarchy(t *testing.T) {
+	tmp := t.TempDir()
+	libraryPath := filepath.Join(tmp, "library.db")
+
+	lDB, err := gorm.Open(sqlite.Open(libraryPath), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = lDB.Exec(`CREATE TABLE MediaItems (
+		Id INTEGER PRIMARY KEY, type INTEGER, ParentId INTEGER, Path TEXT, Name TEXT, IndexNumber INTEGER, UserDataKeyId INTEGER
+	)`).Error
+	_ = lDB.Exec(`CREATE TABLE ItemLinks2 (ItemId INTEGER, Type INTEGER, LinkedId INTEGER, LinkOrder INTEGER)`).Error
+	_ = lDB.Exec(`CREATE TABLE ItemExtradataTypes (ExtradataTypeId INTEGER PRIMARY KEY, Name TEXT)`).Error
+	_ = lDB.Exec(`CREATE TABLE ItemExtradata (ItemId INTEGER, ExtradataTypeId INTEGER, Value TEXT, PRIMARY KEY (ItemId, ExtradataTypeId))`).Error
+	_ = lDB.Exec(`INSERT INTO ItemExtradataTypes (ExtradataTypeId, Name) VALUES (2, 'LibraryOptions')`).Error
+
+	// Library item (CollectionFolder) plus the physical root it links to.
+	_ = lDB.Exec(`INSERT INTO MediaItems (Id, type, ParentId, Path, Name) VALUES
+		(1, 1, NULL, NULL, 'root'),
+		(2, 2, 1, NULL, 'Media Folders'),
+		(10, 4, 2, NULL, '电视节目'),
+		(11, 3, 1, '/media/tv', '电视节目')`).Error
+	// Auto series grouping is off so the fixture keeps one series per directory,
+	// which is what this test is about (Emby itself groups only on request).
+	_ = lDB.Exec(`INSERT INTO ItemExtradata (ItemId, ExtradataTypeId, Value) VALUES (10, 2, '{"ContentType":"tvshows","PathInfos":[{"Path":"/media/tv"}],"EnableAutomaticSeriesGrouping":false}')`).Error
+	_ = lDB.Exec(`INSERT INTO ItemLinks2 (ItemId, Type, LinkedId, LinkOrder) VALUES (10, 8, 11, 0)`).Error
+
+	// Exactly how Emby stores a grouped show: one Folder for the grouping directory
+	// and one Series per season directory, where the Series' own path *is* that
+	// directory (Emby does not create separate items for them).
+	_ = lDB.Exec(`INSERT INTO MediaItems (Id, type, ParentId, Path, Name) VALUES
+		(100, 3, 11, '/media/tv/生活大爆炸', '生活大爆炸'),
+		(110, 6, 100, '/media/tv/生活大爆炸/生活大爆炸S01', '生活大爆炸S01'),
+		(111, 6, 100, '/media/tv/生活大爆炸/生活大爆炸S02', '生活大爆炸S02')`).Error
+	sqlL, _ := lDB.DB()
+	_ = sqlL.Close()
+
+	cfg := config.Default()
+	cfg.Database.Type = "sqlite"
+	cfg.Database.SQLitePath = filepath.Join(tmp, "target.db")
+	db, err := database.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	svc := NewService(db)
+	req := EmbyMigrationRequest{EmbyConfigDir: tmp, LibraryDBPath: libraryPath, SnapshotDir: t.TempDir()}
+	if _, err := svc.Import(req); err != nil {
+		t.Fatalf("Import failed: %v", err)
+	}
+
+	var lib model.Library
+	if err := db.Gorm.Where("name = ?", "电视节目").First(&lib).Error; err != nil {
+		t.Fatalf("library missing: %v", err)
+	}
+	var group model.Item
+	if err := db.Gorm.Where("name = ? AND type = ?", "生活大爆炸", "Folder").First(&group).Error; err != nil {
+		t.Fatalf("grouping folder was not migrated as a Folder item: %v", err)
+	}
+	if group.ParentID != lib.ID || !group.IsFolder || group.DirPath != "/media/tv/生活大爆炸" {
+		t.Fatalf("grouping folder misplaced: %+v", group)
+	}
+	for _, name := range []string{"生活大爆炸S01", "生活大爆炸S02"} {
+		var series model.Item
+		if err := db.Gorm.Where("name = ? AND type = ?", name, "Series").First(&series).Error; err != nil {
+			t.Fatalf("series %q missing: %v", name, err)
+		}
+		if series.ParentID != group.ID {
+			t.Fatalf("series %q should hang under the grouping folder %q, got parent %q", name, group.ID, series.ParentID)
+		}
+		if !series.IsFolder {
+			t.Fatalf("series %q must be IsFolder like Emby reports it", name)
+		}
+	}
+	// Emby has no separate item for a per-series directory: the Series owns that
+	// path, so the migration must not invent an extra Folder next to it.
+	var extraFolders int64
+	if err := db.Gorm.Model(&model.Item{}).
+		Where("library_id = ? AND type = ? AND id <> ?", lib.ID, "Folder", group.ID).
+		Count(&extraFolders).Error; err != nil {
+		t.Fatal(err)
+	}
+	if extraFolders != 0 {
+		t.Fatalf("unexpected extra folders for per-series directories: %d", extraFolders)
+	}
+}

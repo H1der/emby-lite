@@ -202,15 +202,20 @@ func TestEmbyFolderTabSortOrder(t *testing.T) {
 	s1Dir := filepath.Join(groupDir, "生活大爆炸S01")
 	s2Dir := filepath.Join(groupDir, "生活大爆炸S02")
 	metadataDir := filepath.Join(s1Dir, "metadata")
-	for _, dir := range []string{s1Dir, s2Dir, metadataDir} {
+	// A series that sits directly at the library root, exactly like the real
+	// server where most shows are not wrapped in a grouping directory. This is
+	// what used to rank ahead of the folder in the client's folders tab.
+	looseSeasonDir := filepath.Join(root, "A计划", "Season 1")
+	for _, dir := range []string{s1Dir, s2Dir, metadataDir, looseSeasonDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for path, body := range map[string]string{
-		filepath.Join(s1Dir, "生活大爆炸.S01E01.strm"): "https://example.com/s01e01.mp4\n",
-		filepath.Join(s2Dir, "生活大爆炸.S02E01.strm"): "https://example.com/s02e01.mp4\n",
-		filepath.Join(metadataDir, "poster.json"): "{}",
+		filepath.Join(s1Dir, "生活大爆炸.S01E01.strm"):        "https://example.com/s01e01.mp4\n",
+		filepath.Join(s2Dir, "生活大爆炸.S02E01.strm"):        "https://example.com/s02e01.mp4\n",
+		filepath.Join(metadataDir, "poster.json"):              "{}",
+		filepath.Join(looseSeasonDir, "A计划.S01E01.strm"): "https://example.com/ajh01.mp4\n",
 	} {
 		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 			t.Fatal(err)
@@ -257,9 +262,19 @@ func TestEmbyFolderTabSortOrder(t *testing.T) {
 	if len(resp.Items) == 0 {
 		t.Fatalf("folder tab returned nothing")
 	}
-	// The first entry must be the browsable directory, not a series.
+	// The first entry must be the browsable directory, not a series. A series
+	// that lives at the library root (A计划, which sorts before 生活大爆炸 by
+	// path) is the case that regressed on the real server: is_folder is true
+	// for both Series and Folder, so ranking on is_folder alone let Filename
+	// decide and the series came first.
 	if resp.Items[0].Type != "Folder" || resp.Items[0].Name != "生活大爆炸" {
 		t.Fatalf("folders must sort before series in ascending order, first item was %+v (all: %+v)", resp.Items[0], resp.Items)
+	}
+	if len(resp.Items) != 2 {
+		t.Fatalf("expected the folder plus the root-level series, got %+v", resp.Items)
+	}
+	if resp.Items[1].Type != "Series" {
+		t.Fatalf("the root-level series should follow the folder, got %+v", resp.Items[1])
 	}
 	// metadata directories are scraper artefacts and must never be listed.
 	for _, it := range resp.Items {
@@ -291,5 +306,127 @@ func TestEmbyFolderTabSortOrder(t *testing.T) {
 		if it.ParentID != folderID {
 			t.Fatalf("series should hang under the folder %q, got %q", folderID, it.ParentID)
 		}
+	}
+}
+
+// TestEmbyFolderBrowsingMultiParentItems covers libraries migrated from Emby where
+// an item lives in more than one place: Emby's AncestorIds2 lets an episode hang
+// under a Season while its file still sits inside a directory that is also a
+// browsable folder. emby-lite stores a single parent_id, so the folder used to
+// come back empty. Browsing it must fall back to the directory and report the
+// child count accordingly.
+func TestEmbyFolderBrowsingMultiParentItems(t *testing.T) {
+	srv, tmp := setupTestServer(t)
+	h := srv.Handler
+
+	rec := doJSON(t, h, http.MethodPost, "/api/web/setup", "", map[string]any{
+		"username":    "admin",
+		"password":    "{{SECRET_y8ejvbmx}}",
+		"server_name": "EmbyLite MultiParent",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("setup failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var setupResp struct {
+		AccessToken string `json:"access_token"`
+		User        struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &setupResp); err != nil {
+		t.Fatalf("parse setup: %v", err)
+	}
+	tok, uid := setupResp.AccessToken, setupResp.User.ID
+
+	root := filepath.Join(tmp, "tv")
+	seriesDir := filepath.Join(root, "英雄联盟")
+	seasonDir := filepath.Join(seriesDir, "Season 2")
+	if err := os.MkdirAll(seasonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Arcane.S02E01.strm", "Arcane.S02E02.strm"} {
+		if err := os.WriteFile(filepath.Join(seasonDir, name), []byte("https://example.com/e.mp4\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rec = doJSON(t, h, http.MethodPost, "/api/admin/libraries", tok, map[string]any{
+		"name": "电视节目", "kind": "tvshows", "paths": []string{root},
+		"auto_group_series": false, "auto_merge_versions": false,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create tv lib failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var tvLib struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &tvLib)
+	if rec = doJSON(t, h, http.MethodPost, "/api/admin/libraries/"+tvLib.ID+"/scan?sync=true", tok, nil); rec.Code != http.StatusOK {
+		t.Fatalf("scan failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Simulate the migrated shape: a folder whose directory holds the episodes,
+	// while those episodes stay parented to their season.
+	var season struct {
+		ID      string
+		DirPath string
+	}
+	if err := srv.DB.Gorm.Table("items").
+		Select("id, dir_path").
+		Where("library_id = ? AND type = ? AND soft_deleted_at IS NULL", tvLib.ID, "Season").
+		Scan(&season).Error; err != nil {
+		t.Fatalf("load season: %v", err)
+	}
+	if season.ID == "" {
+		t.Fatalf("season item missing")
+	}
+	folderID := "multi-parent-folder"
+	if err := srv.DB.Gorm.Exec(`INSERT INTO items (id, library_id, parent_id, type, name, sort_name, is_folder, dir_path, scan_key, random_key, added_at, created_at, updated_at)
+		VALUES (?, ?, ?, 'Folder', ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), datetime('now'))`,
+		folderID, tvLib.ID, tvLib.ID, "英雄联盟S02", "英雄联盟S02", true, season.DirPath,
+		"folder:"+tvLib.ID+":"+season.DirPath, "rnd-multiparent").Error; err != nil {
+		t.Fatalf("insert folder: %v", err)
+	}
+
+	type item struct {
+		ID       string `json:"ID"`
+		Name     string `json:"Name"`
+		Type     string `json:"Type"`
+		ParentID string `json:"ParentId"`
+	}
+	rec = doJSON(t, h, http.MethodGet, "/emby/Users/"+uid+"/Items?ParentId="+folderID+
+		"&IncludeItemTypes=Movie,Series,Video,Folder&SortBy=IsFolder,Filename,SortName&SortOrder=Ascending&Limit=30", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("folder browse failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Items            []item `json:"Items"`
+		TotalRecordCount int    `json:"TotalRecordCount"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if resp.TotalRecordCount != 2 || len(resp.Items) != 2 {
+		t.Fatalf("folder should list the two episodes living in its directory, got total=%d items=%+v", resp.TotalRecordCount, resp.Items)
+	}
+	for _, it := range resp.Items {
+		if it.Type != "Episode" {
+			t.Fatalf("expected episodes inside the folder, got %+v", it)
+		}
+	}
+
+	// The folder card must advertise that content.
+	rec = doJSON(t, h, http.MethodGet, "/emby/Items/"+folderID, tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("folder detail failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var detail struct {
+		ChildCount int `json:"ChildCount"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("parse detail: %v", err)
+	}
+	if detail.ChildCount != 2 {
+		t.Fatalf("folder ChildCount should count directory items, got %d", detail.ChildCount)
 	}
 }

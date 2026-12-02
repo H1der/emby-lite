@@ -25,7 +25,11 @@ const (
 	// v7: folder browsing (Emby Folder items, ChildCount, Video type expansion).
 	// v8: IsFolder sort is Emby-faithful (containers first) and scanned Series/Season
 	// rows now report is_folder=true, so cached item lists must be rebuilt.
-	dtoCacheVersion = "v8"
+	// v9: IsFolder ranking puts real directory entries (type=Folder) ahead of the
+	// other containers, so folder-tab pages must be rebuilt again.
+	// v10: folder listings also surface media that lives in the folder's directory
+	// but is parented elsewhere (Emby AncestorIds2 allows multiple homes).
+	dtoCacheVersion = "v10"
 )
 
 type jsonFlightCall struct {

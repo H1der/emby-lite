@@ -745,9 +745,18 @@ func (h *Handler) GetItems(c *gin.Context) {
 				if recursive || searchTerm != "" {
 					q = q.Where("(items.parent_id = ? OR items.dir_path = ? OR items.dir_path LIKE ? ESCAPE '\\')",
 						parentID, pItem.DirPath, escapeSQLLike(pItem.DirPath)+string(filepath.Separator)+"%")
-				} else {
-					q = q.Where("items.parent_id = ?", parentID)
-				}
+			} else {
+				// Emby lets an item live in more than one place (AncestorIds2), so an
+				// episode can sit under a Season while its file still lives in the
+				// folder the user clicked. Matching the exact directory keeps those
+				// items reachable without pulling in the whole subtree. The folder
+				// itself carries that directory as its DirPath, hence the id guard.
+				// Only media files are matched through the directory: containers
+				// (Series/Season) already have a home in the hierarchy and would
+				// otherwise be listed twice.
+				q = q.Where("(items.parent_id = ? OR (items.dir_path = ? AND items.type IN ?))",
+					parentID, pItem.DirPath, []string{"Movie", "Episode"})
+			}
 			default:
 				q = q.Where("items.parent_id = ?", parentID)
 			}
@@ -3410,10 +3419,12 @@ func buildOrderClauseWithOpts(sortBy, sortOrder string, opts orderBuildOpts) str
 			clauses = append(clauses, "RANDOM()")
 			isRandom = true
 		case "isfolder":
-			// Emby's IsFolderComparer yields 0 for folders and 1 for everything else, so
-			// an ascending order lists browsable containers first. The previous 1/0 form
-			// was inverted, which pushed folders behind the media they contain.
-			clauses = append(clauses, "CASE WHEN items.is_folder THEN 0 ELSE 1 END "+dir)
+			// Emby's IsFolderComparer yields 0 for folders and 1 for everything
+			// else, so an ascending order lists browsable containers first. Real
+			// directory entries rank ahead of the other containers (Series/Season
+			// also report is_folder=true) so a client asking for
+			// IncludeItemTypes=Movie,Series,Video,Folder sees the folders first.
+			clauses = append(clauses, "CASE WHEN items.type = 'Folder' THEN 0 WHEN items.is_folder THEN 1 ELSE 2 END "+dir)
 		case "sortname", "name", "default", "seriessortname":
 			clauses = append(clauses, sortExpr+" "+dir)
 		case "productionyear":
