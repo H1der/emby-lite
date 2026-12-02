@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"emby-lite/internal/model"
@@ -168,4 +169,135 @@ func TestBuildFolderPlanSkipsSeriesDirs(t *testing.T) {
 	if got := plan.parentItemID(lib, seriesDir); got != plan.byDir[groupDir] {
 		t.Fatalf("series should hang under the grouping folder, got %q", got)
 	}
+}
+
+// TestScanLibraryIgnoresMetadataDirs guards the Emby ignore patterns: a
+// "metadata" directory holds scraper artefacts, never media, so it must not be
+// materialized as a browsable Folder. Real Emby libraries contain none.
+func TestScanLibraryIgnoresMetadataDirs(t *testing.T) {
+	db := openScannerTestDB(t)
+	svc := NewService(db, nil)
+
+	root := t.TempDir()
+	movieDir := filepath.Join(root, "盗梦空间 (2010)")
+	metadataDir := filepath.Join(movieDir, "metadata")
+	for _, dir := range []string{movieDir, metadataDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(movieDir, "盗梦空间 (2010).strm"), []byte("https://example.com/inception.mp4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(metadataDir, "poster.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pathsJSON, _ := json.Marshal([]string{root})
+	lib := model.Library{ID: "lib-ignore-metadata", Name: "Movies", Kind: "movies", PathsJSON: string(pathsJSON), Status: "idle"}
+	if err := db.Gorm.Create(&lib).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ScanLibrary(context.Background(), lib.ID); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+
+	var folders []model.Item
+	if err := db.Read().Where("library_id = ? AND type = ? AND soft_deleted_at IS NULL", lib.ID, "Folder").Find(&folders).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range folders {
+		if strings.EqualFold(filepath.Base(f.DirPath), "metadata") {
+			t.Fatalf("metadata directory must be ignored, got folder %+v", f)
+		}
+	}
+	if len(folders) != 0 {
+		t.Fatalf("expected no folders, got %d: %+v", len(folders), folders)
+	}
+}
+
+// TestScanReparentsFlattenedSeries reproduces the reported bug: the Emby
+// migration attached grouping-folder children (Series) to the library root, so
+// opening the grouping folder returned nothing. A rescan must re-attach them
+// without re-ingesting the (unchanged) media files.
+func TestScanReparentsFlattenedSeries(t *testing.T) {
+	db := openScannerTestDB(t)
+	svc := NewService(db, nil)
+
+	root := t.TempDir()
+	groupDir := filepath.Join(root, "生活大爆炸")
+	s1 := filepath.Join(groupDir, "生活大爆炸S01")
+	s2 := filepath.Join(groupDir, "生活大爆炸S02")
+	for _, dir := range []string{s1, s2} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{
+		filepath.Join(s1, "生活大爆炸.S01E01.strm"): "https://example.com/s01e01.mp4\n",
+		filepath.Join(s2, "生活大爆炸.S02E01.strm"): "https://example.com/s02e01.mp4\n",
+	}
+	for path, body := range files {
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pathsJSON, _ := json.Marshal([]string{root})
+	// Auto-grouping would merge the two similarly named series; this test is about
+	// the parent chain, so keep consolidation out of the way.
+	lib := model.Library{ID: "lib-reparent", Name: "TV", Kind: "tvshows", PathsJSON: string(pathsJSON), Status: "idle"}
+	if err := db.Gorm.Create(&lib).Error; err != nil {
+		t.Fatal(err)
+	}
+	// The columns default to true in the schema; turn them off explicitly so the
+	// test observes the parent chain instead of series consolidation.
+	if err := db.Gorm.Model(&model.Library{}).Where("id = ?", lib.ID).
+		UpdateColumns(map[string]any{"auto_merge_versions": false, "auto_group_series": false}).Error; err != nil {
+		t.Fatal(err)
+	}
+	lib.AutoMergeVersions = false
+	lib.AutoGroupSeries = false
+	if _, err := svc.ScanLibrary(context.Background(), lib.ID); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+
+	var group model.Item
+	if err := db.Read().Where("library_id = ? AND type = ? AND soft_deleted_at IS NULL AND name = ?", lib.ID, "Folder", "生活大爆炸").First(&group).Error; err != nil {
+		t.Fatalf("grouping folder missing: %v", err)
+	}
+	assertSeriesParent := func(stage string) {
+		t.Helper()
+		var series []model.Item
+		if err := db.Read().Where("library_id = ? AND type = ? AND soft_deleted_at IS NULL", lib.ID, "Series").Find(&series).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(series) != 2 {
+			t.Fatalf("%s: expected 2 series, got %d: %+v", stage, len(series), series)
+		}
+		for _, s := range series {
+			if s.ParentID != group.ID {
+				t.Fatalf("%s: series %q should hang under the grouping folder %q, got %q", stage, s.Name, group.ID, s.ParentID)
+			}
+		}
+	}
+	assertSeriesParent("after first scan")
+
+	// Simulate the flattened migration: everything points at the library root.
+	if err := db.Gorm.Model(&model.Item{}).
+		Where("library_id = ? AND type = ?", lib.ID, "Series").
+		Update("parent_id", lib.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Gorm.Model(&model.Item{}).
+		Where("library_id = ? AND type = ?", lib.ID, "Season").
+		Update("parent_id", lib.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// Rescanning unchanged media must repair the parent chain.
+	if _, err := svc.ScanLibrary(context.Background(), lib.ID); err != nil {
+		t.Fatalf("rescan: %v", err)
+	}
+	assertSeriesParent("after rescan")
 }

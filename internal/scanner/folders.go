@@ -135,6 +135,12 @@ func buildFolderPlanScoped(libID string, roots, scanned []string, snapshots map[
 			continue
 		}
 		if _, keep := plan.known[clean]; !keep {
+			// A season directory is represented by a Season item, never by a Folder.
+			// This is decided from the name alone so a season whose files were all
+			// skipped (or that is currently empty) still never turns into a Folder.
+			if ParseSeasonDir(filepath.Base(clean)) >= 0 {
+				continue
+			}
 			// Emby's CollapseSingleItemFolders: a directory with a single video and
 			// no sub-directories is represented by that video itself.
 			if childCount[clean] == 0 && videoCounts[clean] == 1 {
@@ -356,4 +362,42 @@ func (s *Service) cleanupStaleFolders(lib *model.Library, plan *folderPlan, seen
 		}
 	}
 	return removed
+}
+
+// reparentExistingItems fixes the parent_id of items that already exist but are
+// attached to the wrong container. The Emby migration flattened "directory
+// grouping folder -> Series/Movie" hierarchies onto the library root, and
+// incremental scans skip unchanged files, so without this pass those items would
+// keep pointing at the library and a folder would stay an empty shell.
+//
+// Only items whose directory is covered by this scan run are considered, so a
+// partial scan never rewrites rows outside its scope.
+func (s *Service) reparentExistingItems(lib *model.Library, plan *folderPlan, seenItems map[string]bool) int {
+	if plan == nil || len(plan.byDir) == 0 {
+		return 0
+	}
+	var rows []model.Item
+	if err := s.db.Read().
+		Select("id, parent_id, type, dir_path").
+		Where("library_id = ? AND soft_deleted_at IS NULL AND type IN ?", lib.ID, []string{"Series", "Movie"}).
+		Find(&rows).Error; err != nil {
+		return 0
+	}
+	moved := 0
+	for _, row := range rows {
+		if row.DirPath == "" || !plan.inScannedScope(row.DirPath) {
+			continue
+		}
+		want := plan.parentItemID(lib, row.DirPath)
+		if want == "" || want == row.ParentID {
+			continue
+		}
+		if err := s.db.Gorm.Model(&model.Item{}).
+			Where("id = ?", row.ID).
+			Update("parent_id", want).Error; err == nil {
+			moved++
+			seenItems[want] = true
+		}
+	}
+	return moved
 }

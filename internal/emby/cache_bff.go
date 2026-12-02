@@ -23,7 +23,9 @@ const (
 	hotCacheTTL = 60 * time.Second
 	// v6: item DTOs now carry BaseItemDto.Collections and dtoFieldMask gained a bit.
 	// v7: folder browsing (Emby Folder items, ChildCount, Video type expansion).
-	dtoCacheVersion = "v7"
+	// v8: IsFolder sort is Emby-faithful (containers first) and scanned Series/Season
+	// rows now report is_folder=true, so cached item lists must be rebuilt.
+	dtoCacheVersion = "v8"
 )
 
 type jsonFlightCall struct {

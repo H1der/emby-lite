@@ -306,7 +306,13 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 				}
 			}
 		}
+		if plan != nil {
+			if moved := s.reparentExistingItems(&lib, plan, seenItems); moved > 0 {
+				slog.Info("reparented items into folder entries during partial scan", "library", lib.Name, "items", moved)
+			}
+		}
 	}
+
 
 	// Prepare and ingest changed/new items.
 	if len(toIngest) > 0 && ctx.Err() == nil {

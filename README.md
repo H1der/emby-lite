@@ -15,7 +15,7 @@
 
 - **首页「继续观看」合并「接下来观看」（v0.3.17+）**：`/emby/Users/:id/Items/Resume` 默认按 Emby 4.10 实测行为合并 NextUp——每部剧只出一条：仍在观看就保留该集，已播完则顺延到下一集未播剧集；`IncludeNextUp=false` 可退回仅进度条目。Web 首页单条 16:9 横版「继续观看」轨道（`web/src/components/WideCard.vue`）。
 
-- **媒体库文件夹浏览（v0.3.24+）**：与 Emby 一致，扫描会为库内目录生成可浏览的 `Folder` 条目（单片目录按 Emby `CollapseSingleItemFolders` 折叠为影片本身），`ParentId=<文件夹>` 返回该目录自己的子项而不是整个媒体库的影视；`IncludeItemTypes=Video` 自动展开为 `Movie,Episode`，`SortBy=IsFolder,...` 文件夹优先排序、`/Items/:id/Children`、`/Items/Filters?ParentId=<文件夹>` 均按目录作用域工作；迁移同步保留 Emby 4.8/4.9 的目录层级（`type=3` / `.folder`），Web 端文件夹卡片可直接点入浏览。
+- **媒体库文件夹浏览（v0.3.24+）**：与 Emby 一致，扫描会为库内目录生成可浏览的 `Folder` 条目（单片目录按 Emby `CollapseSingleItemFolders` 折叠为影片本身），`ParentId=<文件夹>` 返回该目录自己的子项而不是整个媒体库的影视；`IncludeItemTypes=Video` 自动展开为 `Movie,Episode`，`SortBy=IsFolder,...` 文件夹优先排序、`/Items/:id/Children`、`/Items/Filters?ParentId=<文件夹>` 均按目录作用域工作；迁移同步保留 Emby 4.8/4.9 的目录层级（`type=3` / `.folder`），Web 端文件夹卡片可直接点入浏览。v0.3.25 起 `SortBy=IsFolder` 与 Emby `IsFolderComparer` 一致（升序时文件夹排在剧集之前），刮削遗留目录（`metadata` 等）不再被扫描成空文件夹，扫描还会把被旧版迁移压平到库根的剧集/影片重挂回其目录，因此客户端「文件夹」页签只列出真正可浏览的目录。
 完整架构设计与细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ## 快速开始

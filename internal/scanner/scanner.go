@@ -385,6 +385,15 @@ func isIgnoredDirName(name string) bool {
 		strings.EqualFold(name, "lost+found") ||
 		strings.EqualFold(name, "extrafanart") ||
 		strings.EqualFold(name, "extrathumbs") ||
+		strings.EqualFold(name, "metadata") ||
+		strings.EqualFold(name, "ps3_update") ||
+		strings.EqualFold(name, "ps3_vprm") ||
+		strings.EqualFold(name, "subs") ||
+		strings.EqualFold(name, ".wd_tv") ||
+		strings.EqualFold(name, ".snapshots") ||
+		strings.EqualFold(name, ".snapshot") ||
+		strings.EqualFold(name, "TempRec") ||
+		strings.EqualFold(name, "TempSBE") ||
 		strings.HasSuffix(strings.ToLower(name), ".trickplay")
 }
 
@@ -1023,6 +1032,11 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 				}
 			}
 		}
+		if plan != nil {
+			if moved := s.reparentExistingItems(&lib, plan, seenItems); moved > 0 {
+				slog.Info("reparented items into folder entries", "library", lib.Name, "items", moved)
+			}
+		}
 	}
 
 	// Stage 5: Concurrent I/O preparation (NFO parsing, pure-Go native header probing, image/sub discovery).
@@ -1631,7 +1645,7 @@ func (s *Service) prepareMediaSource(ctx context.Context, filePath, versionLabel
 		for _, sub := range sd.Subtitle {
 			probeStreams = append(probeStreams, map[string]any{
 				"Type": "Subtitle", "Index": idx, "Codec": sub.Codec,
-				"Language": sub.Language,
+				"Language":  sub.Language,
 				"IsDefault": false, "IsForced": false, "IsExternal": false,
 				"IsInterlaced": false, "IsHearingImpaired": false,
 				"IsTextSubtitleStream": true, "SupportsExternalStream": false,
@@ -1809,6 +1823,7 @@ func (s *Service) ensureSeriesTx(tx *gorm.DB, lib *model.Library, ps *preparedSe
 		LibraryID:       lib.ID,
 		ParentID:        plan.parentItemID(lib, ps.dir),
 		Type:            "Series",
+		IsFolder:        true,
 		Name:            ps.title,
 		OriginalName:    ps.origTitle,
 		SortName:        ps.sortTitle,
@@ -1871,6 +1886,7 @@ func (s *Service) ensureSeasonTx(tx *gorm.DB, lib *model.Library, series *model.
 		ParentID:      series.ID,
 		SeriesID:      series.ID,
 		Type:          "Season",
+		IsFolder:      true,
 		Name:          pSeas.name,
 		SortName:      fmt.Sprintf("%03d", pSeas.seasonNum),
 		Overview:      pSeas.overview,

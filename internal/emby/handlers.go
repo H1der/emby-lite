@@ -3410,7 +3410,10 @@ func buildOrderClauseWithOpts(sortBy, sortOrder string, opts orderBuildOpts) str
 			clauses = append(clauses, "RANDOM()")
 			isRandom = true
 		case "isfolder":
-			clauses = append(clauses, "CASE WHEN items.is_folder THEN 1 ELSE 0 END "+dir)
+			// Emby's IsFolderComparer yields 0 for folders and 1 for everything else, so
+			// an ascending order lists browsable containers first. The previous 1/0 form
+			// was inverted, which pushed folders behind the media they contain.
+			clauses = append(clauses, "CASE WHEN items.is_folder THEN 0 ELSE 1 END "+dir)
 		case "sortname", "name", "default", "seriessortname":
 			clauses = append(clauses, sortExpr+" "+dir)
 		case "productionyear":
