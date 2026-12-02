@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"strconv"
 	"strings"
 
 	"emby-lite/internal/model"
@@ -24,6 +25,11 @@ type itemBatch struct {
 	db     *gorm.DB
 	hasFTS bool
 	rows   []itemBatchRow
+
+	// firstErr keeps the error that rejected the first whole batch. Rows are retried one
+	// by one afterwards, which is useful for salvaging data but hides the cause; the
+	// migration reports this error in its warnings instead of only a failed-row count.
+	firstErr error
 }
 
 // itemBatchRow is one migrated item together with the ancillary rows written with it.
@@ -67,6 +73,8 @@ func (b *itemBatch) flush() int {
 
 	if err := b.writeRows(rows); err == nil {
 		return 0
+	} else if b.firstErr == nil {
+		b.firstErr = err
 	}
 
 	failed := 0
@@ -231,7 +239,19 @@ func (b *itemBatch) replaceChapters(tx *gorm.DB, rows []itemBatchRow) error {
 	if len(chapters) == 0 {
 		return nil
 	}
-	return tx.CreateInBatches(chapters, batchSize).Error
+	// Emby can repeat a chapter index; the table's primary key is (item_id, index_num),
+	// so keep the first row per index instead of failing the whole batch.
+	seen := make(map[string]struct{}, len(chapters))
+	unique := chapters[:0]
+	for _, c := range chapters {
+		key := c.ItemID + "|" + strconv.Itoa(c.IndexNum)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, c)
+	}
+	return tx.CreateInBatches(unique, batchSize).Error
 }
 
 func (b *itemBatch) replaceSubtitles(tx *gorm.DB, rows []itemBatchRow) error {
@@ -253,7 +273,18 @@ func (b *itemBatch) replaceSubtitles(tx *gorm.DB, rows []itemBatchRow) error {
 	if len(subs) == 0 {
 		return nil
 	}
-	return tx.CreateInBatches(subs, batchSize).Error
+	// Same guard for subtitles: duplicate ids inside one statement are rejected by
+	// PostgreSQL even though SQLite tolerates them.
+	seen := make(map[string]struct{}, len(subs))
+	unique := subs[:0]
+	for _, sub := range subs {
+		if _, ok := seen[sub.ID]; ok {
+			continue
+		}
+		seen[sub.ID] = struct{}{}
+		unique = append(unique, sub)
+	}
+	return tx.CreateInBatches(unique, batchSize).Error
 }
 
 func (b *itemBatch) saveBoxSets(tx *gorm.DB, rows []itemBatchRow) error {
@@ -310,10 +341,24 @@ func (b *itemBatch) saveImages(tx *gorm.DB, rows []itemBatchRow) error {
 	if len(images) == 0 {
 		return nil
 	}
+	// An item can carry an Emby artwork row and a locally discovered poster for the same
+	// kind+index; both derive the same primary key. PostgreSQL rejects duplicate keys in a
+	// single ON CONFLICT DO UPDATE statement ("cannot affect row a second time") while
+	// SQLite accepts them, which silently dropped ~80% of items on Postgres. Keep the
+	// first occurrence: Emby artwork is appended before locally discovered files.
+	seen := make(map[string]struct{}, len(images))
+	unique := images[:0]
+	for _, img := range images {
+		if _, ok := seen[img.ID]; ok {
+			continue
+		}
+		seen[img.ID] = struct{}{}
+		unique = append(unique, img)
+	}
 	return tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "id"}},
 		UpdateAll: true,
-	}).CreateInBatches(images, batchSize).Error
+	}).CreateInBatches(unique, batchSize).Error
 }
 
 // ftsValues renders a single multi-row FTS5 insert for the given rows.

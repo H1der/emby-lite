@@ -28,10 +28,10 @@ func (s *Service) existingScanKeys() (map[string]string, error) {
 // committed a batch at a time instead of one transaction per statement.
 type itemWriter struct {
 	batch    *itemBatch
-	reporter func(failed int)
+	reporter func(failed int, firstErr error)
 }
 
-func newItemWriter(db *gorm.DB, hasFTS bool, report func(failed int)) *itemWriter {
+func newItemWriter(db *gorm.DB, hasFTS bool, report func(failed int, firstErr error)) *itemWriter {
 	return &itemWriter{batch: newItemBatch(db, hasFTS), reporter: report}
 }
 
@@ -45,6 +45,6 @@ func (w *itemWriter) add(row itemBatchRow) {
 func (w *itemWriter) flush() {
 	failed := w.batch.flush()
 	if failed > 0 && w.reporter != nil {
-		w.reporter(failed)
+		w.reporter(failed, w.batch.firstErr)
 	}
 }

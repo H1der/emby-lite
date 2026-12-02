@@ -457,6 +457,21 @@ func (h *Handler) RootItem(c *gin.Context) {
 
 // --- Items Browsing, Search, Detail ---
 
+// isUnscopedBoxSetList reports whether the request is a bare global box set list —
+// IncludeItemTypes=BoxSet without a parent, search term or explicit ids. Emby clients
+// send it to render an item's 合集 rail, but without a parent scope the only honest
+// answer is the item's own collections (BaseItemDto.Collections), not a global list.
+// The 合集 library itself keeps working because it is requested with ParentId set.
+func isUnscopedBoxSetList(includeTypes []string, parentID, searchTerm, idsParam string) bool {
+	if len(includeTypes) != 1 || !strings.EqualFold(includeTypes[0], "BoxSet") {
+		return false
+	}
+	if strings.TrimSpace(searchTerm) != "" || strings.TrimSpace(idsParam) != "" {
+		return false
+	}
+	return parentID == "" || parentID == "root"
+}
+
 func (h *Handler) GetItems(c *gin.Context) {
 	p := getPrincipal(c)
 	uidScope := c.Param("userId")
@@ -553,6 +568,16 @@ func (h *Handler) GetItems(c *gin.Context) {
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"Items": items, "TotalRecordCount": len(items), "StartIndex": 0})
+		return
+	}
+
+	// Guard: some Emby clients render an item detail page's 合集 rail by asking for a
+	// GLOBAL box set list (ParentId omitted, IncludeItemTypes=BoxSet, Limit=20). Emby
+	// answers that with the item's own collections via BaseItemDto.Collections; a plain
+	// global list makes every detail page show the same unrelated 20 collections.
+	// The 合集 library itself is still browsable through ParentId=<boxsets library>.
+	if isUnscopedBoxSetList(includeTypes, parentID, searchTerm, idsParam) {
+		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0, "HasMore": false})
 		return
 	}
 

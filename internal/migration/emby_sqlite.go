@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -519,10 +520,22 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 		}
 	}
 
-	// Also register existing libraries' paths for item-to-library matching.
-	for _, ex := range existingLibs {
+	// Also register existing libraries' paths for item-to-library matching. Iterate in a
+	// stable order: with import-libraries off this loop also decides fallbackLibID, and a
+	// random map order would scatter unresolvable items across different libraries on
+	// every run.
+	existingNames := make([]string, 0, len(existingLibs))
+	for name := range existingLibs {
+		existingNames = append(existingNames, name)
+	}
+	sort.Strings(existingNames)
+	for _, name := range existingNames {
+		ex := existingLibs[name]
 		if fallbackLibID == "" {
 			fallbackLibID = ex.ID
+		}
+		if ex.Kind == "boxsets" && boxsetsLibID == "" {
+			boxsetsLibID = ex.ID
 		}
 		var lp []string
 		if json.Unmarshal([]byte(ex.PathsJSON), &lp) == nil {
@@ -594,7 +607,12 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 			return nil, err
 		}
 		images := newMediaProbeCache()
-		writer := newItemWriter(s.db.Gorm, s.db.HasFTS5, func(failed int) { report.ItemsFailed += failed })
+		writer := newItemWriter(s.db.Gorm, s.db.HasFTS5, func(failed int, firstErr error) {
+			report.ItemsFailed += failed
+			if firstErr != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("条目写入失败 %d 条，首个错误：%v", failed, firstErr))
+			}
+		})
 		for _, wantType := range order {
 			for _, it := range items {
 				if it.ItemType != wantType {
@@ -921,7 +939,16 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 					if wantType == "Movie" || wantType == "Episode" {
 						stem = strings.TrimSuffix(filepath.Base(it.Path), filepath.Ext(it.Path))
 					}
+					// Emby artwork already imported above wins over files found on disk:
+					// both would use the same ItemImage primary key for kind+index 0.
+					haveKind := make(map[string]struct{}, len(row.images))
+					for _, img := range row.images {
+						haveKind[img.Kind] = struct{}{}
+					}
 					for kind, imgPath := range images.discoverImages(dirPath, stem) {
+						if _, ok := haveKind[kind]; ok {
+							continue
+						}
 						size, mtime, _, ok := images.statFile(imgPath)
 						if !ok {
 							continue
@@ -1699,6 +1726,46 @@ func readEmbyLibraryItems(sqlDB *sql.DB, mappings []PathMapping) ([]embyLibraryD
 			}
 		}
 		items = append(items, row)
+	}
+
+	// Emby also records per-item collection membership in ImportedCollections (the
+	// data behind BaseItemDto.Collections). ItemLinks2 Type 6 already covers most of
+	// it, so merge by collection name and only add what the link table missed.
+	if len(extras.importedCollections) > 0 {
+		boxSetIndex := make(map[string]int, len(extras.boxSets))
+		for idx := range items {
+			if items[idx].ItemType != "BoxSet" {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(items[idx].Name))
+			if key == "" {
+				continue
+			}
+			if _, ok := boxSetIndex[key]; !ok {
+				boxSetIndex[key] = idx
+			}
+		}
+		for idx := range items {
+			if items[idx].ItemType == "BoxSet" {
+				continue
+			}
+			for _, name := range extras.importedCollections[items[idx].EmbyID] {
+				bsIdx, ok := boxSetIndex[strings.ToLower(strings.TrimSpace(name))]
+				if !ok {
+					continue
+				}
+				dup := false
+				for _, member := range items[bsIdx].BoxSetMembers {
+					if member == items[idx].EmbyID {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					items[bsIdx].BoxSetMembers = append(items[bsIdx].BoxSetMembers, items[idx].EmbyID)
+				}
+			}
+		}
 	}
 
 	// Emby 4.9+ no longer stores SeriesId/SeasonId columns; derive them from the

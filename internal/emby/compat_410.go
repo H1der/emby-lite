@@ -743,6 +743,10 @@ type dtoFieldMask struct {
 	Path         bool
 	Container    bool
 	Counts       bool
+	// Collections materializes BaseItemDto.Collections (the box sets an item belongs
+	// to). Emby clients read it to render an item detail page's 合集 rail; without it
+	// they fall back to asking for a global BoxSet list.
+	Collections bool
 }
 
 func dtoFieldsFull() dtoFieldMask {
@@ -758,6 +762,7 @@ func dtoFieldsFull() dtoFieldMask {
 		Path:         true,
 		Container:    true,
 		Counts:       true,
+		Collections:  true,
 	}
 }
 
@@ -796,13 +801,15 @@ func parseDTOFields(fieldsRaw string) dtoFieldMask {
 			m.Container = true
 		case "childcount", "recursiveitemcount", "itemcounts":
 			m.Counts = true
+		case "collections":
+			m.Collections = true
 		}
 	}
 	return m
 }
 
 func (m dtoFieldMask) cacheKey() string {
-	var b [11]byte
+	var b [12]byte
 	boolByte := func(v bool) byte {
 		if v {
 			return '1'
@@ -820,6 +827,7 @@ func (m dtoFieldMask) cacheKey() string {
 	b[8] = boolByte(m.Path)
 	b[9] = boolByte(m.Container)
 	b[10] = boolByte(m.Counts)
+	b[11] = boolByte(m.Collections)
 	return string(b[:])
 }
 

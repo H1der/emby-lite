@@ -79,6 +79,9 @@ type embyExtras struct {
 	images      map[string][]embyImageRow
 	boxSets     map[string]embyBoxSetRow
 	boxSetItems map[string][]string // box set item id -> member item ids
+	// importedCollections maps an Emby item id to the collection names recorded in
+	// Emby's ImportedCollections table (BaseItemDto.Collections on the item).
+	importedCollections map[string][]string
 }
 
 // embyLibraryOptions is the subset of Emby's LibraryOptions extradata that
@@ -136,12 +139,13 @@ func readEmbyLibraryOptions(sqlDB *sql.DB) map[string]embyLibraryOptions {
 // item row. Every table is optional so older Emby schemas keep working.
 func readEmbyItemExtras(sqlDB *sql.DB, table string, idCol string, enumKind bool) embyExtras {
 	out := embyExtras{
-		tags:        map[string][]string{},
-		chapters:    map[string][]embyChapterRow{},
-		streams:     map[string][]embyStreamRow{},
-		images:      map[string][]embyImageRow{},
-		boxSets:     map[string]embyBoxSetRow{},
-		boxSetItems: map[string][]string{},
+		tags:                map[string][]string{},
+		chapters:            map[string][]embyChapterRow{},
+		streams:             map[string][]embyStreamRow{},
+		images:              map[string][]embyImageRow{},
+		boxSets:             map[string]embyBoxSetRow{},
+		boxSetItems:         map[string][]string{},
+		importedCollections: map[string][]string{},
 	}
 
 	// Tags from ItemLinks2 type 4, with the legacy pipe column as a fallback.
@@ -324,6 +328,23 @@ func readEmbyItemExtras(sqlDB *sql.DB, table string, idCol string, enumKind bool
 					out.boxSets[boxID] = embyBoxSetRow{EmbyID: boxID, Name: name, SortName: sortName, Overview: overview, ProviderIDsJSON: pids}
 				}
 			}
+		}
+	}
+
+	// ImportedCollections holds "collections this item belongs to" (the data behind Emby's
+	// BaseItemDto.Collections). Emby links collection members through it for collections
+	// that are not stored as MediaItems.type=9, so merging it keeps those memberships.
+	if len(tableColumns(sqlDB, "ImportedCollections")) > 0 {
+		if rows, err := sqlDB.Query(`SELECT CAST(ItemId AS TEXT), COALESCE(CAST(Name AS TEXT), '') FROM ImportedCollections`); err == nil {
+			for rows.Next() {
+				var itemID, name string
+				if rows.Scan(&itemID, &name) == nil {
+					if name = strings.TrimSpace(name); name != "" {
+						out.importedCollections[itemID] = append(out.importedCollections[itemID], name)
+					}
+				}
+			}
+			_ = rows.Close()
 		}
 	}
 	return out

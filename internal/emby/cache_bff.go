@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	hotCacheTTL     = 60 * time.Second
-	dtoCacheVersion = "v5"
+	hotCacheTTL = 60 * time.Second
+	// v6: item DTOs now carry BaseItemDto.Collections and dtoFieldMask gained a bit.
+	dtoCacheVersion = "v6"
 )
 
 type jsonFlightCall struct {

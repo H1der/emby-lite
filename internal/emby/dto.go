@@ -613,6 +613,9 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		seasonEpCounts     map[string]int64
 		boxsetMemberCounts map[string]int64
 		chaptersByItem     map[string][]model.ItemChapter
+		// collectionsByItem holds the box sets an item belongs to (BaseItemDto.Collections).
+		// Emby clients read it on item detail pages; an empty slice means "no collections".
+		collectionsByItem map[string][]string
 	)
 
 	if mask.Tags {
@@ -776,6 +779,27 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			Scan(&cnts).Error
 		for _, cr := range cnts {
 			boxsetMemberCounts[cr.BoxSetID] = cr.Cnt
+		}
+	}
+
+	// Batch-load the box sets each item belongs to (BaseItemDto.Collections). Emby clients
+	// render an item's 合集 rail from this field; when it is missing they fall back to a
+	// global BoxSet query and show unrelated collections.
+	if mask.Collections {
+		collectionsByItem = make(map[string][]string, len(itemIDs))
+		type collectionRow struct {
+			ItemID string
+			Name   string
+		}
+		var rows []collectionRow
+		_ = rdb.Table("box_set_items AS bsi").
+			Select("bsi.item_id AS item_id, items.name AS name").
+			Joins("JOIN items ON items.id = bsi.box_set_id AND items.soft_deleted_at IS NULL").
+			Where("bsi.item_id IN ?", itemIDs).
+			Order("items.sort_name ASC, items.name ASC").
+			Scan(&rows).Error
+		for _, row := range rows {
+			collectionsByItem[row.ItemID] = append(collectionsByItem[row.ItemID], row.Name)
 		}
 	}
 
@@ -1042,6 +1066,17 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			_ = json.Unmarshal([]byte(item.ProviderIDsJSON), &providerIDs)
 		}
 		m["ProviderIds"] = providerIDs
+
+		// BaseItemDto.Collections is NameLongIdPair[]: always present (empty when the item
+		// belongs to no box set) so clients never need to query a global BoxSet list.
+		if mask.Collections {
+			names := collectionsByItem[item.ID]
+			collections := make([]map[string]any, 0, len(names))
+			for _, name := range names {
+				collections = append(collections, map[string]any{"Name": name, "Id": stableNumericID("collection", name)})
+			}
+			m["Collections"] = collections
+		}
 
 		if mask.Genres {
 			gNames := genresByItem[item.ID]
