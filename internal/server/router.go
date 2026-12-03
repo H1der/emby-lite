@@ -545,6 +545,9 @@ func registerEmbyRoutes(r *gin.Engine, h *emby.Handler) {
 		authed.GET("/users/:userId/shows/:seriesId/instantmix", h.GetInstantMix)
 		authed.GET("/movies/:itemId/instantmix", h.GetInstantMix)
 		authed.GET("/users/:userId/movies/:itemId/instantmix", h.GetInstantMix)
+		authed.GET("/items/:itemId/remoteimages", h.RemoteImagesCompat)
+		authed.GET("/users/:userId/items/:itemId/remoteimages", h.RemoteImagesCompat)
+		authed.GET("/items/:itemId/remoteimages/providers", h.RemoteImageProvidersCompat)
 		authed.GET("/items/:itemId/specialfeatures", h.EmptyArray)
 		authed.GET("/users/:userId/items/:itemId/specialfeatures", h.EmptyArray)
 		authed.GET("/items/:itemId/intros", h.EmptyItemsResult)
@@ -686,6 +689,7 @@ var embyKeywords = map[string]bool{
 	"items": true, "root": true, "children": true, "latest": true, "resume": true, "counts": true,
 	"filters": true, "filters2": true, "similar": true, "instantmix": true, "images": true, "playbackinfo": true, "download": true,
 	"specialfeatures": true, "intros": true, "localtrailers": true, "thememedia": true, "themesongs": true, "themevideos": true, "thumbnailset": true,
+	"remoteimages": true, "providers": true,
 	"mediasegments": true, "search": true, "hints": true,
 	"userdata": true, "playeditems": true, "favoriteitems": true, "delete": true, "hidefromresume": true, "groupingoptions": true,
 	"shows": true, "series": true, "seasons": true, "episodes": true, "nextup": true, "upcoming": true,

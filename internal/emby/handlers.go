@@ -378,6 +378,41 @@ func (h *Handler) UserViews(c *gin.Context) {
 	})
 }
 
+// virtualFolderInfo builds an Emby VirtualFolderInfo for one library.
+//
+// Clients do not read Locations alone: Emby's own VirtualFolderInfo carries the
+// LibraryOptions/PathInfos pair, and third-party clients (e.g. MoviePilot's Emby
+// module) iterate PathInfos to resolve each library's physical paths. Omitting
+// LibraryOptions makes them raise on a nil path list and silently treat the
+// server as having no libraries, so the full shape is emitted here.
+func (h *Handler) virtualFolderInfo(lib *model.Library, p *auth.Principal) map[string]any {
+	var paths []string
+	_ = json.Unmarshal([]byte(lib.PathsJSON), &paths)
+	if paths == nil {
+		paths = []string{}
+	}
+	pathInfos := make([]map[string]any, 0, len(paths))
+	for _, pt := range paths {
+		pathInfos = append(pathInfos, map[string]any{"Path": pt, "NetworkPath": nil})
+	}
+	info := map[string]any{
+		"Name":            lib.Name,
+		"ItemId":          lib.ID,
+		"Id":              lib.ID,
+		"Guid":            lib.ID,
+		"CollectionType":  lib.Kind,
+		"Locations":       paths,
+		"LibraryOptions":  map[string]any{"PathInfos": pathInfos, "ContentType": lib.Kind},
+		"RefreshStatus":   "Idle",
+		"RefreshProgress": nil,
+	}
+	if lib.CoverRevision != "" {
+		info["PrimaryImageItemId"] = lib.ID
+		info["PrimaryImageTag"] = h.signTag(p, lib.ID, "Primary", lib.CoverRevision)
+	}
+	return info
+}
+
 func (h *Handler) VirtualFolders(c *gin.Context) {
 	p := getPrincipal(c)
 	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
@@ -386,15 +421,8 @@ func (h *Handler) VirtualFolders(c *gin.Context) {
 		_ = h.db.Gorm.Where("id IN ?", visibleIDs).Order("sort_order ASC, name ASC").Find(&libs).Error
 	}
 	out := make([]map[string]any, 0, len(libs))
-	for _, l := range libs {
-		var paths []string
-		_ = json.Unmarshal([]byte(l.PathsJSON), &paths)
-		out = append(out, map[string]any{
-			"Name":           l.Name,
-			"ItemId":         l.ID,
-			"CollectionType": l.Kind,
-			"Locations":      paths,
-		})
+	for i := range libs {
+		out = append(out, h.virtualFolderInfo(&libs[i], p))
 	}
 	if strings.HasSuffix(strings.ToLower(c.Request.URL.Path), "/query") {
 		c.JSON(http.StatusOK, gin.H{"Items": out, "TotalRecordCount": len(out)})
@@ -416,12 +444,22 @@ func (h *Handler) SelectableMediaFolders(c *gin.Context) {
 		_ = json.Unmarshal([]byte(l.PathsJSON), &paths)
 		subs := make([]map[string]any, 0, len(paths))
 		for _, pt := range paths {
-			subs = append(subs, map[string]any{"Name": filepath.Base(pt), "Path": pt, "Id": l.ID})
+			// Emby's Library.SubFolder exposes Id, Name, Path and
+			// IsUserAccessConfigurable; clients rely on Path to map a library to
+			// the physical directory a media file belongs to.
+			subs = append(subs, map[string]any{
+				"Name":                     filepath.Base(pt),
+				"Path":                     pt,
+				"Id":                       l.ID,
+				"IsUserAccessConfigurable": false,
+			})
 		}
 		out = append(out, map[string]any{
-			"Name":       l.Name,
-			"Id":         l.ID,
-			"SubFolders": subs,
+			"Name":                     l.Name,
+			"Id":                       l.ID,
+			"Guid":                     l.ID,
+			"SubFolders":               subs,
+			"IsUserAccessConfigurable": false,
 		})
 	}
 	c.JSON(http.StatusOK, out)
@@ -3277,6 +3315,36 @@ func (h *Handler) ListSessionsCompat(c *gin.Context) {
 		})
 	}
 	c.JSON(http.StatusOK, out)
+}
+
+// RemoteImagesCompat implements Emby's GET /Items/:itemId/RemoteImages.
+//
+// MoviePilot's Emby module reads Images from this endpoint before falling back to
+// a local image; emby-lite performs no remote image search, so the Emby-shaped
+// "no remote candidates" envelope is the truthful answer and keeps clients on
+// their documented fallback. (A 404 happens to be tolerated by MoviePilot's HTTP
+// helper, which only returns nil on transport errors, but other Emby clients
+// treat a missing endpoint as a protocol error, so the real shape is served.)
+func (h *Handler) RemoteImagesCompat(c *gin.Context) {
+	itemID := c.Param("itemId")
+	// An unknown identifier is not an error here: emby-lite never searches remote
+	// providers, so "no candidates" is the truthful answer for any identifier and
+	// keeps clients on their documented local-image fallback.
+	if item := h.getItemByID(itemID); item != nil {
+		if p := getPrincipal(c); !h.auth.CanAccessLibrary(p, item.LibraryID) {
+			jsonErr(c, http.StatusNotFound, "item not found")
+			return
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"Images":           []any{},
+		"TotalRecordCount": 0,
+	})
+}
+
+// RemoteImageProvidersCompat implements GET /Items/:itemId/RemoteImages/Providers.
+func (h *Handler) RemoteImageProvidersCompat(c *gin.Context) {
+	c.JSON(http.StatusOK, []any{})
 }
 
 // MergeVersionsCompat implements Emby's POST /Videos/MergeVersions?Ids=a,b.

@@ -166,8 +166,14 @@ func (h *Handler) libraryViewDTOWithFallback(lib *model.Library, p *auth.Princip
 		// Emby reports a library (CollectionFolder) as a virtual container with exactly
 		// one child level: the physical root folders. Reporting the real item total here
 		// makes clients render a bogus count next to the library name.
-		"ChildCount":         1,
-		"DateCreated":              formatEmbyTime(lib.CreatedAt),
+		"ChildCount":  1,
+		"DateCreated": formatEmbyTime(lib.CreatedAt),
+		// Emby's BaseItemDto.Path carries the folder location. For a CollectionFolder
+		// that is the library's primary physical root, which media managers read to
+		// map a library back to a directory (MoviePilot's get_librarys exposes it as
+		// the library path). Without it those clients show a null path.
+		"Path":      primaryLibraryPath(lib),
+		"Locations": libraryPaths(lib),
 		"UserData": map[string]any{
 			"PlaybackPositionTicks": 0,
 			"PlayCount":             0,
@@ -177,6 +183,28 @@ func (h *Handler) libraryViewDTOWithFallback(lib *model.Library, p *auth.Princip
 			"ItemId":                lib.ID,
 		},
 	}
+}
+
+// libraryPaths decodes a library's configured physical roots.
+//
+// Emby exposes these as BaseItemDto.Locations, and clients use them to map a
+// library back to the directories it covers.
+func libraryPaths(lib *model.Library) []string {
+	var paths []string
+	if err := json.Unmarshal([]byte(lib.PathsJSON), &paths); err != nil || paths == nil {
+		return []string{}
+	}
+	return paths
+}
+
+// primaryLibraryPath returns the first configured root of a library, the value
+// Emby reports in BaseItemDto.Path for a CollectionFolder. It returns an empty
+// string for a library without roots rather than a null pointer.
+func primaryLibraryPath(lib *model.Library) string {
+	if paths := libraryPaths(lib); len(paths) > 0 {
+		return paths[0]
+	}
+	return ""
 }
 
 func (h *Handler) libraryViewsDTOs(libs []model.Library, p *auth.Principal) []map[string]any {
