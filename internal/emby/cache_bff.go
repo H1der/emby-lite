@@ -29,7 +29,10 @@ const (
 	// other containers, so folder-tab pages must be rebuilt again.
 	// v10: folder listings also surface media that lives in the folder's directory
 	// but is parented elsewhere (Emby AncestorIds2 allows multiple homes).
-	dtoCacheVersion = "v11"
+	// v11: physical library root folders materialized and Web library defaults to recursive media.
+	// v12: folder cards inherit PrimaryImageItemId/PrimaryImageTag from descendants, Filename sort
+	// ranks by base name, and non-recursive library queries keep root folder semantics.
+	dtoCacheVersion = "v12"
 )
 
 type jsonFlightCall struct {

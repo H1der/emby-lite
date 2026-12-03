@@ -137,6 +137,9 @@ const targetRoute = computed(() =>
 const posterUrl = computed(() => {
   const tag = props.item.ImageTags?.Primary
   if (tag) return itemImageUrl(props.item.Id, 'Primary', tag, 360)
+  if (props.item.PrimaryImageItemId && props.item.PrimaryImageTag) {
+    return itemImageUrl(props.item.PrimaryImageItemId, 'Primary', props.item.PrimaryImageTag, 360)
+  }
   if (props.item.SeriesId && props.item.SeriesPrimaryImageTag) {
     return itemImageUrl(props.item.SeriesId, 'Primary', props.item.SeriesPrimaryImageTag, 360)
   }

@@ -170,12 +170,13 @@ func buildFolderPlanScoped(libID string, roots, scanned []string, snapshots map[
 			if ParseSeasonDir(filepath.Base(clean)) >= 0 {
 				continue
 			}
-		}
-		if _, keep := plan.known[clean]; !keep {
-			// Emby's CollapseSingleItemFolders: a directory with a single video and
-			// no sub-directories is represented by that video itself.
-			if childCount[clean] == 0 && videoCounts[clean] == 1 {
-				continue
+			if _, keep := plan.known[clean]; !keep {
+				// Emby's CollapseSingleItemFolders: a directory with a single video and
+				// no sub-directories is represented by that video itself. Configured
+				// physical library roots are never collapsed.
+				if childCount[clean] == 0 && videoCounts[clean] == 1 {
+					continue
+				}
 			}
 		}
 		dirs = append(dirs, clean)
@@ -195,19 +196,21 @@ func buildFolderPlanScoped(libID string, roots, scanned []string, snapshots map[
 
 	for _, dir := range dirs {
 		parentDir := ""
-		for p := filepath.Dir(dir); p != dir; p = filepath.Dir(p) {
-			if rootSet[p] {
-				// A library root is itself a Folder now, so its direct children hang
-				// under it exactly like Emby's physical root folders.
-				parentDir = p
-				break
-			}
-			if inPlan[p] {
-				parentDir = p
-				break
-			}
-			if filepath.Dir(p) == p {
-				break
+		if !rootSet[dir] {
+			for p := filepath.Dir(dir); p != dir; p = filepath.Dir(p) {
+				if rootSet[p] {
+					// A library root is itself a Folder now, so its direct children hang
+					// under it exactly like Emby's physical root folders.
+					parentDir = p
+					break
+				}
+				if inPlan[p] {
+					parentDir = p
+					break
+				}
+				if filepath.Dir(p) == p {
+					break
+				}
 			}
 		}
 		id, ok := plan.known[dir]
@@ -234,6 +237,9 @@ func (plan *folderPlan) parentItemID(lib *model.Library, dir string) string {
 	}
 	clean := filepath.Clean(dir)
 	if id, ok := plan.byDir[clean]; ok {
+		return id
+	}
+	if id, ok := plan.known[clean]; ok {
 		return id
 	}
 	if plan.roots[clean] {
@@ -417,7 +423,7 @@ func (s *Service) reparentExistingItems(lib *model.Library, plan *folderPlan, se
 	var rows []model.Item
 	if err := s.db.Read().
 		Select("id, parent_id, type, dir_path").
-		Where("library_id = ? AND soft_deleted_at IS NULL AND type IN ?", lib.ID, []string{"Series", "Movie"}).
+		Where("library_id = ? AND soft_deleted_at IS NULL AND type IN ?", lib.ID, []string{"Folder", "Series", "Movie"}).
 		Find(&rows).Error; err != nil {
 		return 0
 	}
@@ -426,15 +432,37 @@ func (s *Service) reparentExistingItems(lib *model.Library, plan *folderPlan, se
 		if row.DirPath == "" || !plan.inScannedScope(row.DirPath) {
 			continue
 		}
-		want := plan.parentItemID(lib, row.DirPath)
-		if want == "" || want == row.ParentID {
+		clean := filepath.Clean(row.DirPath)
+		var want string
+		switch row.Type {
+		case "Folder":
+			if plan.roots[clean] {
+				want = ""
+			} else {
+				want = plan.parentItemID(lib, filepath.Dir(clean))
+			}
+		case "Series":
+			if plan.roots[clean] {
+				want = plan.parentItemID(lib, clean)
+			} else {
+				want = plan.parentItemID(lib, filepath.Dir(clean))
+			}
+		default:
+			want = plan.parentItemID(lib, clean)
+		}
+		if row.Type != "Folder" && want == "" {
+			continue
+		}
+		if want == row.ID || want == row.ParentID {
 			continue
 		}
 		if err := s.db.Gorm.Model(&model.Item{}).
 			Where("id = ?", row.ID).
 			Update("parent_id", want).Error; err == nil {
 			moved++
-			seenItems[want] = true
+			if want != "" {
+				seenItems[want] = true
+			}
 		}
 	}
 	return moved
@@ -519,4 +547,328 @@ func (s *Service) CleanupInvalidFolders() int {
 		slog.Info("cleaned up invalid folder items on startup", "removed", removed)
 	}
 	return removed
+}
+
+func normFolderPathKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	for strings.Contains(s, "//") {
+		s = strings.ReplaceAll(s, "//", "/")
+	}
+	if len(s) > 1 && !(len(s) == 3 && s[1] == ':' && s[2] == '/') {
+		s = strings.TrimRight(s, "/")
+	}
+	return strings.ToLower(s)
+}
+
+func cleanStoredDirPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "/") && !strings.Contains(s, "\\") {
+		for strings.Contains(s, "//") {
+			s = strings.ReplaceAll(s, "//", "/")
+		}
+		if len(s) > 1 {
+			s = strings.TrimRight(s, "/")
+		}
+		return s
+	}
+	return filepath.Clean(s)
+}
+
+func folderParentKey(normKey string) string {
+	if normKey == "" || normKey == "/" {
+		return ""
+	}
+	idx := strings.LastIndexByte(normKey, '/')
+	if idx < 0 {
+		return ""
+	}
+	if idx == 0 {
+		return "/"
+	}
+	if idx == 2 && len(normKey) >= 3 && normKey[1] == ':' {
+		return normKey[:3]
+	}
+	return normKey[:idx]
+}
+
+func folderBaseName(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.ReplaceAll(s, "\\", "/")
+	s = strings.TrimRight(s, "/")
+	if s == "" {
+		return raw
+	}
+	if idx := strings.LastIndexByte(s, '/'); idx >= 0 {
+		return s[idx+1:]
+	}
+	return s
+}
+
+// EnsureLibraryRootFolders materializes a physical root Folder item (parent_id='')
+// for every configured path of every non-boxset library, and reparents existing
+// top-level Folder/Series/Movie rows under their matching physical root folder.
+//
+// Running this on startup upgrades databases created or migrated by earlier
+// versions immediately—without forcing a full rescan or re-migration—so clients
+// opening a library's Folders tab start at the library's top-level directories
+// just like Emby.
+func (s *Service) EnsureLibraryRootFolders() (rootsEnsured int, reparented int) {
+	var libs []model.Library
+	if err := s.db.Read().Select("id, name, kind, paths_json").Find(&libs).Error; err != nil {
+		return 0, 0
+	}
+	for i := range libs {
+		r, m := s.ensureLibraryRootFoldersOne(&libs[i])
+		rootsEnsured += r
+		reparented += m
+	}
+	if rootsEnsured > 0 || reparented > 0 {
+		s.db.BumpLibraryRevision()
+		slog.Info("ensured library physical root folders", "roots_ensured", rootsEnsured, "items_reparented", reparented)
+	}
+	return rootsEnsured, reparented
+}
+
+// EnsureLibraryRootFoldersFor runs physical root folder synchronization for a
+// single library (e.g. immediately after creating or editing library paths).
+func (s *Service) EnsureLibraryRootFoldersFor(libID string) (rootsEnsured int, reparented int) {
+	if strings.TrimSpace(libID) == "" {
+		return 0, 0
+	}
+	var lib model.Library
+	if err := s.db.Read().Select("id, name, kind, paths_json").Where("id = ?", libID).First(&lib).Error; err != nil {
+		return 0, 0
+	}
+	rootsEnsured, reparented = s.ensureLibraryRootFoldersOne(&lib)
+	if rootsEnsured > 0 || reparented > 0 {
+		s.db.BumpLibraryRevision()
+	}
+	return rootsEnsured, reparented
+}
+
+func (s *Service) ensureLibraryRootFoldersOne(lib *model.Library) (rootsEnsured int, reparented int) {
+	if lib == nil || lib.ID == "" || lib.Kind == "boxsets" {
+		return 0, 0
+	}
+	var rawPaths []string
+	_ = json.Unmarshal([]byte(lib.PathsJSON), &rawPaths)
+	type rootSpec struct {
+		raw     string
+		stored  string
+		normKey string
+		name    string
+	}
+	roots := make([]rootSpec, 0, len(rawPaths))
+	seenNorm := make(map[string]bool, len(rawPaths))
+	for _, rp := range rawPaths {
+		stored := cleanStoredDirPath(rp)
+		nk := normFolderPathKey(stored)
+		if nk == "" || seenNorm[nk] {
+			continue
+		}
+		seenNorm[nk] = true
+		roots = append(roots, rootSpec{
+			raw:     rp,
+			stored:  stored,
+			normKey: nk,
+			name:    folderBaseName(stored),
+		})
+	}
+	if len(roots) == 0 {
+		return 0, 0
+	}
+
+	var existingFolders []model.Item
+	if err := s.db.Read().
+		Select("id, parent_id, is_folder, dir_path, scan_key").
+		Where("library_id = ? AND type = ? AND soft_deleted_at IS NULL", lib.ID, "Folder").
+		Find(&existingFolders).Error; err != nil {
+		return 0, 0
+	}
+
+	liveFolderByNorm := make(map[string]model.Item, len(existingFolders)+len(roots))
+	liveFolderIDs := make(map[string]bool, len(existingFolders)+len(roots))
+	for _, f := range existingFolders {
+		liveFolderIDs[f.ID] = true
+		if nk := normFolderPathKey(f.DirPath); nk != "" {
+			if _, exists := liveFolderByNorm[nk]; !exists {
+				liveFolderByNorm[nk] = f
+			}
+		}
+	}
+
+	rootIDByNorm := make(map[string]string, len(roots))
+	rootIDSet := make(map[string]bool, len(roots))
+	now := time.Now().UTC()
+
+	for _, r := range roots {
+		if existing, ok := liveFolderByNorm[r.normKey]; ok {
+			if existing.ParentID != "" || !existing.IsFolder {
+				if err := s.db.Gorm.Model(&model.Item{}).
+					Where("id = ?", existing.ID).
+					Updates(map[string]any{"parent_id": "", "is_folder": true}).Error; err == nil {
+					existing.ParentID = ""
+					existing.IsFolder = true
+					liveFolderByNorm[r.normKey] = existing
+					rootsEnsured++
+				}
+			}
+			rootIDByNorm[r.normKey] = existing.ID
+			rootIDSet[existing.ID] = true
+			continue
+		}
+
+		scanKey := FolderScanKey(lib.ID, r.stored)
+		var byKey model.Item
+		if err := s.db.Gorm.Where("scan_key = ?", scanKey).First(&byKey).Error; err == nil {
+			byKey.LibraryID = lib.ID
+			byKey.ParentID = ""
+			byKey.Type = "Folder"
+			byKey.IsFolder = true
+			byKey.Name = r.name
+			byKey.SortName = BuildSortName(r.name)
+			byKey.PinyinInitials = PinyinInitials(r.name)
+			byKey.DirPath = r.stored
+			byKey.SoftDeletedAt = nil
+			byKey.UpdatedAt = now
+			if saveErr := s.db.Gorm.Save(&byKey).Error; saveErr == nil {
+				liveFolderByNorm[r.normKey] = byKey
+				liveFolderIDs[byKey.ID] = true
+				rootIDByNorm[r.normKey] = byKey.ID
+				rootIDSet[byKey.ID] = true
+				rootsEnsured++
+			}
+			continue
+		}
+
+		id := FolderItemID(lib.ID, r.stored)
+		item := model.Item{
+			ID:             id,
+			LibraryID:      lib.ID,
+			ParentID:       "",
+			Type:           "Folder",
+			IsFolder:       true,
+			Name:           r.name,
+			SortName:       BuildSortName(r.name),
+			PinyinInitials: PinyinInitials(r.name),
+			DirPath:        r.stored,
+			ScanKey:        scanKey,
+			RandomKey:      StableID("rnd", scanKey)[:12],
+			AddedAt:        now,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+		if err := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Create(&item).Error; err != nil {
+				return err
+			}
+			s.syncFTSTx(tx, &item)
+			return nil
+		}); err == nil {
+			liveFolderByNorm[r.normKey] = item
+			liveFolderIDs[item.ID] = true
+			rootIDByNorm[r.normKey] = item.ID
+			rootIDSet[item.ID] = true
+			rootsEnsured++
+		}
+	}
+
+	if len(rootIDByNorm) == 0 {
+		return rootsEnsured, 0
+	}
+
+	// Resolve the nearest live Folder ancestor for any Folder/Series/Movie item
+	// that still hangs off the library itself, has an empty/dangling parent_id,
+	// or sits inside a deeper sub-folder.
+	findAncestorFolder := func(startKey string, excludeID string) string {
+		for p := startKey; p != ""; {
+			if f, ok := liveFolderByNorm[p]; ok && f.ID != excludeID {
+				return f.ID
+			}
+			next := folderParentKey(p)
+			if next == p {
+				break
+			}
+			p = next
+		}
+		return ""
+	}
+
+	var rows []model.Item
+	if err := s.db.Read().
+		Select("id, parent_id, type, dir_path").
+		Where("library_id = ? AND soft_deleted_at IS NULL AND type IN ?", lib.ID, []string{"Folder", "Series", "Movie"}).
+		Find(&rows).Error; err != nil || len(rows) == 0 {
+		return rootsEnsured, 0
+	}
+
+	byTarget := make(map[string][]string)
+	for _, row := range rows {
+		nk := normFolderPathKey(row.DirPath)
+		if nk == "" {
+			continue
+		}
+		var want string
+		switch row.Type {
+		case "Folder":
+			if rootIDSet[row.ID] || rootIDByNorm[nk] != "" {
+				continue
+			}
+			want = findAncestorFolder(folderParentKey(nk), row.ID)
+			if want == "" && row.ParentID == "" {
+				// Prevent stray non-root folders from keeping parent_id='' and being
+				// mistaken for configured physical root folders.
+				want = lib.ID
+			}
+		case "Series":
+			if row.ParentID != "" && row.ParentID != lib.ID && liveFolderIDs[row.ParentID] && !rootIDSet[row.ParentID] {
+				continue
+			}
+			if rid := rootIDByNorm[nk]; rid != "" {
+				want = rid
+			} else {
+				want = findAncestorFolder(folderParentKey(nk), row.ID)
+			}
+		case "Movie":
+			if row.ParentID != "" && row.ParentID != lib.ID && liveFolderIDs[row.ParentID] && !rootIDSet[row.ParentID] {
+				continue
+			}
+			want = findAncestorFolder(nk, row.ID)
+		}
+		if want == "" || want == row.ID || want == row.ParentID {
+			continue
+		}
+		byTarget[want] = append(byTarget[want], row.ID)
+	}
+	if len(byTarget) == 0 {
+		return rootsEnsured, 0
+	}
+
+	const batchSize = 500
+	_ = s.db.Gorm.Transaction(func(tx *gorm.DB) error {
+		for targetID, ids := range byTarget {
+			for i := 0; i < len(ids); i += batchSize {
+				end := i + batchSize
+				if end > len(ids) {
+					end = len(ids)
+				}
+				res := tx.Model(&model.Item{}).
+					Where("id IN ? AND soft_deleted_at IS NULL", ids[i:end]).
+					Update("parent_id", targetID)
+				if res.Error != nil {
+					return res.Error
+				}
+				reparented += int(res.RowsAffected)
+			}
+		}
+		return nil
+	})
+	return rootsEnsured, reparented
 }

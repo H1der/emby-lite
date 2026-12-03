@@ -710,18 +710,28 @@ func (h *Handler) GetItems(c *gin.Context) {
 	} else if parentIsLibrary {
 		// Fast path: parentID is a known Library ID -> pure equality on library_id so Postgres/SQLite
 		// uses idx_items_browse_* directly instead of a 4-column OR scan!
-		if recursive || searchTerm != "" || containsCI(includeTypes, "Episode") || containsCI(includeTypes, "Season") {
+		if recursive || searchTerm != "" {
 			q = q.Where("items.library_id = ?", parentID)
 		} else {
 			// Emby treats a library as a virtual container over its physical root
 			// directories: when a library has several roots the folder tab lists exactly
 			// those roots and ignores the requested item types; a single-root library
 			// lists the root's own children instead and keeps filtering by type.
-			if roots := h.libraryRootFolderIDs(parentID); len(roots) > 1 {
-				q = q.Where("items.library_id = ? AND items.type = ? AND items.parent_id = ''", parentID, "Folder")
+			if roots := h.libraryRootFolders(parentID); len(roots) > 1 {
+				rootIDs := make([]string, len(roots))
+				for i, r := range roots {
+					rootIDs[i] = r.ID
+				}
+				q = q.Where("items.library_id = ? AND items.id IN ?", parentID, rootIDs)
 				ignoreTypeFilters = true
 			} else if len(roots) == 1 {
-				q = q.Where("items.library_id = ? AND items.parent_id = ?", parentID, roots[0])
+				if roots[0].DirPath != "" {
+					q = q.Where("items.library_id = ? AND (items.parent_id = ? OR items.parent_id = ? OR (items.dir_path = ? AND items.type IN ?))",
+						parentID, roots[0].ID, parentID, roots[0].DirPath, []string{"Movie", "Episode"})
+				} else {
+					q = q.Where("items.library_id = ? AND (items.parent_id = ? OR items.parent_id = ?)",
+						parentID, roots[0].ID, parentID)
+				}
 			} else {
 				// Direct children of the library: folders (Emby Folder items), movies,
 				// series and box sets all hang off the library id. Legacy rows written
@@ -758,15 +768,23 @@ func (h *Handler) GetItems(c *gin.Context) {
 				// movies, series...). Recursive/search requests walk the whole subtree,
 				// which is expressed through the directory prefix we keep on every item.
 				if recursive || searchTerm != "" {
-					q = q.Where("(items.parent_id = ? OR items.dir_path = ? OR items.dir_path LIKE ? ESCAPE '\\')",
-						parentID, pItem.DirPath, escapeSQLLike(pItem.DirPath)+string(filepath.Separator)+"%")
+					if pItem.DirPath != "" {
+						q = q.Where("items.library_id = ? AND (items.parent_id = ? OR items.dir_path = ? OR items.dir_path LIKE ? ESCAPE '\\')",
+							pItem.LibraryID, parentID, pItem.DirPath, escapeSQLLike(dirChildPrefix(pItem.DirPath))+"%")
+					} else {
+						q = q.Where("items.library_id = ? AND items.parent_id = ?", pItem.LibraryID, parentID)
+					}
 				} else {
 					// Direct children only: nested Folder items, plus the media files whose
 					// directory is this folder (an item can live in more than one place, so
 					// its parent id alone is not enough). Containers already have a home in
 					// the hierarchy and would otherwise be listed twice.
-					q = q.Where("(items.parent_id = ? OR (items.dir_path = ? AND items.type IN ?))",
-						parentID, pItem.DirPath, []string{"Movie", "Episode"})
+					if pItem.DirPath != "" {
+						q = q.Where("items.library_id = ? AND (items.parent_id = ? OR (items.dir_path = ? AND items.type IN ?))",
+							pItem.LibraryID, parentID, pItem.DirPath, []string{"Movie", "Episode"})
+					} else {
+						q = q.Where("items.library_id = ? AND items.parent_id = ?", pItem.LibraryID, parentID)
+					}
 				}
 			default:
 				q = q.Where("items.parent_id = ?", parentID)
@@ -2010,19 +2028,77 @@ func expandEmbyItemTypes(types []string) []string {
 	return out
 }
 
-// libraryRootFolderIDs returns the ids of the physical root folders materialized
-// for a library, in a stable order. Emby models a library as a virtual container
-// over those directories, so the folder tab lists them instead of every child.
-func (h *Handler) libraryRootFolderIDs(libraryID string) []string {
+type libraryRootFolder struct {
+	ID      string
+	DirPath string
+}
+
+func normDirKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	for strings.Contains(s, "//") {
+		s = strings.ReplaceAll(s, "//", "/")
+	}
+	if len(s) > 1 && !(len(s) == 3 && s[1] == ':' && s[2] == '/') {
+		s = strings.TrimRight(s, "/")
+	}
+	return strings.ToLower(s)
+}
+
+func dirChildPrefix(dir string) string {
+	sep := "/"
+	if strings.Contains(dir, "\\") && !strings.Contains(dir, "/") {
+		sep = "\\"
+	}
+	trimmed := strings.TrimRight(dir, "/\\")
+	if trimmed == "" {
+		return dir
+	}
+	return trimmed + sep
+}
+
+// libraryRootFolders returns the physical root folders materialized for a
+// library, validated against the library's configured PathsJSON when present.
+// Emby models a library as a virtual container over those directories, so the
+// folder tab lists them instead of every child.
+func (h *Handler) libraryRootFolders(libraryID string) []libraryRootFolder {
 	if libraryID == "" {
 		return nil
 	}
-	var ids []string
+	var lib model.Library
+	configured := map[string]bool{}
+	if err := h.db.Read().Select("paths_json").Where("id = ?", libraryID).First(&lib).Error; err == nil && lib.PathsJSON != "" {
+		var rawPaths []string
+		if json.Unmarshal([]byte(lib.PathsJSON), &rawPaths) == nil {
+			for _, p := range rawPaths {
+				if nk := normDirKey(p); nk != "" {
+					configured[nk] = true
+				}
+			}
+		}
+	}
+	var rows []libraryRootFolder
 	_ = h.db.Read().Model(&model.Item{}).
+		Select("id, dir_path").
 		Where("library_id = ? AND type = ? AND parent_id = '' AND soft_deleted_at IS NULL", libraryID, "Folder").
 		Order("LOWER(dir_path) ASC, id ASC").
-		Pluck("id", &ids).Error
-	return ids
+		Scan(&rows).Error
+	if len(configured) == 0 || len(rows) == 0 {
+		return rows
+	}
+	filtered := make([]libraryRootFolder, 0, len(rows))
+	for _, r := range rows {
+		if configured[normDirKey(r.DirPath)] {
+			filtered = append(filtered, r)
+		}
+	}
+	if len(filtered) > 0 {
+		return filtered
+	}
+	return rows
 }
 // parentLibraryID resolves the library a ParentId belongs to so filters (genres,
 // tags, years) can be scoped correctly. A ParentId may be a library id, an item
@@ -2397,6 +2473,23 @@ func (h *Handler) GetItemImage(c *gin.Context) {
 		if fallbackSeriesID != "" {
 			// Fallback to Series poster when episode lacks a thumb.
 			err = h.db.Gorm.Where("item_id = ? AND kind = ? AND index_num = ?", fallbackSeriesID, "Primary", 0).First(&img).Error
+		}
+	} else if err != nil && imgType == "Primary" && item.Type == "Folder" {
+		// Fallback to a child/descendant item's Primary poster when a Folder has no own artwork.
+		err = h.db.Read().Table("item_images").
+			Joins("JOIN items ON items.id = item_images.item_id").
+			Where("items.parent_id = ? AND items.soft_deleted_at IS NULL AND item_images.kind IN ? AND item_images.index_num = 0",
+				item.ID, []string{"Primary", "primary"}).
+			Order("items.sort_name ASC, items.id ASC").
+			First(&img).Error
+		if err != nil && strings.TrimSpace(item.DirPath) != "" {
+			prefix := escapeSQLLike(dirChildPrefix(item.DirPath)) + "%"
+			err = h.db.Read().Table("item_images").
+				Joins("JOIN items ON items.id = item_images.item_id").
+				Where("items.library_id = ? AND items.id <> ? AND items.soft_deleted_at IS NULL AND (items.dir_path = ? OR items.dir_path LIKE ? ESCAPE '\\') AND item_images.kind IN ? AND item_images.index_num = 0",
+					item.LibraryID, item.ID, item.DirPath, prefix, []string{"Primary", "primary"}).
+				Order("items.sort_name ASC, items.id ASC").
+				First(&img).Error
 		}
 	}
 	if err != nil {
@@ -3502,7 +3595,9 @@ func buildOrderClauseWithOpts(sortBy, sortOrder string, opts orderBuildOpts) str
 			clauses = append(clauses, "items.season_num "+dir)
 		case "airedepisodeorder":
 			clauses = append(clauses, "items.season_num "+dir+", items.episode_num "+dir)
-		case "filename", "path":
+		case "filename":
+			clauses = append(clauses, sortExpr+" "+dir+", LOWER(items.dir_path) "+dir)
+		case "path":
 			clauses = append(clauses, "LOWER(items.dir_path) "+dir+", LOWER(items.sort_name) "+dir)
 		case "studio":
 			clauses = append(clauses, "CASE WHEN items.studios_json <> '' AND items.studios_json <> '[]' THEN 0 ELSE 1 END ASC, LOWER(items.studios_json) "+dir)

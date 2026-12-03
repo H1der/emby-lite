@@ -77,6 +77,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		scanSvc.SetConcurrency(cfg.Scanner.Concurrency)
 	}
 	scanSvc.CleanupInvalidFolders()
+	scanSvc.EnsureLibraryRootFolders()
 	pbSvc := playback.NewService(db, authSvc, cfg)
 	scraperSvc := scraper.NewService(db)
 	fileMgr := files.NewManager(db, cfg)

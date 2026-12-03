@@ -301,11 +301,13 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 	var seriesTypeIDs []string
 	var seasonTypeIDs []string
 	var boxsetTypeIDs []string
+	type folderMeta struct {
+		ID        string
+		LibraryID string
+		DirPath   string
+	}
 	var folderTypeIDs []string
-	// folderDirs keeps the directories behind Folder items so their child count can
-	// include items that live in that directory but hang off another parent (Emby
-	// allows an episode to sit under a Season while its file lives in the folder).
-	folderDirs := make(map[string]string, 8)
+	var folderMetas []folderMeta
 	needLightSource := !mask.MediaSources && (mask.Path || mask.Container)
 	for i := range items {
 		it := &items[i]
@@ -351,9 +353,11 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		// not consistent about requesting Counts for folder listings.
 		if it.Type == "Folder" {
 			folderTypeIDs = append(folderTypeIDs, it.ID)
-			if dir := strings.TrimSpace(it.DirPath); dir != "" {
-				folderDirs[dir] = it.ID
-			}
+			folderMetas = append(folderMetas, folderMeta{
+				ID:        it.ID,
+				LibraryID: it.LibraryID,
+				DirPath:   strings.TrimSpace(it.DirPath),
+			})
 		}
 	}
 
@@ -630,6 +634,12 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		boxsetMemberCounts map[string]int64
 		folderChildCounts     map[string]int64
 		folderRecursiveCounts map[string]int64
+		folderFallbackPrimary map[string]struct {
+			ItemID string
+			Tag    string
+			Width  int
+			Height int
+		}
 		chaptersByItem     map[string][]model.ItemChapter
 		// collectionsByItem holds the box sets an item belongs to (BaseItemDto.Collections).
 		// Emby clients read it on item detail pages; an empty slice means "no collections".
@@ -816,26 +826,49 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		for _, cr := range cnts {
 			folderChildCounts[cr.ParentID] = cr.Cnt
 		}
-		if len(folderDirs) > 0 {
-			dirs := make([]string, 0, len(folderDirs))
-			for dir := range folderDirs {
-				dirs = append(dirs, dir)
+
+		type libDirKey struct {
+			libID string
+			dir   string
+		}
+		folderByLibDir := make(map[libDirKey]string, len(folderMetas))
+		dirSet := make(map[string]bool, len(folderMetas))
+		libSet := make(map[string]bool, len(folderMetas))
+		var dirs []string
+		var libIDs []string
+		for _, fm := range folderMetas {
+			if fm.DirPath == "" {
+				continue
 			}
+			folderByLibDir[libDirKey{libID: fm.LibraryID, dir: fm.DirPath}] = fm.ID
+			if !dirSet[fm.DirPath] {
+				dirSet[fm.DirPath] = true
+				dirs = append(dirs, fm.DirPath)
+			}
+			if fm.LibraryID != "" && !libSet[fm.LibraryID] {
+				libSet[fm.LibraryID] = true
+				libIDs = append(libIDs, fm.LibraryID)
+			}
+		}
+		if len(dirs) > 0 {
 			type dirCntRow struct {
-				DirPath string
-				Cnt     int64
+				LibraryID string
+				DirPath   string
+				Cnt       int64
 			}
 			var dirCnts []dirCntRow
 			// Only the extra items are counted here: anything already parented to a
 			// folder was included by the parent_id query above.
-			_ = rdb.Table("items").
-				Select("dir_path, COUNT(*) AS cnt").
+			dirQ := rdb.Table("items").
+				Select("library_id, dir_path, COUNT(*) AS cnt").
 				Where("dir_path IN ? AND soft_deleted_at IS NULL AND type IN ? AND parent_id NOT IN ?",
-					dirs, []string{"Movie", "Episode"}, folderTypeIDs).
-				Group("dir_path").
-				Scan(&dirCnts).Error
+					dirs, []string{"Movie", "Episode"}, folderTypeIDs)
+			if len(libIDs) > 0 {
+				dirQ = dirQ.Where("library_id IN ?", libIDs)
+			}
+			_ = dirQ.Group("library_id, dir_path").Scan(&dirCnts).Error
 			for _, dc := range dirCnts {
-				if id, ok := folderDirs[dc.DirPath]; ok {
+				if id, ok := folderByLibDir[libDirKey{libID: dc.LibraryID, dir: dc.DirPath}]; ok {
 					folderChildCounts[id] += dc.Cnt
 				}
 			}
@@ -844,25 +877,148 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			// the folder that is not itself a container (Folder/Series/Season/BoxSet).
 			// One query fetches the candidate directories, then each folder counts the
 			// rows beneath it in memory so the request stays at a single round trip.
-			prefixes := make([]string, 0, len(folderDirs))
-			args := make([]any, 0, len(folderDirs)*2)
-			for dir := range folderDirs {
+			prefixes := make([]string, 0, len(dirs))
+			args := make([]any, 0, len(dirs)*2)
+			for _, dir := range dirs {
 				prefixes = append(prefixes, "(dir_path = ? OR dir_path LIKE ? ESCAPE '\\')")
-				args = append(args, dir, escapeSQLLike(dir)+string(filepath.Separator)+"%")
+				args = append(args, dir, escapeSQLLike(dirChildPrefix(dir))+"%")
 			}
-			var recDirs []string
-			_ = rdb.Table("items").
+			type recDirRow struct {
+				LibraryID string
+				DirPath   string
+			}
+			var recDirs []recDirRow
+			recQ := rdb.Table("items").
+				Select("library_id, dir_path").
 				Where("soft_deleted_at IS NULL AND type NOT IN ?", []string{"Folder", "Series", "Season", "BoxSet"}).
-				Where("("+strings.Join(prefixes, " OR ")+")", args...).
-				Pluck("dir_path", &recDirs).Error
-			for dir, id := range folderDirs {
+				Where("("+strings.Join(prefixes, " OR ")+")", args...)
+			if len(libIDs) > 0 {
+				recQ = recQ.Where("library_id IN ?", libIDs)
+			}
+			_ = recQ.Scan(&recDirs).Error
+			for _, fm := range folderMetas {
+				if fm.DirPath == "" {
+					continue
+				}
+				childPref := dirChildPrefix(fm.DirPath)
 				var recCount int64
-				for _, d := range recDirs {
-					if d == dir || strings.HasPrefix(d, dir+string(filepath.Separator)) {
+				for _, rd := range recDirs {
+					if fm.LibraryID != "" && rd.LibraryID != fm.LibraryID {
+						continue
+					}
+					if rd.DirPath == fm.DirPath || strings.HasPrefix(rd.DirPath, childPref) {
 						recCount++
 					}
 				}
-				folderRecursiveCounts[id] = recCount
+				folderRecursiveCounts[fm.ID] = recCount
+			}
+		}
+
+		// Emby folders without their own folder.jpg/poster.jpg inherit PrimaryImageItemId
+		// and PrimaryImageTag from a child/descendant item so folder cards show real posters.
+		var needCover []folderMeta
+		for _, fm := range folderMetas {
+			hasOwn := false
+			for _, img := range imagesByItem[fm.ID] {
+				if strings.EqualFold(img.Kind, "Primary") {
+					hasOwn = true
+					break
+				}
+			}
+			if !hasOwn {
+				needCover = append(needCover, fm)
+			}
+		}
+		if len(needCover) > 0 {
+			folderFallbackPrimary = make(map[string]struct {
+				ItemID string
+				Tag    string
+				Width  int
+				Height int
+			}, len(needCover))
+			needIDs := make([]string, len(needCover))
+			for i, fm := range needCover {
+				needIDs[i] = fm.ID
+			}
+			type childCoverRow struct {
+				ParentID string
+				ItemID   string
+				Tag      string
+				Width    int
+				Height   int
+			}
+			var directCovers []childCoverRow
+			_ = rdb.Table("items").
+				Select("items.parent_id, item_images.item_id, item_images.tag, item_images.width, item_images.height").
+				Joins("JOIN item_images ON item_images.item_id = items.id AND item_images.kind IN ? AND item_images.index_num = 0", []string{"Primary", "primary"}).
+				Where("items.parent_id IN ? AND items.soft_deleted_at IS NULL", needIDs).
+				Order("items.sort_name ASC, items.id ASC").
+				Scan(&directCovers).Error
+			for _, dc := range directCovers {
+				if _, exists := folderFallbackPrimary[dc.ParentID]; !exists {
+					folderFallbackPrimary[dc.ParentID] = struct {
+						ItemID string
+						Tag    string
+						Width  int
+						Height int
+					}{ItemID: dc.ItemID, Tag: dc.Tag, Width: dc.Width, Height: dc.Height}
+				}
+			}
+
+			var stillNeed []folderMeta
+			for _, fm := range needCover {
+				if _, ok := folderFallbackPrimary[fm.ID]; !ok && fm.DirPath != "" {
+					stillNeed = append(stillNeed, fm)
+				}
+			}
+			if len(stillNeed) > 0 {
+				var subPrefixes []string
+				var subArgs []any
+				subLibSet := map[string]bool{}
+				var subLibs []string
+				for _, fm := range stillNeed {
+					subPrefixes = append(subPrefixes, "(items.dir_path = ? OR items.dir_path LIKE ? ESCAPE '\\')")
+					subArgs = append(subArgs, fm.DirPath, escapeSQLLike(dirChildPrefix(fm.DirPath))+"%")
+					if fm.LibraryID != "" && !subLibSet[fm.LibraryID] {
+						subLibSet[fm.LibraryID] = true
+						subLibs = append(subLibs, fm.LibraryID)
+					}
+				}
+				type descCoverRow struct {
+					LibraryID string
+					DirPath   string
+					ItemID    string
+					Tag       string
+					Width     int
+					Height    int
+				}
+				var descCovers []descCoverRow
+				descQ := rdb.Table("items").
+					Select("items.library_id, items.dir_path, item_images.item_id, item_images.tag, item_images.width, item_images.height").
+					Joins("JOIN item_images ON item_images.item_id = items.id AND item_images.kind IN ? AND item_images.index_num = 0", []string{"Primary", "primary"}).
+					Where("items.soft_deleted_at IS NULL AND items.type <> ?", "Folder").
+					Where("("+strings.Join(subPrefixes, " OR ")+")", subArgs...)
+				if len(subLibs) > 0 {
+					descQ = descQ.Where("items.library_id IN ?", subLibs)
+				}
+				_ = descQ.Order("items.sort_name ASC, items.id ASC").Scan(&descCovers).Error
+				for _, fm := range stillNeed {
+					childPref := dirChildPrefix(fm.DirPath)
+					for _, dc := range descCovers {
+						if fm.LibraryID != "" && dc.LibraryID != fm.LibraryID {
+							continue
+						}
+						if dc.DirPath == fm.DirPath || strings.HasPrefix(dc.DirPath, childPref) {
+							folderFallbackPrimary[fm.ID] = struct {
+								ItemID string
+								Tag    string
+								Width  int
+								Height int
+							}{ItemID: dc.ItemID, Tag: dc.Tag, Width: dc.Width, Height: dc.Height}
+							break
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1291,6 +1447,15 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 				// directly under the media root), so clients need the owning library to
 				// offer "go up" navigation.
 				m["LibraryId"] = item.LibraryID
+				if _, hasOwnPrimary := m["PrimaryImageItemId"]; !hasOwnPrimary {
+					if fb, ok := folderFallbackPrimary[item.ID]; ok {
+						m["PrimaryImageItemId"] = fb.ItemID
+						m["PrimaryImageTag"] = h.signTag(p, fb.ItemID, "Primary", fb.Tag)
+						if fb.Width > 0 && fb.Height > 0 {
+							m["PrimaryImageAspectRatio"] = float64(fb.Width) / float64(fb.Height)
+						}
+					}
+				}
 			}
 		}
 

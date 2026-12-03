@@ -546,3 +546,180 @@ func TestEmbyMultiRootLibraryScopesRootFolders(t *testing.T) {
 		}
 	}
 }
+
+// TestEmbyUpgradedMultiRootLibraryFolderTabMatchesOriginalEmby reproduces the exact
+// client screenshot mismatch: an upgraded multi-root library ("动漫" with 3 paths:
+// 番剧, 动漫, 动漫) used to list all 220 series directly when upgraded without rescan,
+// lacked inherited folder posters, sorted Filename by full path instead of base name,
+// and bypassed root folders when Episode was included in IncludeItemTypes.
+func TestEmbyUpgradedMultiRootLibraryFolderTabMatchesOriginalEmby(t *testing.T) {
+	srv, tmp := setupTestServer(t)
+	h := srv.Handler
+
+	rec := doJSON(t, h, http.MethodPost, "/api/web/setup", "", map[string]any{
+		"username":    "admin",
+		"password":    "{{SECRET_y8ejvbmx}}",
+		"server_name": "EmbyLite AnimeRoots",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("setup failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var setupResp struct {
+		AccessToken string `json:"access_token"`
+		User        struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &setupResp); err != nil {
+		t.Fatalf("parse setup: %v", err)
+	}
+	tok, uid := setupResp.AccessToken, setupResp.User.ID
+
+	// Mirror the exact 3 roots of the user's 动漫 library:
+	// /my_media/番剧, /my_netdisk/strm-link/Media/动漫, /my_netdisk/Media/动漫.
+	// Note that "a_media/番剧" sorts before "z_netdisk/.../动漫" by full path,
+	// so Filename ascending MUST still put 动漫, 动漫, 番剧 (matching Emby).
+	rootBangumi := filepath.Join(tmp, "a_media", "番剧")
+	rootAnime1 := filepath.Join(tmp, "z_netdisk", "strm-link", "Media", "动漫")
+	rootAnime2 := filepath.Join(tmp, "z_netdisk", "Media", "动漫")
+
+	showBangumi := filepath.Join(rootBangumi, "白圣女与黑牧师")
+	showAnime1 := filepath.Join(rootAnime1, "七龙珠")
+	showAnime2 := filepath.Join(rootAnime2, "夏日重现")
+
+	// Minimal valid 1x1 PNG bytes for local poster.png so image endpoint can serve 200.
+	tinyPNG := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+		0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+		0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+		0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+		0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+
+	for _, dir := range []string{
+		filepath.Join(showBangumi, "Season 1"),
+		filepath.Join(showAnime1, "Season 1"),
+		filepath.Join(showAnime2, "Season 1"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for p, body := range map[string][]byte{
+		filepath.Join(showBangumi, "Season 1", "S01E01.strm"): []byte("https://example.com/b1.mp4\n"),
+		filepath.Join(showAnime1, "Season 1", "S01E01.strm"):  []byte("https://example.com/a1.mp4\n"),
+		filepath.Join(showAnime2, "Season 1", "S01E01.strm"):  []byte("https://example.com/a2.mp4\n"),
+		filepath.Join(showBangumi, "poster.png"):              tinyPNG,
+		filepath.Join(showAnime1, "poster.png"):               tinyPNG,
+		filepath.Join(showAnime2, "poster.png"):               tinyPNG,
+	} {
+		if err := os.WriteFile(p, body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rec = doJSON(t, h, http.MethodPost, "/api/admin/libraries", tok, map[string]any{
+		"name":  "动漫",
+		"kind":  "tvshows",
+		"paths": []string{rootBangumi, rootAnime1, rootAnime2},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create anime lib: %d %s", rec.Code, rec.Body.String())
+	}
+	var animeLib struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &animeLib)
+	if rec = doJSON(t, h, http.MethodPost, "/api/admin/libraries/"+animeLib.ID+"/scan?sync=true", tok, nil); rec.Code != http.StatusOK {
+		t.Fatalf("scan anime lib: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Simulate an upgraded pre-0.3.28 database: delete all root Folder rows and
+	// flatten every Series directly under library_id.
+	if err := srv.DB.Gorm.Exec(`DELETE FROM items WHERE library_id = ? AND type = 'Folder'`, animeLib.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.DB.Gorm.Exec(`UPDATE items SET parent_id = ? WHERE library_id = ? AND type = 'Series'`, animeLib.ID, animeLib.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// Run the same startup repair hook that router.New executes.
+	rootsEnsured, reparented := srv.Scanner.EnsureLibraryRootFolders()
+	if rootsEnsured != 3 || reparented != 3 {
+		t.Fatalf("expected 3 roots ensured and 3 series reparented, got (%d, %d)", rootsEnsured, reparented)
+	}
+
+	type folderItem struct {
+		ID                 string            `json:"Id"`
+		Name               string            `json:"Name"`
+		Type               string            `json:"Type"`
+		IsFolder           bool              `json:"IsFolder"`
+		ChildCount         int               `json:"ChildCount"`
+		RecursiveItemCount int               `json:"RecursiveItemCount"`
+		ImageTags          map[string]string `json:"ImageTags"`
+		PrimaryImageItemID string            `json:"PrimaryImageItemId"`
+		PrimaryImageTag    string            `json:"PrimaryImageTag"`
+	}
+
+	// 1. Exact client Folders tab request must return 3 root Folders in Filename order: 动漫, 动漫, 番剧.
+	for _, includeTypes := range []string{
+		"Movie,Series,Video,Folder",
+		"Movie,Series,Episode,Video,Folder",
+	} {
+		url := "/emby/Users/" + uid + "/Items?ParentId=" + animeLib.ID +
+			"&IncludeItemTypes=" + includeTypes +
+			"&SortBy=IsFolder,Filename,SortName&SortOrder=Ascending&Limit=30"
+		rec = doJSON(t, h, http.MethodGet, url, tok, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s failed: %d %s", url, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Items            []folderItem `json:"Items"`
+			TotalRecordCount int          `json:"TotalRecordCount"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("parse response: %v", err)
+		}
+		if resp.TotalRecordCount != 3 || len(resp.Items) != 3 {
+			t.Fatalf("includeTypes=%s expected 3 root folders, got total=%d items=%+v", includeTypes, resp.TotalRecordCount, resp.Items)
+		}
+		wantNames := []string{"动漫", "动漫", "番剧"}
+		for i, it := range resp.Items {
+			if it.Type != "Folder" || !it.IsFolder {
+				t.Fatalf("item[%d] expected Folder, got %+v", i, it)
+			}
+			if it.Name != wantNames[i] {
+				t.Fatalf("item[%d] name = %q, want %q (all: %+v)", i, it.Name, wantNames[i], resp.Items)
+			}
+			if it.ChildCount != 1 || it.RecursiveItemCount != 1 {
+				t.Fatalf("root folder %q expected ChildCount=1 RecursiveItemCount=1, got %d/%d", it.Name, it.ChildCount, it.RecursiveItemCount)
+			}
+			if it.PrimaryImageItemID == "" || it.PrimaryImageTag == "" {
+				t.Fatalf("root folder %q must inherit PrimaryImageItemId/Tag from child series: %+v", it.Name, it)
+			}
+		}
+
+		// Direct /Items/{folderId}/Images/Primary fallback must also return 200.
+		imgRec := doJSON(t, h, http.MethodGet, "/emby/Items/"+resp.Items[2].ID+"/Images/Primary", tok, nil)
+		if imgRec.Code != http.StatusOK {
+			t.Fatalf("folder image fallback expected 200, got %d", imgRec.Code)
+		}
+
+		// Opening the 番剧 root folder must return ONLY 白圣女与黑牧师 (not the other roots' series).
+		childURL := "/emby/Users/" + uid + "/Items?ParentId=" + resp.Items[2].ID +
+			"&IncludeItemTypes=Movie,Series,Video,Folder&SortBy=IsFolder,Filename,SortName&SortOrder=Ascending&Limit=30"
+		childRec := doJSON(t, h, http.MethodGet, childURL, tok, nil)
+		if childRec.Code != http.StatusOK {
+			t.Fatalf("open 番剧 root failed: %d %s", childRec.Code, childRec.Body.String())
+		}
+		var childResp struct {
+			Items            []folderItem `json:"Items"`
+			TotalRecordCount int          `json:"TotalRecordCount"`
+		}
+		_ = json.Unmarshal(childRec.Body.Bytes(), &childResp)
+		if childResp.TotalRecordCount != 1 || len(childResp.Items) != 1 || childResp.Items[0].Name != "白圣女与黑牧师" {
+			t.Fatalf("expected only 白圣女与黑牧师 inside 番剧, got %+v", childResp.Items)
+		}
+	}
+}

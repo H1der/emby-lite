@@ -116,7 +116,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.28",
+		"version":     "0.3.29",
 	})
 }
 
@@ -439,6 +439,9 @@ func (a *AdminHandler) CreateLibrary(c *gin.Context) {
 			"enable_realtime_monitor": enableRealtime,
 		}).Error
 	}
+	if a.scanner != nil && lib.Kind != "boxsets" {
+		a.scanner.EnsureLibraryRootFoldersFor(lib.ID)
+	}
 	a.db.BumpLibraryRevision()
 	if a.monitor != nil {
 		a.monitor.Reload()
@@ -526,6 +529,9 @@ func (a *AdminHandler) UpdateLibrary(c *gin.Context) {
 	var merged *scanner.ConsolidateStats
 	if (!prevMerge && lib.AutoMergeVersions) || (!prevGroup && lib.AutoGroupSeries) {
 		merged, _ = scanner.ConsolidateLibrary(a.db, lib.ID)
+	}
+	if a.scanner != nil && lib.Kind != "boxsets" {
+		a.scanner.EnsureLibraryRootFoldersFor(lib.ID)
 	}
 	a.db.BumpLibraryRevision()
 	if a.monitor != nil {

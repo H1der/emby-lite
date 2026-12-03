@@ -394,3 +394,105 @@ func TestCleanupInvalidFoldersRemovesMetadataAndSeasonRows(t *testing.T) {
 		t.Fatalf("expected idempotent cleanup (0 removed), got %d", again)
 	}
 }
+
+// TestEnsureLibraryRootFoldersBackfillsExistingDatabase reproduces the upgraded
+// NAS state (Image 1 -> Image 2): a multi-root library migrated or scanned before
+// physical root folders were materialized has no root Folder rows and all Series
+// and grouping Folders hang directly off library_id. EnsureLibraryRootFolders must
+// create the 3 physical root folders and reparent every item into its root/group
+// without requiring a rescan or re-migration.
+func TestEnsureLibraryRootFoldersBackfillsExistingDatabase(t *testing.T) {
+	db := openScannerTestDB(t)
+	svc := NewService(db, nil)
+
+	paths := []string{
+		"/my_media/番剧",
+		"/my_netdisk/strm-link/Media/动漫",
+		"/my_netdisk/Media/动漫",
+	}
+	pathsJSON, _ := json.Marshal(paths)
+	lib := model.Library{
+		ID:        "lib-anime-upgrade",
+		Name:      "动漫",
+		Kind:      "tvshows",
+		PathsJSON: string(pathsJSON),
+		Status:    "idle",
+	}
+	if err := db.Gorm.Create(&lib).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed legacy rows: grouping folder + series hanging off lib.ID or "".
+	seed := []model.Item{
+		{ID: "grp-ova", LibraryID: lib.ID, ParentID: lib.ID, Type: "Folder", IsFolder: true, Name: "剧场版", DirPath: "/my_media/番剧/剧场版", ScanKey: FolderScanKey(lib.ID, "/my_media/番剧/剧场版")},
+		{ID: "s-bangumi", LibraryID: lib.ID, ParentID: lib.ID, Type: "Series", IsFolder: true, Name: "白圣女与黑牧师", DirPath: "/my_media/番剧/白圣女与黑牧师", ScanKey: "series:lib-anime-upgrade:/my_media/番剧/白圣女与黑牧师"},
+		{ID: "s-ova", LibraryID: lib.ID, ParentID: lib.ID, Type: "Series", IsFolder: true, Name: "剧场版1", DirPath: "/my_media/番剧/剧场版/剧场版1", ScanKey: "series:lib-anime-upgrade:/my_media/番剧/剧场版/剧场版1"},
+		{ID: "s-strm", LibraryID: lib.ID, ParentID: lib.ID, Type: "Series", IsFolder: true, Name: "七龙珠", DirPath: "/my_netdisk/strm-link/Media/动漫/七龙珠", ScanKey: "series:lib-anime-upgrade:/my_netdisk/strm-link/Media/动漫/七龙珠"},
+		{ID: "s-local", LibraryID: lib.ID, ParentID: "", Type: "Series", IsFolder: true, Name: "夏日重现", DirPath: "/my_netdisk/Media/动漫/夏日重现", ScanKey: "series:lib-anime-upgrade:/my_netdisk/Media/动漫/夏日重现"},
+	}
+	for _, it := range seed {
+		if err := db.Gorm.Create(&it).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rootsEnsured, reparented := svc.EnsureLibraryRootFolders()
+	if rootsEnsured != 3 {
+		t.Fatalf("expected 3 root folders ensured, got %d", rootsEnsured)
+	}
+	if reparented != 5 {
+		t.Fatalf("expected 5 items reparented, got %d", reparented)
+	}
+
+	var roots []model.Item
+	if err := db.Read().
+		Where("library_id = ? AND type = ? AND parent_id = '' AND soft_deleted_at IS NULL", lib.ID, "Folder").
+		Find(&roots).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != 3 {
+		t.Fatalf("expected 3 physical root folders, got %d: %+v", len(roots), roots)
+	}
+	rootByDir := map[string]model.Item{}
+	for _, r := range roots {
+		rootByDir[r.DirPath] = r
+	}
+	for _, p := range paths {
+		if _, ok := rootByDir[p]; !ok {
+			t.Fatalf("missing root folder for %q in %+v", p, roots)
+		}
+	}
+
+	wantParent := map[string]string{
+		"grp-ova":   rootByDir["/my_media/番剧"].ID,
+		"s-bangumi": rootByDir["/my_media/番剧"].ID,
+		"s-ova":     "grp-ova",
+		"s-strm":    rootByDir["/my_netdisk/strm-link/Media/动漫"].ID,
+		"s-local":   rootByDir["/my_netdisk/Media/动漫"].ID,
+	}
+	for id, want := range wantParent {
+		var row model.Item
+		if err := db.Read().Where("id = ?", id).First(&row).Error; err != nil {
+			t.Fatalf("load %s: %v", id, err)
+		}
+		if row.ParentID != want {
+			t.Fatalf("item %s (%s) parent_id = %q, want %q", id, row.Name, row.ParentID, want)
+		}
+	}
+
+	// Second call must be idempotent.
+	if r2, m2 := svc.EnsureLibraryRootFolders(); r2 != 0 || m2 != 0 {
+		t.Fatalf("expected idempotent second run (0, 0), got (%d, %d)", r2, m2)
+	}
+}
+
+func TestBuildFolderPlanNeverCollapsesSingleVideoRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "movies-single")
+	snapshots := map[string]*dirSnapshot{
+		root: {dir: root},
+	}
+	plan := buildFolderPlan("lib-single-vid", []string{root}, snapshots, map[string]bool{}, map[string]int{root: 1}, nil)
+	if _, ok := plan.byDir[filepath.Clean(root)]; !ok {
+		t.Fatalf("library physical root must never be collapsed even with 1 video and 0 subdirs")
+	}
+}
