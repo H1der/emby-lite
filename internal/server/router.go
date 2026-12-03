@@ -76,6 +76,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	if cfg.Scanner.Concurrency > 0 {
 		scanSvc.SetConcurrency(cfg.Scanner.Concurrency)
 	}
+	scanSvc.CleanupInvalidFolders()
 	pbSvc := playback.NewService(db, authSvc, cfg)
 	scraperSvc := scraper.NewService(db)
 	fileMgr := files.NewManager(db, cfg)

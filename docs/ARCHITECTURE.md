@@ -214,7 +214,7 @@ emby-lite/
 1. **增量扫描 v2（零改名接管 Emby 目录）**：
    - 借鉴 `LMBY` 与 `go-emby` 的 `scan_v2`：按 `(path, size, mtime)` 快速跳过未变更文件；目录内 NFO/海报/字幕变更通过 `dep_hash` 精确触发单目录增量刷新；支持通过文件指纹识别「文件移动/重命名」而不丢失观看进度、收藏和人工锁定字段。
    - 命名解析器兼容常见 Emby/TMM/MoviePilot 目录结构（电影目录、多版本命名、剧集 `Season XX` / `第X季` / `第一季` / `S01E01` / 特别篇 `Season 00` / 特别篇 / 合集），并在扫描、刮削与旧库迁移后通过统一合并引擎 `ConsolidateLibrary` 自动合并跨文件夹同剧集（含跨目录分季聚合）及同片/同集多版本源，同时兼容 Emby `POST /Videos/MergeVersions` 与 `DELETE /Videos/:id/AlternateSources` 手动合并/拆分。
-   - 目录条目（`Folder`）：扫描在写影视条目之前先把库内目录物化为可浏览的 `Folder`（`internal/scanner/folders.go`），使 `ParentId=<文件夹>` 返回该目录自己的子项而不是整个库的影视列表；单片目录按 Emby `CollapseSingleItemFolders` 语义折叠为影片本身（已有 Folder 行不会被收回），剧集/季容器目录由 `Series`/`Season` 条目代表因此不建 Folder，刮削器遗留目录（`metadata`、`ps3_update`、`ps3_vprm`、`subs`、`.wd_tv`、`.snapshots`、`TempRec` 等，见 `isIgnoredDirName` 与 Emby `IgnorePatterns`）不参与扫描因此不会产生空 Folder，扫描末尾还会把 `Series`/`Movie` 的 `parent_id` 重挂到其目录对应的 Folder（`reparentExistingItems`），修复旧版迁移压平层级后留下的空壳目录，`scan_key` 固定为 `folder:<库ID>:<目录>` 以便增量扫描与迁移共用；目录被删除时按 `dir_path` 在扫描作用域内软删对应 Folder（局部扫描不误删作用域外的行）。浏览时除 `parent_id` 命中的直接子项外，还会返回 `dir_path` 等于该目录的 `Movie`/`Episode`——Emby 的 `AncestorIds2` 允许一个条目有多个祖先，迁移后单集通常挂在 `Season` 下但文件仍在该目录，没有这条兜底就会出现「点进文件夹是空的」。
+   - 目录条目（`Folder`）：扫描在写影视条目之前先把库内目录物化为可浏览的 `Folder`（`internal/scanner/folders.go`），使 `ParentId=<文件夹>` 返回该目录自己的子项而不是整个库的影视列表；单片目录按 Emby `CollapseSingleItemFolders` 语义折叠为影片本身（已有 Folder 行不会被收回），剧集/季容器目录由 `Series`/`Season` 条目代表因此不建 Folder（含对既有误建季目录 `Folder` 行的回收），刮削器遗留目录（`metadata`、`ps3_update`、`ps3_vprm`、`subs`、`.wd_tv`、`.snapshots`、`TempRec` 等，见 `IsIgnoredDirName` 与 Emby `IgnorePatterns`）不参与扫描与迁移，服务启动时也会通过 `CleanupInvalidFolders` 自动软删旧版残留的无效 `Folder` 行并递增库 revision；扫描末尾还会把 `Series`/`Movie` 的 `parent_id` 重挂到其目录对应的 Folder（`reparentExistingItems`），修复旧版迁移压平层级后留下的空壳目录，`scan_key` 固定为 `folder:<库ID>:<目录>` 以便增量扫描与迁移共用；目录被删除时按 `dir_path` 在扫描作用域内软删对应 Folder（局部扫描不误删作用域外的行）。浏览时除 `parent_id` 命中的直接子项外，还会返回 `dir_path` 等于该目录的 `Movie`/`Episode`——Emby 的 `AncestorIds2` 允许一个条目有多个祖先，迁移后单集通常挂在 `Season` 下但文件仍在该目录，没有这条兜底就会出现「点进文件夹是空的」。
 2. **原生媒体探测（`internal/nativeprobe`）**：
    - 纯 Go 解析 MKV/WebM（EBML）与 MP4/MOV（ISO BMFF）容器头，提取时长、分辨率、视频编码、HDR（HDR10/DV/HLG）、音轨语言/声道、内封字幕流。
    - 对 `.strm` 远程链接采用**有界 HTTP Range 请求**（例如仅读头部 + 尾部小块字节）探测，绝不下载整片，且可通过开关关闭或延迟到首次 `PlaybackInfo` 后台异步探测。
@@ -249,7 +249,7 @@ emby-lite/
 | --- | --- | --- |
 | **引导与认证** | `/setup`、`/login` | 首启管理员初始化向导（仅空库可见）、登录页 |
 | **媒体消费端** | `/` | 首页（继续观看＝合并「接下来观看」的横版卡片、我的媒体库/虚拟库、最近添加） |
-| | `/library/:id` | 海报墙（多维筛选：类型/年份/标签/已看状态、排序、字母索引、虚拟滚动/分页）；`id` 为媒体库时展示库根内容，为 `Folder` 时展示该目录子项并提供返回上一级 |
+| | `/library/:id` | 海报墙（多维筛选：类型/年份/标签/已看状态、排序、字母索引、虚拟滚动/分页）；`id` 为媒体库时默认递归展示对应媒体条目（与 Emby 客户端主视图一致，并支持切换到「文件夹」浏览），为 `Folder` 时展示该目录子项并提供返回上一级 |
 | | `/item/:id` | 电影/剧集详情（海报/背景、演职员、多版本源信息、季/集切换、收藏/已看、播放与外部播放器调起） |
 | | `/play/:id` | Web 原生 `<video>` 直出播放器（支持浏览器原生格式 + VTT/ASS 字幕、进度心跳、片头跳过按钮、不兼容时引导调起外部播放器或复制直链） |
 | | `/search`、`/favorites`、`/person/:id`、`/profile` | 全局搜索、我的收藏、人物作品页、个人资料/密码/我的设备 |

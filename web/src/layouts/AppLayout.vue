@@ -87,12 +87,6 @@
           >
             <span class="text-base leading-none shrink-0">{{ libraryIcon(lib) }}</span>
             <span v-if="!collapsed" class="truncate flex-1">{{ lib.Name }}</span>
-            <span
-              v-if="!collapsed && lib.ChildCount !== undefined"
-              class="text-[11px] px-1.5 py-0.5 rounded-md bg-slate-200/60 dark:bg-white/10 text-ink-muted font-medium"
-            >
-              {{ lib.ChildCount }}
-            </span>
           </router-link>
         </div>
 
@@ -298,7 +292,6 @@
             >
               <span>{{ libraryIcon(lib) }}</span>
               <span class="flex-1 truncate">{{ lib.Name }}</span>
-              <span v-if="lib.ChildCount !== undefined" class="text-xs text-ink-muted">{{ lib.ChildCount }}</span>
             </router-link>
           </div>
           <div class="pt-3 border-t border-slate-200/70 dark:border-white/10 flex items-center justify-between">

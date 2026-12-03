@@ -1,7 +1,9 @@
 package scanner
 
 import (
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -73,14 +75,37 @@ func pathDepth(p string) int {
 
 func isUnderAnyRoot(dir string, roots map[string]bool) bool {
 	for root := range roots {
-		if dir == root {
-			return false
-		}
 		if isSubPath(root, dir) {
 			return true
 		}
 	}
 	return false
+}
+
+// hasSkippedAncestor reports whether dir sits below a directory that is already
+// represented by a richer item type (Series / Season), below an ignored name
+// (metadata, subs, extrafanart...), or is itself an ignored name. Emby never
+// materializes those: a Season directory's "metadata" sub-directory is not a
+// browsable Folder, so the whole subtree is pruned instead of only the directory
+// itself.
+func hasSkippedAncestor(dir string, roots, skip map[string]bool) bool {
+	if isIgnoredDirName(filepath.Base(dir)) {
+		return true
+	}
+	if roots[dir] {
+		return false
+	}
+	for p := filepath.Dir(dir); ; p = filepath.Dir(p) {
+		if roots[p] {
+			return false
+		}
+		if skip[p] || isIgnoredDirName(filepath.Base(p)) {
+			return true
+		}
+		if filepath.Dir(p) == p {
+			return false
+		}
+	}
 }
 
 // buildFolderPlan derives the Folder tree from the directory snapshots collected
@@ -131,16 +156,22 @@ func buildFolderPlanScoped(libID string, roots, scanned []string, snapshots map[
 	dirs := make([]string, 0, len(snapshots))
 	for dir := range snapshots {
 		clean := filepath.Clean(dir)
-		if rootSet[clean] || skip[clean] || !isUnderAnyRoot(clean, rootSet) {
-			continue
-		}
-		if _, keep := plan.known[clean]; !keep {
+		if !rootSet[clean] {
+			// Only directories below a configured library root are browsable, and a
+			// directory that Emby represents with a richer item type (Series, Season)
+			// or that lives inside an ignored container (metadata, subs, ...) is never
+			// turned into a Folder.
+			if skip[clean] || !isUnderAnyRoot(clean, rootSet) || hasSkippedAncestor(clean, rootSet, skip) {
+				continue
+			}
 			// A season directory is represented by a Season item, never by a Folder.
-			// This is decided from the name alone so a season whose files were all
-			// skipped (or that is currently empty) still never turns into a Folder.
+			// Checked unconditionally (even for pre-existing Folder rows from older
+			// versions) so stale "Season 2" Folder rows are cleaned up on rescan.
 			if ParseSeasonDir(filepath.Base(clean)) >= 0 {
 				continue
 			}
+		}
+		if _, keep := plan.known[clean]; !keep {
 			// Emby's CollapseSingleItemFolders: a directory with a single video and
 			// no sub-directories is represented by that video itself.
 			if childCount[clean] == 0 && videoCounts[clean] == 1 {
@@ -166,6 +197,9 @@ func buildFolderPlanScoped(libID string, roots, scanned []string, snapshots map[
 		parentDir := ""
 		for p := filepath.Dir(dir); p != dir; p = filepath.Dir(p) {
 			if rootSet[p] {
+				// A library root is itself a Folder now, so its direct children hang
+				// under it exactly like Emby's physical root folders.
+				parentDir = p
 				break
 			}
 			if inPlan[p] {
@@ -285,9 +319,13 @@ func (s *Service) ensureFoldersTx(tx *gorm.DB, lib *model.Library, plan *folderP
 	for _, node := range plan.nodes {
 		scanKey := FolderScanKey(lib.ID, node.dir)
 		id := plan.byDir[node.dir]
-		parentID := plan.parentItemID(lib, node.dir)
-		if parentID == id {
-			parentID = lib.ID
+		// A library's physical root directories are the top of the Folder tree:
+		// Emby keeps them outside any parent item, so they carry no parent id.
+		parentID := ""
+		if node.parentDir != "" {
+			if pid, ok := plan.byDir[node.parentDir]; ok {
+				parentID = pid
+			}
 		}
 
 		var existing model.Item
@@ -400,4 +438,85 @@ func (s *Service) reparentExistingItems(lib *model.Library, plan *folderPlan, se
 		}
 	}
 	return moved
+}
+
+// CleanupInvalidFolders soft-deletes lingering non-root Folder items that should
+// never have been materialized (scraper artefacts like "metadata", ignored
+// directories, and "Season N" containers written by earlier versions before
+// those filters existed). Running this once at startup cleans upgraded databases
+// immediately without forcing users to run a full rescan on every library.
+func (s *Service) CleanupInvalidFolders() int {
+	var libs []model.Library
+	if err := s.db.Read().Select("id, paths_json").Find(&libs).Error; err != nil {
+		return 0
+	}
+	rootsByLib := make(map[string][]string, len(libs))
+	rootSetByLib := make(map[string]map[string]bool, len(libs))
+	for _, lib := range libs {
+		var rawRoots []string
+		_ = json.Unmarshal([]byte(lib.PathsJSON), &rawRoots)
+		cleanRoots := make([]string, 0, len(rawRoots))
+		rset := make(map[string]bool, len(rawRoots))
+		for _, r := range rawRoots {
+			r = strings.TrimSpace(r)
+			if r == "" {
+				continue
+			}
+			clean := filepath.Clean(r)
+			cleanRoots = append(cleanRoots, clean)
+			rset[clean] = true
+		}
+		rootsByLib[lib.ID] = cleanRoots
+		rootSetByLib[lib.ID] = rset
+	}
+
+	var rows []model.Item
+	if err := s.db.Read().
+		Select("id, library_id, parent_id, name, dir_path").
+		Where("type = ? AND soft_deleted_at IS NULL", "Folder").
+		Find(&rows).Error; err != nil || len(rows) == 0 {
+		return 0
+	}
+
+	var badIDs []string
+	for _, row := range rows {
+		cleanDir := ""
+		if strings.TrimSpace(row.DirPath) != "" {
+			cleanDir = filepath.Clean(row.DirPath)
+		}
+		// Never touch a library's own configured physical root folder.
+		if cleanDir != "" && rootSetByLib[row.LibraryID][cleanDir] {
+			continue
+		}
+		if IsIgnoredDirName(row.Name) ||
+			HasIgnoredDirSegment(cleanDir, rootsByLib[row.LibraryID]) ||
+			ParseSeasonDir(row.Name) >= 0 ||
+			(cleanDir != "" && ParseSeasonDir(filepath.Base(cleanDir)) >= 0) {
+			badIDs = append(badIDs, row.ID)
+		}
+	}
+	if len(badIDs) == 0 {
+		return 0
+	}
+
+	now := time.Now().UTC()
+	removed := 0
+	const batchSize = 500
+	for i := 0; i < len(badIDs); i += batchSize {
+		end := i + batchSize
+		if end > len(badIDs) {
+			end = len(badIDs)
+		}
+		res := s.db.Gorm.Model(&model.Item{}).
+			Where("id IN ? AND soft_deleted_at IS NULL", badIDs[i:end]).
+			Update("soft_deleted_at", now)
+		if res.Error == nil {
+			removed += int(res.RowsAffected)
+		}
+	}
+	if removed > 0 {
+		s.db.BumpLibraryRevision()
+		slog.Info("cleaned up invalid folder items on startup", "removed", removed)
+	}
+	return removed
 }

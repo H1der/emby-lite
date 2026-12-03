@@ -430,3 +430,119 @@ func TestEmbyFolderBrowsingMultiParentItems(t *testing.T) {
 		t.Fatalf("folder ChildCount should count directory items, got %d", detail.ChildCount)
 	}
 }
+
+// TestEmbyMultiRootLibraryScopesRootFolders verifies that querying a multi-root
+// library non-recursively returns only that library's own physical root folders
+// (never leaking roots from sibling libraries), while a recursive media query
+// returns the library's series directly without Folder entries.
+func TestEmbyMultiRootLibraryScopesRootFolders(t *testing.T) {
+	srv, tmp := setupTestServer(t)
+	h := srv.Handler
+
+	rec := doJSON(t, h, http.MethodPost, "/api/web/setup", "", map[string]any{
+		"username":    "admin",
+		"password":    "{{SECRET_y8ejvbmx}}",
+		"server_name": "EmbyLite MultiRoot",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("setup failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var setupResp struct {
+		AccessToken string `json:"access_token"`
+		User        struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &setupResp); err != nil {
+		t.Fatalf("parse setup: %v", err)
+	}
+	tok, uid := setupResp.AccessToken, setupResp.User.ID
+
+	tvRootA := filepath.Join(tmp, "tv-a")
+	tvRootB := filepath.Join(tmp, "tv-b")
+	mvRoot := filepath.Join(tmp, "movies")
+	for _, dir := range []string{
+		filepath.Join(tvRootA, "剧集A", "Season 1"),
+		filepath.Join(tvRootB, "剧集B", "Season 1"),
+		filepath.Join(mvRoot, "电影A (2024)"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for p, body := range map[string]string{
+		filepath.Join(tvRootA, "剧集A", "Season 1", "ShowA.S01E01.strm"): "https://example.com/a1.mp4\n",
+		filepath.Join(tvRootB, "剧集B", "Season 1", "ShowB.S01E01.strm"): "https://example.com/b1.mp4\n",
+		filepath.Join(mvRoot, "电影A (2024)", "电影A (2024).strm"):         "https://example.com/m1.mp4\n",
+	} {
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var tvLib, mvLib struct {
+		ID string `json:"id"`
+	}
+	rec = doJSON(t, h, http.MethodPost, "/api/admin/libraries", tok, map[string]any{
+		"name": "电视节目", "kind": "tvshows", "paths": []string{tvRootA, tvRootB},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create tv lib: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &tvLib)
+
+	rec = doJSON(t, h, http.MethodPost, "/api/admin/libraries", tok, map[string]any{
+		"name": "电影", "kind": "movies", "paths": []string{mvRoot},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create movie lib: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &mvLib)
+
+	for _, id := range []string{tvLib.ID, mvLib.ID} {
+		if rec = doJSON(t, h, http.MethodPost, "/api/admin/libraries/"+id+"/scan?sync=true", tok, nil); rec.Code != http.StatusOK {
+			t.Fatalf("scan %s failed: %d %s", id, rec.Code, rec.Body.String())
+		}
+	}
+
+	type item struct {
+		ID   string `json:"Id"`
+		Name string `json:"Name"`
+		Type string `json:"Type"`
+	}
+	// Non-recursive folder tab on multi-root TV library must return ONLY its 2 roots (not movies root).
+	rec = doJSON(t, h, http.MethodGet, "/emby/Users/"+uid+"/Items?ParentId="+tvLib.ID+"&IncludeItemTypes=Movie,Series,Video,Folder&Limit=50", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("multi-root folder tab failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var folderResp struct {
+		Items []item `json:"Items"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &folderResp)
+	if len(folderResp.Items) != 2 {
+		t.Fatalf("expected 2 root folders for TV library, got %d: %+v", len(folderResp.Items), folderResp.Items)
+	}
+	for _, it := range folderResp.Items {
+		if it.Type != "Folder" || it.Name == "movies" {
+			t.Fatalf("unexpected item in TV root folder listing: %+v", it)
+		}
+	}
+
+	// Recursive Web/client media query on multi-root TV library returns the 2 Series and no Folders.
+	rec = doJSON(t, h, http.MethodGet, "/emby/Users/"+uid+"/Items?ParentId="+tvLib.ID+"&Recursive=true&IncludeItemTypes=Series&Limit=50", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("recursive tv query failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var mediaResp struct {
+		Items []item `json:"Items"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &mediaResp)
+	if len(mediaResp.Items) != 2 {
+		t.Fatalf("expected 2 series from recursive TV query, got %d: %+v", len(mediaResp.Items), mediaResp.Items)
+	}
+	for _, it := range mediaResp.Items {
+		if it.Type != "Series" {
+			t.Fatalf("expected only Series items, got %+v", it)
+		}
+	}
+}

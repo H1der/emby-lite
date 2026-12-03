@@ -163,8 +163,10 @@ func (h *Handler) libraryViewDTOWithFallback(lib *model.Library, p *auth.Princip
 		"Studios":                  []map[string]any{},
 		"ExternalUrls":             []any{},
 		"ProviderIds":              map[string]string{},
-		"ChildCount":               lib.ItemCount,
-		"RecursiveItemCount":       lib.ItemCount,
+		// Emby reports a library (CollectionFolder) as a virtual container with exactly
+		// one child level: the physical root folders. Reporting the real item total here
+		// makes clients render a bogus count next to the library name.
+		"ChildCount":         1,
 		"DateCreated":              formatEmbyTime(lib.CreatedAt),
 		"UserData": map[string]any{
 			"PlaybackPositionTicks": 0,
@@ -626,7 +628,8 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		seriesEpCounts     map[string]int64
 		seasonEpCounts     map[string]int64
 		boxsetMemberCounts map[string]int64
-		folderChildCounts  map[string]int64
+		folderChildCounts     map[string]int64
+		folderRecursiveCounts map[string]int64
 		chaptersByItem     map[string][]model.ItemChapter
 		// collectionsByItem holds the box sets an item belongs to (BaseItemDto.Collections).
 		// Emby clients read it on item detail pages; an empty slice means "no collections".
@@ -799,6 +802,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 
 	if len(folderTypeIDs) > 0 {
 		folderChildCounts = make(map[string]int64, len(folderTypeIDs))
+		folderRecursiveCounts = make(map[string]int64, len(folderTypeIDs))
 		type folderCntRow struct {
 			ParentID string
 			Cnt      int64
@@ -834,6 +838,31 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 				if id, ok := folderDirs[dc.DirPath]; ok {
 					folderChildCounts[id] += dc.Cnt
 				}
+			}
+
+			// RecursiveItemCount is Emby's recursive non-container count: everything below
+			// the folder that is not itself a container (Folder/Series/Season/BoxSet).
+			// One query fetches the candidate directories, then each folder counts the
+			// rows beneath it in memory so the request stays at a single round trip.
+			prefixes := make([]string, 0, len(folderDirs))
+			args := make([]any, 0, len(folderDirs)*2)
+			for dir := range folderDirs {
+				prefixes = append(prefixes, "(dir_path = ? OR dir_path LIKE ? ESCAPE '\\')")
+				args = append(args, dir, escapeSQLLike(dir)+string(filepath.Separator)+"%")
+			}
+			var recDirs []string
+			_ = rdb.Table("items").
+				Where("soft_deleted_at IS NULL AND type NOT IN ?", []string{"Folder", "Series", "Season", "BoxSet"}).
+				Where("("+strings.Join(prefixes, " OR ")+")", args...).
+				Pluck("dir_path", &recDirs).Error
+			for dir, id := range folderDirs {
+				var recCount int64
+				for _, d := range recDirs {
+					if d == dir || strings.HasPrefix(d, dir+string(filepath.Separator)) {
+						recCount++
+					}
+				}
+				folderRecursiveCounts[id] = recCount
 			}
 		}
 	}
@@ -1257,6 +1286,11 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			}
 			if item.Type == "Folder" {
 				m["ChildCount"] = folderChildCounts[item.ID]
+				m["RecursiveItemCount"] = folderRecursiveCounts[item.ID]
+				// A library's physical root folder has no parent item (Emby keeps it
+				// directly under the media root), so clients need the owning library to
+				// offer "go up" navigation.
+				m["LibraryId"] = item.LibraryID
 			}
 		}
 

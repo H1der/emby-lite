@@ -374,7 +374,10 @@ type scanCandidate struct {
 	mtime int64
 }
 
-func isIgnoredDirName(name string) bool {
+// IsIgnoredDirName reports whether a single directory name matches Emby's
+// ignored-directory rules (scraper artefacts like "metadata", system folders,
+// hidden dot-directories, trickplay caches, etc.).
+func IsIgnoredDirName(name string) bool {
 	return strings.HasPrefix(name, ".") ||
 		strings.EqualFold(name, "@eaDir") ||
 		strings.EqualFold(name, "eaDir") ||
@@ -395,6 +398,62 @@ func isIgnoredDirName(name string) bool {
 		strings.EqualFold(name, "TempRec") ||
 		strings.EqualFold(name, "TempSBE") ||
 		strings.HasSuffix(strings.ToLower(name), ".trickplay")
+}
+
+// HasIgnoredDirSegment reports whether dir itself or any ancestor directory
+// strictly below one of roots matches IsIgnoredDirName. Library roots themselves
+// are not checked so a user-configured root path is never discarded.
+func HasIgnoredDirSegment(dir string, roots []string) bool {
+	normPath := func(raw string) string {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return ""
+		}
+		s := strings.ReplaceAll(raw, "\\", "/")
+		for strings.Contains(s, "//") {
+			s = strings.ReplaceAll(s, "//", "/")
+		}
+		if len(s) > 1 {
+			s = strings.TrimRight(s, "/")
+		}
+		return s
+	}
+	clean := normPath(dir)
+	if clean == "" || clean == "." {
+		return false
+	}
+	rootSet := make(map[string]bool, len(roots))
+	for _, r := range roots {
+		if nr := normPath(r); nr != "" {
+			rootSet[strings.ToLower(nr)] = true
+		}
+	}
+	if rootSet[strings.ToLower(clean)] {
+		return false
+	}
+	for p := clean; ; {
+		if rootSet[strings.ToLower(p)] {
+			return false
+		}
+		idx := strings.LastIndexByte(p, '/')
+		base := p
+		parent := ""
+		if idx >= 0 {
+			base = p[idx+1:]
+			parent = p[:idx]
+		}
+		if base != "" && IsIgnoredDirName(base) {
+			return true
+		}
+		if parent == "" || parent == p || strings.HasSuffix(parent, ":") {
+			return false
+		}
+		p = parent
+	}
+}
+
+func isIgnoredDirName(name string) bool {
+	return IsIgnoredDirName(name)
 }
 
 // walkRootConcurrent traverses root using a bounded worker pool, calling os.ReadDir at most ONCE

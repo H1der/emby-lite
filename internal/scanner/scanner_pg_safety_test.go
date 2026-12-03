@@ -76,8 +76,9 @@ func TestScanBatchFallbackIsolatesSingleBadItem(t *testing.T) {
 	db.Read().Model(&model.Item{}).Where("library_id = ? AND soft_deleted_at IS NULL", lib.ID).Count(&itemCount)
 	db.Read().Model(&model.Person{}).Where("name = ?", "共通演员").Count(&personCount)
 	db.Read().Model(&model.ItemPerson{}).Count(&linkCount)
-	if itemCount != 9 {
-		t.Fatalf("expected 9 committed items in DB, got %d", itemCount)
+	// 9 media items plus the library's physical root Folder.
+	if itemCount != 10 {
+		t.Fatalf("expected 10 committed items in DB, got %d", itemCount)
 	}
 	if personCount != 1 || linkCount != 9 {
 		t.Fatalf("expected shared person preserved after batch rollback fallback (person=%d, links=%d)", personCount, linkCount)
@@ -135,7 +136,7 @@ func TestScanLongJapaneseNFOMetadata(t *testing.T) {
 	}
 
 	var item model.Item
-	if err := db.Read().Where("library_id = ?", lib.ID).First(&item).Error; err != nil {
+	if err := db.Read().Where("library_id = ? AND type = ?", lib.ID, "Movie").First(&item).Error; err != nil {
 		t.Fatalf("load item: %v", err)
 	}
 	for label, val := range map[string]string{

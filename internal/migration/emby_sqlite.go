@@ -611,6 +611,12 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 				report.Warnings = append(report.Warnings, fmt.Sprintf("条目写入失败 %d 条，首个错误：%v", failed, firstErr))
 			}
 		})
+		rootsByLib := make(map[string][]string, len(allLibPaths))
+		for _, lp := range allLibPaths {
+			if lp.libID != "" && lp.path != "" {
+				rootsByLib[lp.libID] = append(rootsByLib[lp.libID], lp.path)
+			}
+		}
 		// Parents must be written before their children, so folder rows are walked
 		// shallowest path first instead of in the source table's arbitrary order.
 		folderRows := make([]embyItemRow, 0, 32)
@@ -647,17 +653,29 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 					report.ItemsSkipped++
 					continue
 				}
+				isRootFolder := false
 				if wantType == "Folder" {
 					if strings.TrimSpace(it.Path) == "" {
 						report.ItemsSkipped++
 						continue
 					}
-					// A directory that *is* a library root is represented by the
-					// library item itself; children hang directly off it.
-					if rootLib := rootLibraryForPath(allLibPaths, it.Path); rootLib != "" {
-						embyItemToLocal[it.EmbyID] = rootLib
-						report.ItemsSkipped++
-						continue
+					// A directory that *is* a library root keeps its own Folder row: Emby
+					// exposes every configured path as a browsable folder directly under
+					// the library, and its children hang off that folder, not the library.
+					if rootLibraryForPath(allLibPaths, it.Path) != "" {
+						isRootFolder = true
+					} else {
+						// Never import scraper artefacts (metadata, subs, extrafanart...),
+						// season directories, or subfolders hanging under a Series/Season:
+						// the latter would otherwise be promoted to the library root.
+						parentKind := itemKinds[it.ParentID]
+						if parentKind == "Series" || parentKind == "Season" ||
+							scanner.IsIgnoredDirName(it.Name) ||
+							scanner.HasIgnoredDirSegment(it.Path, rootsByLib[libID]) ||
+							scanner.ParseSeasonDir(filepath.Base(it.Path)) >= 0 {
+							report.ItemsSkipped++
+							continue
+						}
 					}
 				}
 				if wantType == "BoxSet" {
@@ -789,6 +807,11 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 					if pid := embyItemToLocal[it.ParentID]; pid != "" && itemKinds[it.ParentID] == "Folder" {
 						parentID = pid
 					}
+				}
+				if wantType == "Folder" && isRootFolder {
+					// Library-root folders sit directly under the library, matching Emby's
+					// flat "physical root folders" level (ParentId is the media root).
+					parentID = ""
 				}
 
 				scanKey := buildMigratedScanKey(wantType, libID, seriesID, it)

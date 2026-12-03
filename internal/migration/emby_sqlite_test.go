@@ -331,7 +331,9 @@ func TestEmby49MediaItemsSchemaMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Import failed: %v", err)
 	}
-	if imp.LibrariesCreated != 3 || imp.ItemsImported != 7 || imp.UsersCreated != 2 || imp.WatchImported != 3 ||
+	// 7 media items plus the two library root Folders (/emby/movies, /emby/tv):
+	// Emby exposes each configured path as a browsable folder under the library.
+	if imp.LibrariesCreated != 3 || imp.ItemsImported != 9 || imp.UsersCreated != 2 || imp.WatchImported != 3 ||
 		imp.TagsImported != 1 || imp.ChaptersImported != 3 || imp.StreamsImported != 3 || imp.BoxSetsImported != 1 ||
 		imp.SettingsImported != 2 {
 		t.Fatalf("unexpected import report: %+v", imp)
@@ -684,11 +686,16 @@ func TestEmbyMigrationKeepsGroupingFolderHierarchy(t *testing.T) {
 
 	// Exactly how Emby stores a grouped show: one Folder for the grouping directory
 	// and one Series per season directory, where the Series' own path *is* that
-	// directory (Emby does not create separate items for them).
+	// directory (Emby does not create separate items for them). Also include scraper
+	// "metadata" and "Season 2" Folder rows under a Series to verify they are skipped
+	// instead of promoted to the library root.
 	_ = lDB.Exec(`INSERT INTO MediaItems (Id, type, ParentId, Path, Name) VALUES
 		(100, 3, 11, '/media/tv/生活大爆炸', '生活大爆炸'),
 		(110, 6, 100, '/media/tv/生活大爆炸/生活大爆炸S01', '生活大爆炸S01'),
-		(111, 6, 100, '/media/tv/生活大爆炸/生活大爆炸S02', '生活大爆炸S02')`).Error
+		(111, 6, 100, '/media/tv/生活大爆炸/生活大爆炸S02', '生活大爆炸S02'),
+		(112, 3, 110, '/media/tv/生活大爆炸/生活大爆炸S01/metadata', 'metadata'),
+		(113, 3, 110, '/media/tv/生活大爆炸/生活大爆炸S01/Season 2', 'Season 2'),
+		(114, 3, 11, '/media/tv/extrafanart', 'extrafanart')`).Error
 	sqlL, _ := lDB.DB()
 	_ = sqlL.Close()
 
@@ -711,11 +718,17 @@ func TestEmbyMigrationKeepsGroupingFolderHierarchy(t *testing.T) {
 	if err := db.Gorm.Where("name = ?", "电视节目").First(&lib).Error; err != nil {
 		t.Fatalf("library missing: %v", err)
 	}
+	// The configured path itself becomes a Folder directly under the library,
+	// exactly like Emby's physical root folder level.
+	var rootFolder model.Item
+	if err := db.Gorm.Where("library_id = ? AND type = ? AND parent_id = ? AND dir_path = ?", lib.ID, "Folder", "", "/media/tv").First(&rootFolder).Error; err != nil {
+		t.Fatalf("library root folder was not migrated: %v", err)
+	}
 	var group model.Item
 	if err := db.Gorm.Where("name = ? AND type = ?", "生活大爆炸", "Folder").First(&group).Error; err != nil {
 		t.Fatalf("grouping folder was not migrated as a Folder item: %v", err)
 	}
-	if group.ParentID != lib.ID || !group.IsFolder || group.DirPath != "/media/tv/生活大爆炸" {
+	if group.ParentID != rootFolder.ID || !group.IsFolder || group.DirPath != "/media/tv/生活大爆炸" {
 		t.Fatalf("grouping folder misplaced: %+v", group)
 	}
 	for _, name := range []string{"生活大爆炸S01", "生活大爆炸S02"} {
@@ -738,7 +751,7 @@ func TestEmbyMigrationKeepsGroupingFolderHierarchy(t *testing.T) {
 		Count(&extraFolders).Error; err != nil {
 		t.Fatal(err)
 	}
-	if extraFolders != 0 {
-		t.Fatalf("unexpected extra folders for per-series directories: %d", extraFolders)
+	if extraFolders != 1 {
+		t.Fatalf("expected only the library root folder beside the grouping folder, got %d extra", extraFolders)
 	}
 }

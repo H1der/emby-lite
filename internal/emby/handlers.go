@@ -652,6 +652,10 @@ func (h *Handler) GetItems(c *gin.Context) {
 		q = q.Where("items.id NOT IN ?", excludeIDs)
 	}
 	defaultVirtualSort := ""
+	// Emby's folder tab: a library with several physical roots lists only those root
+	// folders and ignores the requested item types, so the decision has to survive
+	// down to the shared filter chain below.
+	ignoreTypeFilters := false
 	parentIsLibrary := false
 	if parentID != "" && parentID != "root" && !strings.HasPrefix(parentID, "vlib-") {
 		for _, vid := range visibleIDs {
@@ -709,11 +713,22 @@ func (h *Handler) GetItems(c *gin.Context) {
 		if recursive || searchTerm != "" || containsCI(includeTypes, "Episode") || containsCI(includeTypes, "Season") {
 			q = q.Where("items.library_id = ?", parentID)
 		} else {
-			// Direct children of the library: folders (Emby Folder items), movies,
-			// series and box sets all hang off the library id. Legacy rows written
-			// before parent ids were tracked keep parent_id = '' and are matched too.
-			q = q.Where("items.library_id = ? AND (items.parent_id = ? OR items.parent_id = '')",
-				parentID, parentID)
+			// Emby treats a library as a virtual container over its physical root
+			// directories: when a library has several roots the folder tab lists exactly
+			// those roots and ignores the requested item types; a single-root library
+			// lists the root's own children instead and keeps filtering by type.
+			if roots := h.libraryRootFolderIDs(parentID); len(roots) > 1 {
+				q = q.Where("items.library_id = ? AND items.type = ? AND items.parent_id = ''", parentID, "Folder")
+				ignoreTypeFilters = true
+			} else if len(roots) == 1 {
+				q = q.Where("items.library_id = ? AND items.parent_id = ?", parentID, roots[0])
+			} else {
+				// Direct children of the library: folders (Emby Folder items), movies,
+				// series and box sets all hang off the library id. Legacy rows written
+				// before parent ids were tracked keep parent_id = '' and are matched too.
+				q = q.Where("items.library_id = ? AND (items.parent_id = ? OR items.parent_id = '')",
+					parentID, parentID)
+			}
 		}
 	} else if parentID != "" && parentID != "root" {
 		// BoxSet members are linked through box_set_items instead of parent_id (both recursive and direct).
@@ -745,18 +760,14 @@ func (h *Handler) GetItems(c *gin.Context) {
 				if recursive || searchTerm != "" {
 					q = q.Where("(items.parent_id = ? OR items.dir_path = ? OR items.dir_path LIKE ? ESCAPE '\\')",
 						parentID, pItem.DirPath, escapeSQLLike(pItem.DirPath)+string(filepath.Separator)+"%")
-			} else {
-				// Emby lets an item live in more than one place (AncestorIds2), so an
-				// episode can sit under a Season while its file still lives in the
-				// folder the user clicked. Matching the exact directory keeps those
-				// items reachable without pulling in the whole subtree. The folder
-				// itself carries that directory as its DirPath, hence the id guard.
-				// Only media files are matched through the directory: containers
-				// (Series/Season) already have a home in the hierarchy and would
-				// otherwise be listed twice.
-				q = q.Where("(items.parent_id = ? OR (items.dir_path = ? AND items.type IN ?))",
-					parentID, pItem.DirPath, []string{"Movie", "Episode"})
-			}
+				} else {
+					// Direct children only: nested Folder items, plus the media files whose
+					// directory is this folder (an item can live in more than one place, so
+					// its parent id alone is not enough). Containers already have a home in
+					// the hierarchy and would otherwise be listed twice.
+					q = q.Where("(items.parent_id = ? OR (items.dir_path = ? AND items.type IN ?))",
+						parentID, pItem.DirPath, []string{"Movie", "Episode"})
+				}
 			default:
 				q = q.Where("items.parent_id = ?", parentID)
 			}
@@ -771,21 +782,21 @@ func (h *Handler) GetItems(c *gin.Context) {
 		q = q.Where("items.type IN ?", []string{"Movie", "Series"})
 	}
 
-	if len(includeTypes) > 0 {
+	if len(includeTypes) > 0 && !ignoreTypeFilters {
 		q = q.Where("items.type IN ?", expandEmbyItemTypes(includeTypes))
 	}
-	if len(excludeTypes) > 0 {
+	if len(excludeTypes) > 0 && !ignoreTypeFilters {
 		q = q.Where("items.type NOT IN ?", excludeTypes)
 	}
-	if len(mediaTypes) > 0 {
+	if len(mediaTypes) > 0 && !ignoreTypeFilters {
 		if !containsCI(mediaTypes, "Video") {
 			c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": startIndex, "HasMore": false})
 			return
 		}
 		q = q.Where("items.type IN ?", []string{"Movie", "Episode"})
 	}
-	wantFolder := strings.EqualFold(isFolderParam, "true") || containsCI(filters, "IsFolder")
-	wantNotFolder := strings.EqualFold(isFolderParam, "false") || containsCI(filters, "IsNotFolder")
+	wantFolder := !ignoreTypeFilters && (strings.EqualFold(isFolderParam, "true") || containsCI(filters, "IsFolder"))
+	wantNotFolder := !ignoreTypeFilters && (strings.EqualFold(isFolderParam, "false") || containsCI(filters, "IsNotFolder"))
 	if wantFolder && !wantNotFolder {
 		q = q.Where("items.type IN ?", []string{"Series", "Season", "BoxSet", "Folder"})
 	} else if wantNotFolder && !wantFolder {
@@ -1999,6 +2010,20 @@ func expandEmbyItemTypes(types []string) []string {
 	return out
 }
 
+// libraryRootFolderIDs returns the ids of the physical root folders materialized
+// for a library, in a stable order. Emby models a library as a virtual container
+// over those directories, so the folder tab lists them instead of every child.
+func (h *Handler) libraryRootFolderIDs(libraryID string) []string {
+	if libraryID == "" {
+		return nil
+	}
+	var ids []string
+	_ = h.db.Read().Model(&model.Item{}).
+		Where("library_id = ? AND type = ? AND parent_id = '' AND soft_deleted_at IS NULL", libraryID, "Folder").
+		Order("LOWER(dir_path) ASC, id ASC").
+		Pluck("id", &ids).Error
+	return ids
+}
 // parentLibraryID resolves the library a ParentId belongs to so filters (genres,
 // tags, years) can be scoped correctly. A ParentId may be a library id, an item
 // id (series, folder...) or something unknown; only visible libraries count.

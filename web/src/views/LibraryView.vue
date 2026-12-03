@@ -5,7 +5,7 @@
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex items-center gap-3 min-w-0">
           <button
-            v-if="parentType === 'Folder' && parentBackId"
+            v-if="parentType === 'Folder' && (parentBackId || parentLibraryId)"
             type="button"
             class="shrink-0 w-7 h-7 rounded-lg glass-pill text-ink-secondary hover:text-sky-600 dark:hover:text-sky-400 transition flex items-center justify-center"
             title="返回上一层"
@@ -222,6 +222,9 @@ const collectionType = ref('')
 // not a library: show a back affordance to the parent folder/library.
 const parentType = ref('')
 const parentBackId = ref('')
+// A library's physical root folder has no parent item, so going up means going
+// back to the library it belongs to.
+const parentLibraryId = ref('')
 const selectedGenre = ref<string | null>(null)
 const selectedYear = ref<number | null>(null)
 const letter = ref('')
@@ -244,17 +247,22 @@ const sortOptions = [
 ]
 
 const typeFilterOptions = computed<{ label: string; value: string }[]>(() => {
+  const libId = String(route.params.id || '')
   if (collectionType.value === 'boxsets') {
     return [
       { label: '全部', value: 'all' },
       { label: '合集', value: 'BoxSet' },
     ]
   }
-  return [
+  const opts = [
     { label: '全部', value: 'all' },
     { label: '电影', value: 'Movie' },
     { label: '剧集', value: 'Series' },
   ]
+  if (libId && libId !== 'all' && !libId.startsWith('vlib-') && parentType.value !== 'Folder') {
+    opts.push({ label: '文件夹', value: 'Folder' })
+  }
+  return opts
 })
 
 const hasActiveFilters = computed(() =>
@@ -271,28 +279,55 @@ const hasActiveFilters = computed(() =>
 
 function buildQueryParams(startIndex: number) {
   const libId = String(route.params.id || '')
+  const isFolderBrowse = parentType.value === 'Folder' || typeFilter.value === 'Folder'
+  const hasMediaSubFilter = Boolean(
+    search.value.trim() ||
+      letter.value ||
+      selectedGenre.value ||
+      selectedYear.value ||
+      favOnly.value ||
+      unplayedOnly.value ||
+      (typeFilter.value !== 'all' && typeFilter.value !== 'Folder'),
+  )
+  const browseDirectoryDirectly = isFolderBrowse && !hasMediaSubFilter
+
+  const prependIsFolder = browseDirectoryDirectly && sortBy.value !== 'Random'
+  const effectiveSortBy = prependIsFolder ? `IsFolder,${sortBy.value}` : sortBy.value
+  const effectiveSortOrder = prependIsFolder ? `Ascending,${sortOrder.value}` : sortOrder.value
+
   const params = new URLSearchParams({
     StartIndex: String(startIndex),
     Limit: String(PAGE_SIZE),
-    SortBy: sortBy.value,
-    SortOrder: sortOrder.value,
+    SortBy: effectiveSortBy,
+    SortOrder: effectiveSortOrder,
   })
+
   if (libId && libId !== 'all') {
     params.set('ParentId', libId)
-  } else {
-    params.set('Recursive', 'true')
   }
 
-  if (typeFilter.value !== 'all') {
-    params.set('IncludeItemTypes', typeFilter.value)
+  if (browseDirectoryDirectly) {
+    // Explicit folder browsing (either inside a Folder or on the library's 文件夹 tab).
+    params.set('IncludeItemTypes', 'Movie,Series,Video,Folder')
+  } else {
+    // Match Emby clients' library main tab: query media items recursively so raw
+    // directory/Folder rows (or physical library root folders) never pollute the media grid.
     params.set('Recursive', 'true')
-  } else if (!libId || libId === 'all') {
-    params.set('IncludeItemTypes', 'Movie,Series')
+    if (typeFilter.value !== 'all' && typeFilter.value !== 'Folder') {
+      params.set('IncludeItemTypes', typeFilter.value)
+    } else if (collectionType.value === 'boxsets') {
+      params.set('IncludeItemTypes', 'BoxSet')
+    } else if (collectionType.value === 'movies') {
+      params.set('IncludeItemTypes', 'Movie')
+    } else if (collectionType.value === 'tvshows') {
+      params.set('IncludeItemTypes', 'Series')
+    } else {
+      params.set('IncludeItemTypes', 'Movie,Series')
+    }
   }
 
   if (search.value.trim()) {
     params.set('SearchTerm', search.value.trim())
-    params.set('Recursive', 'true')
   }
   if (letter.value) {
     params.set('NameStartsWith', letter.value)
@@ -312,7 +347,7 @@ function buildQueryParams(startIndex: number) {
   return params
 }
 
-async function loadMetaAndFilters() {
+async function loadMeta() {
   const libId = String(route.params.id || '')
   if (libId && libId !== 'all') {
     const info = await apiFetchCached(`/emby/Items/${libId}`, { ttlMs: 60000 }).catch(() => null)
@@ -320,25 +355,40 @@ async function loadMetaAndFilters() {
     collectionType.value = String(info?.CollectionType || '')
     parentType.value = String(info?.Type || '')
     parentBackId.value = String(info?.ParentId || '')
+    parentLibraryId.value = String(info?.LibraryId || '')
     if (collectionType.value === 'boxsets') {
       if (typeFilter.value !== 'all' && typeFilter.value !== 'BoxSet') typeFilter.value = 'all'
     } else if (typeFilter.value === 'BoxSet') {
       typeFilter.value = 'all'
+    } else if (parentType.value === 'Folder' && typeFilter.value === 'Folder') {
+      typeFilter.value = 'all'
     }
   } else if (favOnly.value) {
+    collectionType.value = ''
     parentType.value = ''
     parentBackId.value = ''
+    parentLibraryId.value = ''
+    if (typeFilter.value === 'Folder' || typeFilter.value === 'BoxSet') typeFilter.value = 'all'
     title.value = '我的收藏'
   } else if (search.value.trim()) {
+    collectionType.value = ''
     parentType.value = ''
     parentBackId.value = ''
+    parentLibraryId.value = ''
+    if (typeFilter.value === 'Folder' || typeFilter.value === 'BoxSet') typeFilter.value = 'all'
     title.value = `搜索：${search.value.trim()}`
   } else {
+    collectionType.value = ''
     parentType.value = ''
     parentBackId.value = ''
+    parentLibraryId.value = ''
+    if (typeFilter.value === 'Folder' || typeFilter.value === 'BoxSet') typeFilter.value = 'all'
     title.value = '全部影视'
   }
+}
 
+async function loadFilters() {
+  const libId = String(route.params.id || '')
   const filterUrl =
     libId && libId !== 'all' && !libId.startsWith('vlib-')
       ? `/emby/Items/Filters?ParentId=${encodeURIComponent(libId)}`
@@ -346,6 +396,11 @@ async function loadMetaAndFilters() {
   const f = await apiFetchCached(filterUrl, { ttlMs: 60000 }).catch(() => null)
   genreOptions.value = (f?.Genres || []).map((g: string) => ({ label: g, value: g }))
   yearOptions.value = (f?.Years || []).map((y: number) => ({ label: String(y), value: y }))
+}
+
+async function loadPage() {
+  await loadMeta()
+  await Promise.all([loadFilters(), reload()])
 }
 
 async function reload() {
@@ -384,8 +439,10 @@ async function loadMore() {
 }
 
 function goParent() {
-  if (!parentBackId.value) return
-  router.push({ name: 'library', params: { id: parentBackId.value } })
+  // A library root folder has no parent item, so "up" means its library.
+  const target = parentBackId.value || parentLibraryId.value
+  if (!target) return
+  router.push({ name: 'library', params: { id: target } })
 }
 
 function toggleSortOrder() {
@@ -442,15 +499,16 @@ watch(
   async () => {
     search.value = typeof route.query.q === 'string' ? route.query.q : ''
     favOnly.value = route.query.fav === '1'
+    typeFilter.value = 'all'
     selectedGenre.value = null
     selectedYear.value = null
     letter.value = ''
-    await Promise.all([loadMetaAndFilters(), reload()])
+    await loadPage()
   },
 )
 
 onMounted(async () => {
-  await Promise.all([loadMetaAndFilters(), reload()])
+  await loadPage()
   observer = new IntersectionObserver(
     (entries) => {
       if (entries.some((e) => e.isIntersecting)) {

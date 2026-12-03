@@ -53,12 +53,14 @@ func TestScanLibraryMaterializesFolderHierarchy(t *testing.T) {
 	if err := db.Read().Where("library_id = ? AND type = ? AND soft_deleted_at IS NULL", lib.ID, "Folder").Find(&folders).Error; err != nil {
 		t.Fatal(err)
 	}
-	// Only the grouping directory is materialized: a directory holding a single
-	// video and no sub-directories collapses into that video (Emby's
-	// CollapseSingleItemFolders default), so 漫威系列/钢铁侠 (2008) and
-	// 盗梦空间 (2010) never become folders of their own.
-	if len(folders) != 1 {
-		t.Fatalf("expected 1 folder, got %d: %+v", len(folders), folders)
+	// Both the library's physical root and the grouping directory are
+	// materialized: Emby exposes every configured path as a browsable Folder
+	// directly under the library. A directory holding a single video and no
+	// sub-directories collapses into that video (Emby's CollapseSingleItemFolders
+	// default), so 漫威系列/钢铁侠 (2008) and 盗梦空间 (2010) never become folders of
+	// their own.
+	if len(folders) != 2 {
+		t.Fatalf("expected 2 folders (library root + grouping dir), got %d: %+v", len(folders), folders)
 	}
 	byDir := map[string]model.Item{}
 	for _, f := range folders {
@@ -67,12 +69,19 @@ func TestScanLibraryMaterializesFolderHierarchy(t *testing.T) {
 			t.Fatalf("folder item must have IsFolder=true: %+v", f)
 		}
 	}
+	rootFolder, ok := byDir[root]
+	if !ok {
+		t.Fatalf("library root folder missing: %+v", byDir)
+	}
+	if rootFolder.ParentID != "" {
+		t.Fatalf("library root folder must not have a parent, got %q", rootFolder.ParentID)
+	}
 	group, ok := byDir[groupDir]
 	if !ok {
 		t.Fatalf("group folder missing: %+v", byDir)
 	}
-	if group.ParentID != lib.ID {
-		t.Fatalf("group folder should hang off the library, got parent %q", group.ParentID)
+	if group.ParentID != rootFolder.ID {
+		t.Fatalf("group folder should hang off the library root folder, got parent %q", group.ParentID)
 	}
 	if _, ok := byDir[subDir]; ok {
 		t.Fatalf("single-video directory must collapse into its movie: %+v", byDir)
@@ -89,8 +98,8 @@ func TestScanLibraryMaterializesFolderHierarchy(t *testing.T) {
 	if err := db.Read().Where("library_id = ? AND type = ? AND name = ?", lib.ID, "Movie", "盗梦空间").First(&flat).Error; err != nil {
 		t.Fatalf("flat movie missing: %v", err)
 	}
-	if flat.ParentID != lib.ID {
-		t.Fatalf("collapsed movie parent = %q, want library %q", flat.ParentID, lib.ID)
+	if flat.ParentID != rootFolder.ID {
+		t.Fatalf("collapsed movie parent = %q, want library root folder %q", flat.ParentID, rootFolder.ID)
 	}
 
 	// A rescan must be idempotent: same folder ids, nothing soft-deleted.
@@ -103,7 +112,7 @@ func TestScanLibraryMaterializesFolderHierarchy(t *testing.T) {
 	}
 	var again []model.Item
 	_ = db.Read().Where("library_id = ? AND type = ? AND soft_deleted_at IS NULL", lib.ID, "Folder").Find(&again).Error
-	if len(again) != 1 {
+	if len(again) != 2 {
 		t.Fatalf("rescan changed folder count: %d", len(again))
 	}
 	for _, f := range again {
@@ -112,7 +121,8 @@ func TestScanLibraryMaterializesFolderHierarchy(t *testing.T) {
 		}
 	}
 
-	// Removing the group directory must retire both folders.
+	// Removing the group directory must retire its folder and its child folders,
+	// leaving only the library's physical root folder.
 	if err := os.RemoveAll(groupDir); err != nil {
 		t.Fatal(err)
 	}
@@ -125,11 +135,14 @@ func TestScanLibraryMaterializesFolderHierarchy(t *testing.T) {
 	for _, r := range rows {
 		if r.SoftDeletedAt == nil {
 			live++
+			if r.DirPath != root {
+				t.Fatalf("unexpected surviving folder %q", r.DirPath)
+			}
 		}
 		t.Logf("folder row dir=%q deleted=%v scanKey=%q", r.DirPath, r.SoftDeletedAt != nil, r.ScanKey)
 	}
-	if live != 0 {
-		t.Fatalf("expected folders cleaned up, got %d", live)
+	if live != 1 {
+		t.Fatalf("expected only the library root folder to survive, got %d", live)
 	}
 }
 
@@ -163,8 +176,22 @@ func TestBuildFolderPlanSkipsSeriesDirs(t *testing.T) {
 	if _, ok := plan.byDir[groupDir]; !ok {
 		t.Fatalf("plain grouping directory should become a Folder: %+v", plan.byDir)
 	}
-	if _, ok := plan.byDir[root]; ok {
-		t.Fatalf("library root must not become a Folder")
+	if _, ok := plan.byDir[root]; !ok {
+		t.Fatalf("library root must become a Folder: %+v", plan.byDir)
+	}
+	parentOf := func(dir string) string {
+		for _, node := range plan.nodes {
+			if node.dir == dir {
+				return node.parentDir
+			}
+		}
+		return "<missing>"
+	}
+	if got := parentOf(groupDir); got != root {
+		t.Fatalf("grouping directory should hang under the library root folder %q, got %q", root, got)
+	}
+	if got := parentOf(root); got != "" {
+		t.Fatalf("library root folder should have no parent directory, got %q", got)
 	}
 	if got := plan.parentItemID(lib, seriesDir); got != plan.byDir[groupDir] {
 		t.Fatalf("series should hang under the grouping folder, got %q", got)
@@ -211,8 +238,13 @@ func TestScanLibraryIgnoresMetadataDirs(t *testing.T) {
 			t.Fatalf("metadata directory must be ignored, got folder %+v", f)
 		}
 	}
-	if len(folders) != 0 {
-		t.Fatalf("expected no folders, got %d: %+v", len(folders), folders)
+	// The library's physical root is browsable, but nothing below it: the
+	// single-movie directory collapses into the movie and "metadata" is ignored.
+	if len(folders) != 1 {
+		t.Fatalf("expected only the library root folder, got %d: %+v", len(folders), folders)
+	}
+	if filepath.Clean(folders[0].DirPath) != filepath.Clean(root) {
+		t.Fatalf("unexpected folder %+v", folders[0])
 	}
 }
 
@@ -300,4 +332,65 @@ func TestScanReparentsFlattenedSeries(t *testing.T) {
 		t.Fatalf("rescan: %v", err)
 	}
 	assertSeriesParent("after rescan")
+}
+
+// TestCleanupInvalidFoldersRemovesMetadataAndSeasonRows verifies startup cleanup
+// retires legacy scraper-artefact folders ("metadata", nested metadata subdirs,
+// "Season 2") left over from older versions while keeping the library root and
+// genuine grouping folders intact.
+func TestCleanupInvalidFoldersRemovesMetadataAndSeasonRows(t *testing.T) {
+	db := openScannerTestDB(t)
+	svc := NewService(db, nil)
+
+	root := t.TempDir()
+	pathsJSON, _ := json.Marshal([]string{root})
+	lib := model.Library{ID: "lib-clean-folders", Name: "电视节目", Kind: "tvshows", PathsJSON: string(pathsJSON), Status: "idle"}
+	if err := db.Gorm.Create(&lib).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	groupDir := filepath.Join(root, "生活大爆炸")
+	metaDir := filepath.Join(groupDir, "Season 1", "metadata")
+	nestedMetaDir := filepath.Join(metaDir, "thumbs")
+	seasonDir := filepath.Join(groupDir, "Season 2")
+	extraDir := filepath.Join(groupDir, "extrafanart")
+
+	seed := []model.Item{
+		{ID: "f-root", LibraryID: lib.ID, ParentID: "", Type: "Folder", IsFolder: true, Name: filepath.Base(root), DirPath: root, ScanKey: FolderScanKey(lib.ID, root)},
+		{ID: "f-group", LibraryID: lib.ID, ParentID: "f-root", Type: "Folder", IsFolder: true, Name: "生活大爆炸", DirPath: groupDir, ScanKey: FolderScanKey(lib.ID, groupDir)},
+		{ID: "f-meta", LibraryID: lib.ID, ParentID: lib.ID, Type: "Folder", IsFolder: true, Name: "metadata", DirPath: metaDir, ScanKey: FolderScanKey(lib.ID, metaDir)},
+		{ID: "f-meta-sub", LibraryID: lib.ID, ParentID: "f-meta", Type: "Folder", IsFolder: true, Name: "thumbs", DirPath: nestedMetaDir, ScanKey: FolderScanKey(lib.ID, nestedMetaDir)},
+		{ID: "f-season", LibraryID: lib.ID, ParentID: lib.ID, Type: "Folder", IsFolder: true, Name: "Season 2", DirPath: seasonDir, ScanKey: FolderScanKey(lib.ID, seasonDir)},
+		{ID: "f-extra", LibraryID: lib.ID, ParentID: lib.ID, Type: "Folder", IsFolder: true, Name: "extrafanart", DirPath: extraDir, ScanKey: FolderScanKey(lib.ID, extraDir)},
+	}
+	for _, it := range seed {
+		if err := db.Gorm.Create(&it).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	removed := svc.CleanupInvalidFolders()
+	if removed != 4 {
+		t.Fatalf("expected 4 invalid folders removed, got %d", removed)
+	}
+
+	var live []model.Item
+	if err := db.Read().Where("library_id = ? AND type = ? AND soft_deleted_at IS NULL", lib.ID, "Folder").Find(&live).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(live) != 2 {
+		t.Fatalf("expected root + grouping folder to survive, got %d: %+v", len(live), live)
+	}
+	seen := map[string]bool{}
+	for _, it := range live {
+		seen[it.ID] = true
+	}
+	if !seen["f-root"] || !seen["f-group"] {
+		t.Fatalf("unexpected surviving folders: %+v", live)
+	}
+
+	// Second call must be a no-op.
+	if again := svc.CleanupInvalidFolders(); again != 0 {
+		t.Fatalf("expected idempotent cleanup (0 removed), got %d", again)
+	}
 }

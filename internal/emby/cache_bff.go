@@ -29,7 +29,7 @@ const (
 	// other containers, so folder-tab pages must be rebuilt again.
 	// v10: folder listings also surface media that lives in the folder's directory
 	// but is parented elsewhere (Emby AncestorIds2 allows multiple homes).
-	dtoCacheVersion = "v10"
+	dtoCacheVersion = "v11"
 )
 
 type jsonFlightCall struct {
