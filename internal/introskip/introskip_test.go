@@ -296,3 +296,67 @@ func TestAudioFingerprintDetectsSharedIntroInSyntheticPCM(t *testing.T) {
 	}
 	_ = json.Marshal
 }
+
+// TestOnlineLookupWorksWithoutAPIKey pins the contract both providers document:
+// reads are anonymous, so a missing key must not disable lookups — it only
+// blocks submissions.
+func TestOnlineLookupWorksWithoutAPIKey(t *testing.T) {
+	db := openTestDB(t)
+	svc := NewService(db, t.TempDir(), "")
+
+	var readHits, submitHits atomic.Int32
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v4/media":
+			// Anonymous reads must not be required to carry a bearer token.
+			if r.Header.Get("Authorization") != "" {
+				t.Errorf("anonymous read should not send Authorization, got %q", r.Header.Get("Authorization"))
+			}
+			readHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"intro":[{"start_ms":15000,"end_ms":95000}]}`))
+		case "/v4/submit":
+			submitHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockSrv.Close()
+
+	// No API keys configured at all.
+	if _, err := svc.SavePublicConfig(PublicConfig{
+		EnableTheIntroDB:  true,
+		TheIntroDBBaseURL: mockSrv.URL + "/v4",
+		EnableIntroDB:     false,
+		SubmitWindowDays:  7,
+	}); err != nil {
+		t.Fatalf("SavePublicConfig: %v", err)
+	}
+	if svc.HasSubmitAPIKey() {
+		t.Fatalf("HasSubmitAPIKey should be false with no keys configured")
+	}
+
+	now := time.Now().UTC()
+	ser := model.Item{ID: "ser1", LibraryID: "lib1", Type: "Series", Name: "BB", ProviderIDsJSON: `{"Tmdb":"1396"}`, ScanKey: "ser1", AddedAt: now}
+	ep := model.Item{ID: "ep1", LibraryID: "lib1", SeriesID: "ser1", Type: "Episode", Name: "E1", SeasonNum: 1, EpisodeNum: 1, RuntimeTicks: 3000 * 1e7, ScanKey: "ep1", AddedAt: now}
+	db.Gorm.Create(&ser)
+	db.Gorm.Create(&ep)
+
+	res, changed := svc.LookupOnlineMarkers(context.Background(), &ep)
+	if !res.Found || !changed {
+		t.Fatalf("lookup without API key should still find markers, got %+v changed=%v", res, changed)
+	}
+	if readHits.Load() == 0 {
+		t.Fatalf("expected the provider to be queried without a key")
+	}
+
+	// Sharing must refuse to run and must not hit /submit.
+	stats, err := svc.SubmitRecentMarkers(context.Background(), 7, nil, nil)
+	if err == nil {
+		t.Fatalf("SubmitRecentMarkers should report a missing key, got stats=%+v", stats)
+	}
+	if submitHits.Load() != 0 {
+		t.Fatalf("no submission should be attempted without a key, got %d", submitHits.Load())
+	}
+}

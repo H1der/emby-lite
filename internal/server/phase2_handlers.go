@@ -116,6 +116,16 @@ func (a *AdminHandler) SubmitIntroSkipMarkers(c *gin.Context) {
 	var body introSkipSubmitRequest
 	_ = c.ShouldBindJSON(&body)
 
+	// Reads are anonymous, but sharing needs a key; reject early with a clear
+	// message instead of queueing a task that can only fail.
+	if !a.introSkip.HasSubmitAPIKey() {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "未配置 IntroDB / TheIntroDB API Key，无法共享上报（查询片头不需要 Key）",
+			"code":  "missing_submit_api_key",
+		})
+		return
+	}
+
 	cfg := a.introSkip.GetConfig()
 	days := cfg.SubmitWindowDays
 	if body.Days != nil {

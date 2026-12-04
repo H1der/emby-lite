@@ -1,0 +1,43 @@
+{
+  "items": [
+    {
+      "id": "ser-douluo",
+      "type": "Series",
+      "name": "斗罗大陆",
+      "series_id": "ser-douluo",
+      "series_name": "斗罗大陆",
+      "season_num": 0,
+      "episode_num": 0,
+      "year": 2018,
+      "library_id": "lib-anime",
+      "library_name": "动漫库",
+      "label": "斗罗大陆（剧集）· 按季配置"
+    },
+    {
+      "id": "ep-douluo-1-5",
+      "type": "Episode",
+      "name": "觉醒",
+      "series_id": "ser-douluo",
+      "series_name": "斗罗大陆",
+      "season_num": 1,
+      "episode_num": 5,
+      "year": 2018,
+      "library_id": "lib-anime",
+      "library_name": "动漫库",
+      "label": "斗罗大陆 · S01E05 觉醒"
+    },
+    {
+      "id": "ep-douluo-1-6",
+      "type": "Episode",
+      "name": "初战",
+      "series_id": "ser-douluo",
+      "series_name": "斗罗大陆",
+      "season_num": 1,
+      "episode_num": 6,
+      "year": 2018,
+      "library_id": "lib-anime",
+      "library_name": "动漫库",
+      "label": "斗罗大陆 · S01E06 初战"
+    }
+  ]
+}

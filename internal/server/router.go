@@ -608,6 +608,9 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		adminAPI.DELETE("/virtual-libraries/:id", adminHandler.DeleteVirtualLibrary)
 
 		adminAPI.GET("/intro-markers", adminHandler.ListIntroMarkers)
+		adminAPI.GET("/intro-markers/targets", adminHandler.SearchIntroMarkerTargets)
+		adminAPI.GET("/intro-markers/sources", adminHandler.ListIntroMarkerSources)
+		adminAPI.GET("/intro-markers/seasons", adminHandler.ListIntroMarkerSeasons)
 		adminAPI.PUT("/intro-markers", adminHandler.UpsertIntroMarker)
 		adminAPI.DELETE("/intro-markers/:id", adminHandler.DeleteIntroMarker)
 

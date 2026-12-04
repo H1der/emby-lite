@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -24,6 +25,10 @@ const (
 	cacheProviderIntroDB    = "introdb"
 	cacheProviderTheIntroDB = "theintrodb"
 )
+
+// errNoSubmitKey is returned when a sharing run has no API key for either
+// provider. Reads are anonymous on both, so this only blocks submission.
+var errNoSubmitKey = errors.New("未配置 IntroDB / TheIntroDB API Key，无法共享上报（查询不需要 Key）")
 
 // LookupResult holds normalized markers returned by IntroDB or TheIntroDB.
 type LookupResult struct {
@@ -370,6 +375,8 @@ func (s *Service) lookupTheIntroDB(ctx context.Context, cfg Config, item *model.
 
 // SubmitRecentMarkers shares locally stored IntroMarkers within the configured recent-ingest
 // window to IntroDB and/or TheIntroDB (whichever has an API key configured).
+// Reads need no key on either provider, but submissions do, so a provider without
+// a key is skipped rather than failing the whole run.
 func (s *Service) SubmitRecentMarkers(ctx context.Context, days int, libraryIDs []string, report ProgressFunc) (*SubmitStats, error) {
 	if s.db == nil {
 		return &SubmitStats{}, nil
@@ -377,7 +384,9 @@ func (s *Service) SubmitRecentMarkers(ctx context.Context, days int, libraryIDs 
 	introKey := s.introDBAPIKey()
 	theIntroKey := s.theIntroDBAPIKey()
 	if introKey == "" && theIntroKey == "" {
-		return &SubmitStats{}, nil
+		// Neither provider can accept a submission without a key; report it
+		// instead of silently pretending the run did nothing.
+		return &SubmitStats{}, errNoSubmitKey
 	}
 
 	cfg := s.GetConfig()
@@ -539,6 +548,10 @@ func (s *Service) submitToIntroDB(ctx context.Context, cfg Config, apiKey string
 }
 
 func (s *Service) submitToTheIntroDB(ctx context.Context, cfg Config, apiKey string, item *model.Item, mk *model.IntroMarker, ident itemIdentity) (submitted bool, rateLimited bool, err error) {
+	if apiKey == "" {
+		// Submissions require a key; anonymous reads do not.
+		return false, false, nil
+	}
 	if ident.TMDBID <= 0 && ident.TVDBID <= 0 {
 		return false, false, nil
 	}
@@ -575,7 +588,9 @@ func (s *Service) submitToTheIntroDB(ctx context.Context, cfg Config, apiKey str
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", "Emby-Lite/TheIntroDB")
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
 
 		resp, doErr := s.httpClient().Do(req)
 		if doErr != nil {

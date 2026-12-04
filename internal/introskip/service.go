@@ -131,6 +131,14 @@ func (s *Service) theIntroDBAPIKey() string {
 	return s.theIntroKey
 }
 
+// HasSubmitAPIKey reports whether either provider has a key for submissions.
+// Lookups never need one, so this only gates sharing.
+func (s *Service) HasSubmitAPIKey() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.introKey != "" || s.theIntroKey != ""
+}
+
 // Reload loads introskip.config from the settings table.
 func (s *Service) Reload() {
 	raw := ""

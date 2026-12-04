@@ -212,6 +212,7 @@ emby-lite/
 
 - `/api/web/*`：面向 Vue 3 消费端的轻量增强接口（初始化状态/向导、任务 SSE、片头片尾读取、外部播放器直链生成）。
 - `/api/admin/*`：仅限管理员 Session（拒绝普通用户与 API Key），覆盖媒体库、虚拟库、封面、扫描/任务、TMDB 刮削与人工匹配、元数据编辑与字段锁、片头片尾、用户/权限组/设备、Emby 迁移、备份恢复、系统监控与审计日志。
+  - 片头片尾标记管理（`/api/admin/intro-markers*`）按「可读身份」设计：列表把 `series_id`/`item_id` 解析成剧集名与 `SxxExx` 单集名，返回 `title`/`scope`（season/episode/movie）/`series_name`/`episode_name`/`library_name` 等派生字段，并支持 `q` 名称搜索、`scope`/`source`/`library_id` 过滤与 `offset`/`limit` 分页；`GET /intro-markers/targets` 提供按名称检索的可选目标（剧集/电影/单集），`GET /intro-markers/sources` 只回传库中实际存在的来源值。新增标记时服务端校验目标存在且类型合法，并回填 `series_id`/`season_num`，避免产生永不生效的孤儿标记。
 - `/api/files/*`：仅限管理员 Session 的受限文件管理（`GET /api/files`、`rename`、`mkdir`、`move`、`upload`、`download`），严格校验配置白名单根目录与 `filepath.EvalSymlinks` 防穿越。
 
 ---

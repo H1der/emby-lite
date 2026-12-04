@@ -1,0 +1,26 @@
+{
+  "config": {
+    "enable_introdb": true,
+    "introdb_base_url": "https://api.introdb.app",
+    "has_introdb_api_key": false,
+    "enable_theintrodb": true,
+    "theintrodb_base_url": "https://api.theintrodb.org/v4",
+    "has_theintrodb_api_key": false,
+    "scan_intro_on_favorite": true,
+    "filter_plain_chapters": true,
+    "intro_detection_fingerprint_minutes": 10,
+    "intro_detection_max_concurrent_count": 1,
+    "enable_intro_marker": false,
+    "intro_marker_mode": "FillMissing",
+    "enable_credits_marker": false,
+    "credits_marker_mode": "FillMissing",
+    "min_opening_plot_duration_seconds": 60,
+    "max_intro_duration_seconds": 180,
+    "max_credits_duration_seconds": 360,
+    "library_scope": [],
+    "user_scope": [],
+    "submit_window_days": 3,
+    "submit_library_ids": []
+  },
+  "has_ffmpeg": false
+}

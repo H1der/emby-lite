@@ -26,6 +26,12 @@ const ROUTES: Route[] = [
   { match: /^\/emby\/Items\/[^/]+\/PlaybackInfo/, file: 'playback.json' },
   { match: /^\/api\/web\/external-play/, file: 'external-play.json' },
   { match: /^\/api\/web\/intro/, file: 'intro.json' },
+  // Order matters: the marker sub-routes must win over the bare list route.
+  { match: /^\/api\/admin\/introskip\/config/, file: 'admin-introskip-config.json' },
+  { match: /^\/api\/admin\/intro-markers\/targets/, file: 'admin-intro-marker-targets.json' },
+  { match: /^\/api\/admin\/intro-markers\/sources/, file: 'admin-intro-marker-sources.json' },
+  { match: /^\/api\/admin\/intro-markers\/seasons/, file: 'admin-intro-marker-seasons.json' },
+  { match: /^\/api\/admin\/intro-markers/, file: 'admin-intro-markers.json' },
   { match: /^\/api\/admin\/libraries/, file: 'admin-libraries.json' },
   { match: /^\/api\/admin\/users/, file: 'admin-users.json' },
   { match: /^\/api\/admin\/tasks/, file: 'admin-tasks.json' },

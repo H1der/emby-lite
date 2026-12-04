@@ -4,8 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 // --- Permission Groups CRUD ---
@@ -403,17 +407,498 @@ type introMarkerPayload struct {
 	CreditsStartSecs  float64 `json:"credits_start_secs"`
 }
 
+// introMarkerRow is the enriched admin view of an IntroMarker: raw IDs are kept
+// for the UI, but every row also carries the human-readable series/episode
+// identity so an operator never has to decode a bare item ID.
+type introMarkerRow struct {
+	ID                string    `json:"id"`
+	Scope             string    `json:"scope"` // season | episode | movie
+	Title             string    `json:"title"`
+	SeriesID          string    `json:"series_id"`
+	SeriesName        string    `json:"series_name"`
+	SeasonNum         int       `json:"season_num"`
+	EpisodeNum        int       `json:"episode_num"`
+	EpisodeName       string    `json:"episode_name"`
+	ItemID            string    `json:"item_id"`
+	ItemType          string    `json:"item_type"`
+	LibraryID         string    `json:"library_id"`
+	LibraryName       string    `json:"library_name"`
+	IntroStartTicks   int64     `json:"intro_start_ticks"`
+	IntroEndTicks     int64     `json:"intro_end_ticks"`
+	CreditsStartTicks int64     `json:"credits_start_ticks"`
+	Source            string    `json:"source"`
+	Confidence        float64   `json:"confidence"`
+	HasIntro          bool      `json:"has_intro"`
+	HasCredits        bool      `json:"has_credits"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+// escapeIntroLike neutralises LIKE wildcards so a user search for "100%" or "_"
+// matches literally instead of scanning everything.
+func escapeIntroLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
+// ListIntroMarkers lists intro/credits markers with real series/episode names
+// plus server-side search, scope/source/library filters and pagination.
+//
+// Query params: q, scope(all|season|episode|movie), source, library_id,
+// series_id, item_id, offset, limit.
 func (a *AdminHandler) ListIntroMarkers(c *gin.Context) {
+	db := a.db.Read()
+
+	// A fresh query per call: Count() and Find() must not share one GORM
+	// statement, or the count SELECT leaks into the row query.
+	baseQuery := func() *gorm.DB {
+		q := db.Model(&model.IntroMarker{})
+
+		if sid := strings.TrimSpace(c.Query("series_id")); sid != "" {
+			q = q.Where("intro_markers.series_id = ?", sid)
+		}
+		if iid := strings.TrimSpace(c.Query("item_id")); iid != "" {
+			q = q.Where("intro_markers.item_id = ?", iid)
+		}
+		if src := strings.TrimSpace(c.Query("source")); src != "" && src != "all" {
+			q = q.Where("intro_markers.source = ?", src)
+		}
+
+		// Scope: a "season" marker has no item_id; item-level markers are split
+		// into episodes and movies by looking at the referenced item type.
+		switch strings.TrimSpace(c.Query("scope")) {
+		case "season":
+			q = q.Where("intro_markers.item_id = ''")
+		case "episode":
+			q = q.Where("intro_markers.item_id <> '' AND intro_markers.item_id IN (SELECT id FROM items WHERE type = 'Episode')")
+		case "movie":
+			q = q.Where("intro_markers.item_id <> '' AND intro_markers.item_id IN (SELECT id FROM items WHERE type = 'Movie')")
+		}
+
+		if libID := strings.TrimSpace(c.Query("library_id")); libID != "" && libID != "all" {
+			q = q.Where(
+				"((intro_markers.item_id <> '' AND intro_markers.item_id IN (SELECT id FROM items WHERE library_id = ? AND soft_deleted_at IS NULL))"+
+					" OR (intro_markers.item_id = '' AND intro_markers.series_id IN (SELECT id FROM items WHERE type = 'Series' AND library_id = ? AND soft_deleted_at IS NULL)))",
+				libID, libID,
+			)
+		}
+
+		// Free-text search across series name, episode/movie name, and raw IDs.
+		// A season-scope rule matches when either its series or any episode of that
+		// series matches; an item-scope rule matches on its own name or its series name.
+		if term := strings.TrimSpace(c.Query("q")); term != "" {
+			like := "%" + escapeIntroLike(strings.ToLower(term)) + "%"
+			rawLike := "%" + escapeIntroLike(term) + "%"
+			q = q.Where(
+				"("+
+					"(intro_markers.item_id = '' AND ("+
+					"intro_markers.series_id IN (SELECT id FROM items WHERE type = 'Series' AND soft_deleted_at IS NULL AND (LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(original_name) LIKE ? ESCAPE '\\'))"+
+					" OR intro_markers.series_id IN (SELECT series_id FROM items WHERE type = 'Episode' AND soft_deleted_at IS NULL AND series_id <> '' AND (LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(original_name) LIKE ? ESCAPE '\\'))"+
+					"))"+
+					" OR (intro_markers.item_id <> '' AND intro_markers.item_id IN ("+
+					"SELECT id FROM items WHERE type IN ('Episode','Movie') AND soft_deleted_at IS NULL AND ("+
+					"LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(original_name) LIKE ? ESCAPE '\\'"+
+					" OR series_id IN (SELECT id FROM items WHERE type = 'Series' AND soft_deleted_at IS NULL AND (LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(original_name) LIKE ? ESCAPE '\\'))"+
+					")))"+
+					" OR intro_markers.id LIKE ? ESCAPE '\\' OR intro_markers.item_id LIKE ? ESCAPE '\\' OR intro_markers.series_id LIKE ? ESCAPE '\\'"+
+					")",
+				like, like, like, like, // season scope: series name, episode name
+				like, like, like, like, // item scope: own name, series name
+				rawLike, rawLike, rawLike,
+			)
+		}
+		return q
+	}
+
+	var total int64
+	if err := baseQuery().Count(&total).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	limit := 50
+	if v, err := strconv.Atoi(c.Query("limit")); err == nil && v > 0 {
+		limit = v
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	offset := 0
+	if v, err := strconv.Atoi(c.Query("offset")); err == nil && v > 0 {
+		offset = v
+	}
+
 	var markers []model.IntroMarker
-	q := a.db.Gorm.Order("updated_at DESC")
-	if sid := strings.TrimSpace(c.Query("series_id")); sid != "" {
-		q = q.Where("series_id = ?", sid)
+	if err := baseQuery().Order("intro_markers.updated_at DESC").Limit(limit).Offset(offset).Find(&markers).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
 	}
-	if iid := strings.TrimSpace(c.Query("item_id")); iid != "" {
-		q = q.Where("item_id = ?", iid)
+
+	rows := a.enrichIntroMarkers(db, markers)
+	c.JSON(http.StatusOK, gin.H{
+		"items":    rows,
+		"total":    total,
+		"offset":   offset,
+		"limit":    limit,
+		"has_more": int64(offset+len(rows)) < total,
+	})
+}
+
+// enrichIntroMarkers resolves the names behind marker IDs in three batched
+// queries (items, series, libraries) instead of one lookup per row.
+func (a *AdminHandler) enrichIntroMarkers(db *gorm.DB, markers []model.IntroMarker) []introMarkerRow {
+	rows := make([]introMarkerRow, 0, len(markers))
+	if len(markers) == 0 {
+		return rows
 	}
-	_ = q.Limit(200).Find(&markers).Error
-	c.JSON(http.StatusOK, gin.H{"items": markers})
+
+	itemIDs := make([]string, 0, len(markers))
+	seriesIDs := make([]string, 0, len(markers))
+	for _, m := range markers {
+		if m.ItemID != "" {
+			itemIDs = append(itemIDs, m.ItemID)
+		}
+		if m.SeriesID != "" {
+			seriesIDs = append(seriesIDs, m.SeriesID)
+		}
+	}
+
+	itemByID := map[string]model.Item{}
+	if len(itemIDs) > 0 {
+		var items []model.Item
+		if err := db.Where("id IN ?", itemIDs).Find(&items).Error; err == nil {
+			for _, it := range items {
+				itemByID[it.ID] = it
+				// Episode rows may not have series_id stored; recover it from the item.
+				if it.SeriesID != "" {
+					seriesIDs = append(seriesIDs, it.SeriesID)
+				}
+			}
+		}
+	}
+
+	seriesByID := map[string]model.Item{}
+	if len(seriesIDs) > 0 {
+		var series []model.Item
+		if err := db.Where("id IN ?", seriesIDs).Find(&series).Error; err == nil {
+			for _, s := range series {
+				seriesByID[s.ID] = s
+			}
+		}
+	}
+
+	libraryByID := map[string]string{}
+	var libs []model.Library
+	if err := db.Find(&libs).Error; err == nil {
+		for _, l := range libs {
+			libraryByID[l.ID] = l.Name
+		}
+	}
+
+	for _, m := range markers {
+		row := introMarkerRow{
+			ID:                m.ID,
+			ItemID:            m.ItemID,
+			SeriesID:          m.SeriesID,
+			SeasonNum:         m.SeasonNum,
+			IntroStartTicks:   m.IntroStartTicks,
+			IntroEndTicks:     m.IntroEndTicks,
+			CreditsStartTicks: m.CreditsStartTicks,
+			Source:            m.Source,
+			Confidence:        m.Confidence,
+			UpdatedAt:         m.UpdatedAt,
+		}
+		row.HasIntro = m.IntroEndTicks > 0
+		row.HasCredits = m.CreditsStartTicks > 0
+
+		var item model.Item
+		var hasItem bool
+		if m.ItemID != "" {
+			item, hasItem = itemByID[m.ItemID]
+		}
+
+		seriesID := m.SeriesID
+		if seriesID == "" && hasItem {
+			seriesID = item.SeriesID
+		}
+		row.SeriesID = seriesID
+
+		var series model.Item
+		var hasSeries bool
+		if seriesID != "" {
+			series, hasSeries = seriesByID[seriesID]
+			if hasSeries {
+				row.SeriesName = series.Name
+			}
+		}
+
+		if hasItem {
+			row.ItemType = item.Type
+			row.LibraryID = item.LibraryID
+			row.LibraryName = libraryByID[item.LibraryID]
+			if row.SeasonNum == 0 && item.SeasonNum > 0 {
+				row.SeasonNum = item.SeasonNum
+			}
+			switch item.Type {
+			case "Movie":
+				row.Scope = "movie"
+				row.EpisodeName = item.Name
+			default:
+				row.Scope = "episode"
+				row.EpisodeNum = item.EpisodeNum
+				row.EpisodeName = item.Name
+			}
+		} else if m.ItemID == "" {
+			row.Scope = "season"
+			if hasSeries {
+				row.ItemType = "Season"
+				row.LibraryID = series.LibraryID
+				row.LibraryName = libraryByID[series.LibraryID]
+			}
+		} else {
+			// Marker points at an item that no longer exists (deleted/rescanned).
+			row.Scope = "episode"
+		}
+
+		row.Title = introMarkerTitle(row)
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// introMarkerTitle builds the label shown in the admin list, e.g.
+// "斗罗大陆 · S01E05 觉醒" or "斗罗大陆 · 第 1 季（整季）".
+func introMarkerTitle(row introMarkerRow) string {
+	seriesName := row.SeriesName
+	if row.Scope == "season" {
+		name := seriesName
+		if name == "" {
+			name = row.SeriesID
+		}
+		return fmt.Sprintf("%s · 第 %d 季（整季）", name, row.SeasonNum)
+	}
+	if row.Scope == "movie" {
+		if row.EpisodeName != "" {
+			return row.EpisodeName
+		}
+		if seriesName != "" {
+			return seriesName
+		}
+		return row.ItemID
+	}
+	code := fmt.Sprintf("S%02dE%02d", row.SeasonNum, row.EpisodeNum)
+	if seriesName == "" {
+		if row.EpisodeName != "" {
+			return code + " " + row.EpisodeName
+		}
+		return code + " · " + row.ItemID
+	}
+	if row.EpisodeName != "" && row.EpisodeName != seriesName {
+		return fmt.Sprintf("%s · %s %s", seriesName, code, row.EpisodeName)
+	}
+	return fmt.Sprintf("%s · %s", seriesName, code)
+}
+
+// introTargetRow is a searchable picker entry for the "add marker" dialog, so an
+// operator can select a series/episode/movie by name instead of pasting an ID.
+type introTargetRow struct {
+	ID          string `json:"id"`
+	Type        string `json:"type"` // Series | Season | Episode | Movie
+	Name        string `json:"name"`
+	SeriesID    string `json:"series_id"`
+	SeriesName  string `json:"series_name"`
+	SeasonNum   int    `json:"season_num"`
+	EpisodeNum  int    `json:"episode_num"`
+	Year        int    `json:"year"`
+	LibraryID   string `json:"library_id"`
+	LibraryName string `json:"library_name"`
+	Label       string `json:"label"`
+}
+
+// SearchIntroMarkerTargets resolves a free-text query (or a raw ID) into
+// selectable marker targets: series (season-scope rules), movies and episodes.
+func (a *AdminHandler) SearchIntroMarkerTargets(c *gin.Context) {
+	term := strings.TrimSpace(c.Query("q"))
+	limit := 20
+	if v, err := strconv.Atoi(c.Query("limit")); err == nil && v > 0 && v <= 50 {
+		limit = v
+	}
+	if term == "" {
+		c.JSON(http.StatusOK, gin.H{"items": []introTargetRow{}})
+		return
+	}
+
+	db := a.db.Read()
+	like := "%" + escapeIntroLike(strings.ToLower(term)) + "%"
+	rawLike := "%" + escapeIntroLike(term) + "%"
+
+	// Series and movies match on their own name; episodes match on their own name
+	// or on the parent series name, so searching "斗罗大陆" lists its episodes too.
+	var topLevel []model.Item
+	if err := db.Where("soft_deleted_at IS NULL AND type IN ('Series','Movie')").
+		Where("(LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(original_name) LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\')", like, like, rawLike).
+		Order("CASE type WHEN 'Series' THEN 0 ELSE 1 END, sort_name ASC").
+		Limit(limit).
+		Find(&topLevel).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	var episodes []model.Item
+	if err := db.Where("soft_deleted_at IS NULL AND type = 'Episode'").
+		Where(
+			"(LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(original_name) LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\'"+
+				" OR series_id IN (SELECT id FROM items WHERE type = 'Series' AND soft_deleted_at IS NULL AND (LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(original_name) LIKE ? ESCAPE '\\')))",
+			like, like, rawLike, like, like,
+		).
+		Order("series_id ASC, season_num ASC, episode_num ASC").
+		Limit(limit).
+		Find(&episodes).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	seriesIDs := make([]string, 0, len(episodes)+len(topLevel))
+	for _, it := range episodes {
+		if it.SeriesID != "" {
+			seriesIDs = append(seriesIDs, it.SeriesID)
+		}
+	}
+	for _, it := range topLevel {
+		if it.Type == "Series" {
+			seriesIDs = append(seriesIDs, it.ID)
+		}
+	}
+	seriesByID := map[string]model.Item{}
+	if len(seriesIDs) > 0 {
+		var series []model.Item
+		if err := db.Where("id IN ?", seriesIDs).Find(&series).Error; err == nil {
+			for _, s := range series {
+				seriesByID[s.ID] = s
+			}
+		}
+	}
+	libraryByID := map[string]string{}
+	var libs []model.Library
+	if err := db.Find(&libs).Error; err == nil {
+		for _, l := range libs {
+			libraryByID[l.ID] = l.Name
+		}
+	}
+
+	out := make([]introTargetRow, 0, limit)
+	for _, it := range topLevel {
+		if len(out) >= limit {
+			break
+		}
+		row := introTargetRow{
+			ID:          it.ID,
+			Type:        it.Type,
+			Name:        it.Name,
+			SeriesID:    it.SeriesID,
+			SeasonNum:   it.SeasonNum,
+			EpisodeNum:  it.EpisodeNum,
+			Year:        it.Year,
+			LibraryID:   it.LibraryID,
+			LibraryName: libraryByID[it.LibraryID],
+		}
+		if it.Type == "Series" {
+			row.SeriesID = it.ID
+			row.SeriesName = it.Name
+			row.Label = fmt.Sprintf("%s（剧集）· 按季配置", it.Name)
+		} else {
+			row.Label = it.Name
+			if it.Year > 0 {
+				row.Label = fmt.Sprintf("%s (%d)", it.Name, it.Year)
+			}
+		}
+		out = append(out, row)
+	}
+	for _, it := range episodes {
+		if len(out) >= limit {
+			break
+		}
+		row := introTargetRow{
+			ID:          it.ID,
+			Type:        it.Type,
+			Name:        it.Name,
+			SeriesID:    it.SeriesID,
+			SeasonNum:   it.SeasonNum,
+			EpisodeNum:  it.EpisodeNum,
+			Year:        it.Year,
+			LibraryID:   it.LibraryID,
+			LibraryName: libraryByID[it.LibraryID],
+		}
+		if s, ok := seriesByID[it.SeriesID]; ok {
+			row.SeriesName = s.Name
+		}
+		row.Label = fmt.Sprintf("%s · S%02dE%02d %s", row.SeriesName, it.SeasonNum, it.EpisodeNum, it.Name)
+		out = append(out, row)
+	}
+
+	c.JSON(http.StatusOK, gin.H{"items": out})
+}
+
+// ListIntroMarkerSources exposes the marker sources actually present, so the
+// admin filter offers only values that can match something.
+func (a *AdminHandler) ListIntroMarkerSources(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"items": a.introMarkerSources()})
+}
+
+// ListIntroMarkerSeasons returns the seasons a series actually has, so the
+// season-scope form can offer real season numbers instead of a bare spinner.
+func (a *AdminHandler) ListIntroMarkerSeasons(c *gin.Context) {
+	seriesID := strings.TrimSpace(c.Query("series_id"))
+	if seriesID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "series_id is required"})
+		return
+	}
+
+	type seasonRow struct {
+		SeasonNum int `json:"season_num"`
+		Episodes  int `json:"episodes"`
+	}
+	var rows []seasonRow
+	err := a.db.Read().Model(&model.Item{}).
+		Select("season_num, COUNT(*) AS episodes").
+		Where("series_id = ? AND type = 'Episode' AND soft_deleted_at IS NULL", seriesID).
+		Group("season_num").
+		Order("season_num ASC").
+		Scan(&rows).Error
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	out := make([]map[string]any, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, map[string]any{
+			"season_num": r.SeasonNum,
+			"episodes":   r.Episodes,
+			"label":      fmt.Sprintf("第 %d 季（%d 集）", r.SeasonNum, r.Episodes),
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"items": out})
+}
+
+// introMarkerSources returns the marker source values present in the database so
+// the admin filter only offers values that can actually match something.
+func (a *AdminHandler) introMarkerSources() []string {
+	var sources []string
+	_ = a.db.Read().Model(&model.IntroMarker{}).Distinct().Pluck("source", &sources).Error
+	cleaned := make([]string, 0, len(sources))
+	seen := map[string]bool{}
+	for _, s := range sources {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		cleaned = append(cleaned, s)
+	}
+	sort.Strings(cleaned)
+	return cleaned
 }
 
 func (a *AdminHandler) UpsertIntroMarker(c *gin.Context) {
@@ -422,6 +907,8 @@ func (a *AdminHandler) UpsertIntroMarker(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	body.ItemID = strings.TrimSpace(body.ItemID)
+	body.SeriesID = strings.TrimSpace(body.SeriesID)
 	if body.ItemID == "" && body.SeriesID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "item_id or series_id is required"})
 		return
@@ -429,6 +916,35 @@ func (a *AdminHandler) UpsertIntroMarker(c *gin.Context) {
 	if body.IntroEndSecs > 0 && body.IntroEndSecs <= body.IntroStartSecs {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "intro_end_secs must be greater than intro_start_secs"})
 		return
+	}
+
+	// Resolve and validate the target so a typo cannot create an orphan marker
+	// that silently never applies to any episode.
+	if body.ItemID != "" {
+		var item model.Item
+		if err := a.db.Gorm.Where("id = ? AND soft_deleted_at IS NULL", body.ItemID).First(&item).Error; err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "item not found: " + body.ItemID})
+			return
+		}
+		switch item.Type {
+		case "Episode", "Movie":
+		default:
+			c.JSON(http.StatusBadRequest, gin.H{"error": "item must be an Episode or Movie"})
+			return
+		}
+		// Backfill series/season so list rows and season propagation stay coherent.
+		if body.SeriesID == "" {
+			body.SeriesID = item.SeriesID
+		}
+		if body.SeasonNum == 0 {
+			body.SeasonNum = item.SeasonNum
+		}
+	} else {
+		var series model.Item
+		if err := a.db.Gorm.Where("id = ? AND type = 'Series' AND soft_deleted_at IS NULL", body.SeriesID).First(&series).Error; err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "series not found: " + body.SeriesID})
+			return
+		}
 	}
 
 	var existing model.IntroMarker
@@ -458,7 +974,9 @@ func (a *AdminHandler) UpsertIntroMarker(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, m)
+	// Return the enriched row so the UI can render the new marker without a refetch guess.
+	rows := a.enrichIntroMarkers(a.db.Gorm, []model.IntroMarker{m})
+	c.JSON(http.StatusOK, rows[0])
 }
 
 func (a *AdminHandler) DeleteIntroMarker(c *gin.Context) {

@@ -183,6 +183,44 @@ export const scanIntroSkip = (body?: any) =>
   apiFetch('/api/admin/introskip/scan', { method: 'POST', body: JSON.stringify(body || {}) })
 export const submitIntroSkipMarkers = (body?: any) =>
   apiFetch('/api/admin/introskip/submit', { method: 'POST', body: JSON.stringify(body || {}) })
+
+export interface IntroMarkerQuery {
+  q?: string
+  scope?: string
+  source?: string
+  library_id?: string
+  offset?: number
+  limit?: number
+}
+
+/** Lists intro/credits markers with resolved series/episode names plus filters. */
+export const listIntroMarkers = (query: IntroMarkerQuery = {}) => {
+  const params = new URLSearchParams()
+  if (query.q?.trim()) params.set('q', query.q.trim())
+  if (query.scope && query.scope !== 'all') params.set('scope', query.scope)
+  if (query.source && query.source !== 'all') params.set('source', query.source)
+  if (query.library_id && query.library_id !== 'all') params.set('library_id', query.library_id)
+  if (query.offset) params.set('offset', String(query.offset))
+  if (query.limit) params.set('limit', String(query.limit))
+  const qs = params.toString()
+  return apiFetch(`/api/admin/intro-markers${qs ? `?${qs}` : ''}`)
+}
+/** Searches selectable marker targets by name, so no raw ID needs to be pasted. */
+export const searchIntroMarkerTargets = (q: string, limit = 20) => {
+  const params = new URLSearchParams({ q: q.trim(), limit: String(limit) })
+  return apiFetch(`/api/admin/intro-markers/targets?${params.toString()}`)
+}
+export const getIntroMarkerSources = () => apiFetch('/api/admin/intro-markers/sources')
+/** Lists the seasons a series really has, so the season picker offers real values. */
+export const getIntroMarkerSeasons = (seriesId: string) => {
+  const params = new URLSearchParams({ series_id: seriesId })
+  return apiFetch(`/api/admin/intro-markers/seasons?${params.toString()}`)
+}
+export const upsertIntroMarker = (body: any) =>
+  apiFetch('/api/admin/intro-markers', { method: 'PUT', body: JSON.stringify(body) })
+export const deleteIntroMarker = (id: string) =>
+  apiFetch(`/api/admin/intro-markers/${encodeURIComponent(id)}`, { method: 'DELETE' })
+
 export const setItemIntroManual = (id: string, body: any) =>
   apiFetch(`/api/admin/items/${encodeURIComponent(id)}/intro/set`, { method: 'POST', body: JSON.stringify(body) })
 export const clearItemIntro = (id: string, applySeason = false) =>
