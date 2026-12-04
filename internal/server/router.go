@@ -29,6 +29,7 @@ import (
 	"emby-lite/internal/scheduler"
 	"emby-lite/internal/scraper"
 	"emby-lite/internal/task"
+	"emby-lite/internal/webhook"
 	"emby-lite/web"
 
 	"github.com/gin-gonic/gin"
@@ -49,6 +50,7 @@ type Server struct {
 	Scraper   *scraper.Service
 	Monitor   *monitor.LibraryMonitor
 	Scheduler *scheduler.Scheduler
+	Webhooks  *webhook.Dispatcher
 }
 
 func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
@@ -85,6 +87,31 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	migSvc := migration.NewService(db)
 	auditLog := audit.NewLogger(db)
 	taskQueue := task.NewQueue(db)
+	webhookDisp := webhook.NewDispatcher(db, cfg)
+
+	scanSvc.SetLibraryChangeHook(func(libraryID string, addedItemIDs []string, removed []scanner.RemovedItemSnapshot) {
+		if len(addedItemIDs) > 0 {
+			webhookDisp.EmitLibraryAdded(libraryID, addedItemIDs)
+		}
+		if len(removed) > 0 {
+			snaps := make([]webhook.DeletedItemSnapshot, len(removed))
+			for i, r := range removed {
+				snaps[i] = webhook.DeletedItemSnapshot{
+					Item:      r.Item,
+					Path:      r.Path,
+					Container: r.Container,
+				}
+			}
+			webhookDisp.EmitLibraryDeleted(libraryID, snaps)
+		}
+	})
+	taskQueue.SetOnTaskFinished(func(t model.BackgroundTask) {
+		if t.Status == task.StatusCompleted {
+			webhookDisp.EmitScheduledTask(true, &t)
+		} else if t.Status == task.StatusFailed {
+			webhookDisp.EmitScheduledTask(false, &t)
+		}
+	})
 
 	enqueueAutoCovers := func(libraryID string) {
 		if !coverSvc.AutoEnabled() || strings.TrimSpace(libraryID) == "" {
@@ -281,9 +308,11 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 
 	embyHandler := emby.NewHandler(db, cacheStore, cfg, authSvc, scanSvc, pbSvc, imgPipeline, scraperSvc)
 	embyHandler.SetAutomation(libMonitor, libScheduler, taskQueue)
+	embyHandler.SetWebhooks(webhookDisp)
 	adminHandler := NewAdminHandler(db, cacheStore, cfg, authSvc, scanSvc, pbSvc, taskQueue, imgPipeline, scraperSvc, fileMgr, backupSvc, migSvc, auditLog)
 	adminHandler.SetAutomation(libMonitor, libScheduler)
 	adminHandler.SetCoverService(coverSvc)
+	adminHandler.SetWebhooks(webhookDisp)
 
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -389,6 +418,13 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		adminAPI.POST("/keys", adminHandler.CreateAPIKey)
 		adminAPI.DELETE("/keys/:id", adminHandler.DeleteAPIKey)
 		adminAPI.GET("/audit-logs", adminHandler.ListAuditLogs)
+
+		adminAPI.GET("/webhooks", adminHandler.ListWebhooks)
+		adminAPI.POST("/webhooks", adminHandler.CreateWebhook)
+		adminAPI.PUT("/webhooks/:id", adminHandler.UpdateWebhook)
+		adminAPI.DELETE("/webhooks/:id", adminHandler.DeleteWebhook)
+		adminAPI.POST("/webhooks/test", adminHandler.TestWebhook)
+		adminAPI.GET("/webhooks/samples", adminHandler.WebhookSamples)
 	}
 
 	// Restricted Admin File Manager (/api/files/*)
@@ -422,6 +458,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		Scraper:   scraperSvc,
 		Monitor:   libMonitor,
 		Scheduler: libScheduler,
+		Webhooks:  webhookDisp,
 	}
 }
 
@@ -434,6 +471,9 @@ func (s *Server) Close() {
 	}
 	if s.Tasks != nil {
 		s.Tasks.Stop()
+	}
+	if s.Webhooks != nil {
+		s.Webhooks.Close()
 	}
 }
 
@@ -648,6 +688,7 @@ func registerEmbyRoutes(r *gin.Engine, h *emby.Handler) {
 		authed.POST("/items/:itemId/refresh", h.RefreshLibraryCompat)
 		authed.POST("/videos/mergeversions", h.MergeVersionsCompat)
 		authed.DELETE("/videos/:itemId/alternatesources", h.SplitVersionsCompat)
+		authed.POST("/notifications/admin", h.PostAdminNotification)
 	}
 }
 
@@ -697,6 +738,7 @@ var embyKeywords = map[string]bool{
 	"artists": true, "albumartists": true, "livetv": true, "recordings": true,
 	"displaypreferences": true, "videos": true, "additionalparts": true, "subtitles": true, "scheduledtasks": true, "running": true, "triggers": true,
 	"mergeversions": true, "alternatesources": true,
+	"notifications": true, "admin": true,
 	"stream": true, "original": true, "master.m3u8": true, "main.m3u8": true,
 }
 

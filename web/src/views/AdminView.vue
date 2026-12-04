@@ -411,6 +411,11 @@
       <AdminOpsPanel />
     </div>
 
+    <!-- Tab: Webhooks -->
+    <div v-if="activeTab === 'webhooks'">
+      <AdminWebhooksPanel ref="webhooksPanelRef" :libraries="libraries" />
+    </div>
+
     <!-- Tab: Settings -->
     <div v-if="activeTab === 'settings'">
       <n-card size="small" class="max-w-xl" title="全局基础配置">
@@ -702,6 +707,7 @@ import AdminVirtualAndIntro from '../components/AdminVirtualAndIntro.vue'
 import AdminAccessPanel from '../components/AdminAccessPanel.vue'
 import AdminFilesPanel from '../components/AdminFilesPanel.vue'
 import AdminOpsPanel from '../components/AdminOpsPanel.vue'
+import AdminWebhooksPanel from '../components/AdminWebhooksPanel.vue'
 import HomeScreenSettingsModal from '../components/HomeScreenSettingsModal.vue'
 
 const tabs = [
@@ -712,6 +718,7 @@ const tabs = [
   { key: 'tasks', label: '后台任务', icon: '⚡' },
   { key: 'users', label: '用户与权限', icon: '👥' },
   { key: 'files', label: '文件管理', icon: '📁' },
+  { key: 'webhooks', label: '通知与 Webhook', icon: '🔔' },
   { key: 'ops', label: '运维与迁移', icon: '🛠️' },
   { key: 'settings', label: '基础设置', icon: '⚙️' },
 ]
@@ -730,6 +737,7 @@ const libraries = ref<any[]>([])
 const users = ref<any[]>([])
 const tasks = ref<any[]>([])
 const matchQueue = ref<any[]>([])
+const webhooksPanelRef = ref<InstanceType<typeof AdminWebhooksPanel> | null>(null)
 const sseConnected = ref(false)
 let evtSource: EventSource | null = null
 
@@ -1092,6 +1100,10 @@ async function ensureTabLoaded(tabKey: string, force = false) {
       break
     case 'users':
       await loadUsersTab()
+      break
+    case 'webhooks':
+      if (!libraries.value.length) await loadLibrariesTab()
+      if (force) await webhooksPanelRef.value?.loadAll()
       break
     case 'settings':
       await loadSettingsTab()

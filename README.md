@@ -15,6 +15,7 @@
 
 - **首页「继续观看」合并「接下来观看」（v0.3.17+）**：`/emby/Users/:id/Items/Resume` 默认按 Emby 4.10 实测行为合并 NextUp——每部剧只出一条：仍在观看就保留该集，已播完则顺延到下一集未播剧集；`IncludeNextUp=false` 可退回仅进度条目。Web 首页单条 16:9 横版「继续观看」轨道（`web/src/components/WideCard.vue`）。
 
+- **通知与 Webhook（兼容 Emby 4.8+ / MoviePilot）**：管理后台独立「通知与 Webhook」面板支持配置多条出站 Webhook 规则，支持 `multipart/form-data`（表单 `data` 字段）与 `application/json` 两种格式、「查看示例 Webhook 负载」与同步「发送测试通知」（`system.notificationtest`）；覆盖 6 组真实事件树（服务器启动/备份成败、媒体库新增/移除与按剧集分组、播放开始/暂停/取消暂停/停止、用户收藏/已播未播/认证与账号管理、计划任务成败、以及 `POST /Notifications/Admin` 外部通知 API），支持初次建库扫描与迁移导入防洪抑制、用户/媒体库/设备范围过滤，并纳入便携 ZIP 备份恢复。
 - **媒体库文件夹浏览（v0.3.24+）**：与 Emby 一致，扫描会为库内目录生成可浏览的 `Folder` 条目（单片目录按 Emby `CollapseSingleItemFolders` 折叠为影片本身），`ParentId=<文件夹>` 返回该目录自己的子项而不是整个媒体库的影视；`IncludeItemTypes=Video` 自动展开为 `Movie,Episode`，`SortBy=IsFolder,...` 文件夹优先排序、`/Items/:id/Children`、`/Items/Filters?ParentId=<文件夹>` 均按目录作用域工作；迁移同步保留 Emby 4.8/4.9 的目录层级（`type=3` / `.folder`），Web 端文件夹卡片可直接点入浏览。v0.3.25 起 `SortBy=IsFolder` 与 Emby `IsFolderComparer` 一致（升序时真正的目录条目排在剧集之前），刮削遗留目录（`metadata` 等）不再被扫描成空文件夹，扫描还会把被旧版迁移压平到库根的剧集/影片重挂回其目录；v0.3.27 起浏览文件夹时除直接子项外还会带出「文件就在该目录、但父级挂在季/剧下」的影片与单集（对应 Emby `AncestorIds2` 的多归属语义），因此从 Emby 迁移来的目录不再出现空壳文件夹，`ChildCount` 也按同一口径统计；v0.3.28+ 起媒体库物理根目录按 Emby 语义物化为顶层 `Folder`（多路径库非递归文件夹页签始终从配置的物理根目录开始展示，无自有封面时自动继承子项海报与 `PrimaryImageItemId`/`PrimaryImageTag`，`SortBy=Filename` 按基名排序，Web 媒体库默认与客户端一致递归展示媒体并支持显式切换「文件夹」视图），同时服务启动自动清理旧版残留的 `metadata`/季目录无效 `Folder` 并为既有数据库自动补齐物理根目录且重挂现有条目。
 完整架构设计与细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 

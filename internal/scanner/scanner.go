@@ -50,12 +50,24 @@ type ScanStats struct {
 	Error          string    `json:"error,omitempty"`
 }
 
+// RemovedItemSnapshot captures a media item's metadata before soft-deletion so
+// downstream listeners (such as webhooks) retain its path and container details.
+type RemovedItemSnapshot struct {
+	Item      model.Item
+	Path      string
+	Container string
+}
+
+// LibraryChangeHook is invoked after a scan completes with newly added or removed items.
+type LibraryChangeHook func(libraryID string, addedItemIDs []string, removed []RemovedItemSnapshot)
+
 type Service struct {
-	db          *database.DB
-	prober      *nativeprobe.Prober
-	concurrency int
-	mu          sync.Mutex
-	running     map[string]bool
+	db            *database.DB
+	prober        *nativeprobe.Prober
+	concurrency   int
+	mu            sync.Mutex
+	running       map[string]bool
+	libraryChange LibraryChangeHook
 }
 
 func defaultScanConcurrency() int {
@@ -100,6 +112,25 @@ func (s *Service) Concurrency() int {
 
 func (s *Service) Prober() *nativeprobe.Prober {
 	return s.prober
+}
+
+// SetLibraryChangeHook registers a callback notified after scans add or remove media items.
+func (s *Service) SetLibraryChangeHook(fn LibraryChangeHook) {
+	s.mu.Lock()
+	s.libraryChange = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) emitLibraryChange(libraryID string, addedItemIDs []string, removed []RemovedItemSnapshot) {
+	if len(addedItemIDs) == 0 && len(removed) == 0 {
+		return
+	}
+	s.mu.Lock()
+	fn := s.libraryChange
+	s.mu.Unlock()
+	if fn != nil {
+		fn(libraryID, addedItemIDs, removed)
+	}
 }
 
 func (s *Service) IsScanning() bool {
@@ -1098,6 +1129,10 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 		}
 	}
 
+	isInitialScan := lib.LastScannedAt == nil
+	var addedItemIDs []string
+	var removedSnaps []RemovedItemSnapshot
+
 	// Stage 5: Concurrent I/O preparation (NFO parsing, pure-Go native header probing, image/sub discovery).
 	if len(toIngest) > 0 && ctx.Err() == nil {
 		prepared := make([]*preparedIngest, len(toIngest))
@@ -1292,6 +1327,7 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 			batchAdded := 0
 			batchUpdated := 0
 			batchSeen := make([]string, 0, len(chunk))
+			batchAddedIDs := make([]string, 0, len(chunk))
 			batchPeople := cloneStringMap(personCache)
 			batchErr := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
 				for _, p := range chunk {
@@ -1307,6 +1343,7 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 					}
 					if added {
 						batchAdded++
+						batchAddedIDs = append(batchAddedIDs, itemID)
 					} else {
 						batchUpdated++
 					}
@@ -1318,6 +1355,7 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 				stats.ItemsAdded += batchAdded
 				stats.ItemsUpdated += batchUpdated
 				written += batchAdded + batchUpdated
+				addedItemIDs = append(addedItemIDs, batchAddedIDs...)
 				for _, id := range batchSeen {
 					seenItems[id] = true
 				}
@@ -1349,6 +1387,7 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 					}
 					if added {
 						stats.ItemsAdded++
+						addedItemIDs = append(addedItemIDs, itemID)
 					} else {
 						stats.ItemsUpdated++
 					}
@@ -1369,8 +1408,9 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 
 	// Stage 7: Soft-delete items whose files truly disappeared (batched in transaction).
 	if scanErr == nil {
-		removed := s.cleanupMissing(&lib, existingScanFiles, seenPaths, seenItems)
+		removed, snaps := s.cleanupMissing(&lib, existingScanFiles, seenPaths, seenItems)
 		stats.ItemsRemoved = removed
+		removedSnaps = snaps
 		if plan != nil {
 			stats.ItemsRemoved += s.cleanupStaleFolders(&lib, plan, seenItems)
 		}
@@ -1423,6 +1463,14 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 			msg += fmt.Sprintf("，自动合并 %d", mergedTotal)
 		}
 		report(len(candidates), len(candidates), msg)
+	}
+
+	if scanErr == nil {
+		var addedToEmit []string
+		if !isInitialScan {
+			addedToEmit = addedItemIDs
+		}
+		s.emitLibraryChange(lib.ID, addedToEmit, removedSnaps)
 	}
 
 	slog.Info("library scan finished",
@@ -2408,7 +2456,7 @@ func (s *Service) upsertScanFileTx(tx *gorm.DB, libID string, cand scanCandidate
 	}).Error
 }
 
-func (s *Service) cleanupMissing(lib *model.Library, oldFiles []model.ScanFile, seenPaths, seenItems map[string]bool) int {
+func (s *Service) cleanupMissing(lib *model.Library, oldFiles []model.ScanFile, seenPaths, seenItems map[string]bool) (int, []RemovedItemSnapshot) {
 	var vanished []model.ScanFile
 	for _, sf := range oldFiles {
 		if !seenPaths[sf.Path] {
@@ -2416,15 +2464,19 @@ func (s *Service) cleanupMissing(lib *model.Library, oldFiles []model.ScanFile, 
 		}
 	}
 	if len(vanished) == 0 {
-		return 0
+		return 0, nil
 	}
 	removed := 0
+	var removedSnaps []RemovedItemSnapshot
+	removedSeen := make(map[string]bool)
 	now := time.Now().UTC()
 	_ = s.db.Gorm.Transaction(func(tx *gorm.DB) error {
 		for _, sf := range vanished {
 			_ = tx.Where("library_id = ? AND path = ?", lib.ID, sf.Path).Delete(&model.ScanFile{}).Error
 			var deadSrcs []model.MediaSource
+			container := ""
 			if tx.Where("path = ?", sf.Path).Find(&deadSrcs).Error == nil && len(deadSrcs) > 0 {
+				container = deadSrcs[0].Container
 				deadIDs := make([]string, len(deadSrcs))
 				for i, ds := range deadSrcs {
 					deadIDs[i] = ds.ID
@@ -2433,13 +2485,26 @@ func (s *Service) cleanupMissing(lib *model.Library, oldFiles []model.ScanFile, 
 			}
 			_ = tx.Where("path = ?", sf.Path).Delete(&model.MediaSource{}).Error
 			if sf.ItemID != "" && !seenItems[sf.ItemID] {
+				if !removedSeen[sf.ItemID] {
+					var it model.Item
+					if tx.Where("id = ? AND soft_deleted_at IS NULL", sf.ItemID).First(&it).Error == nil {
+						if it.Type == "Movie" || it.Type == "Episode" {
+							removedSnaps = append(removedSnaps, RemovedItemSnapshot{
+								Item:      it,
+								Path:      sf.Path,
+								Container: container,
+							})
+						}
+					}
+					removedSeen[sf.ItemID] = true
+				}
 				_ = tx.Model(&model.Item{}).Where("id = ?", sf.ItemID).Update("soft_deleted_at", now).Error
 				removed++
 			}
 		}
 		return nil
 	})
-	return removed
+	return removed, removedSnaps
 }
 
 func isSubPath(root, target string) bool {

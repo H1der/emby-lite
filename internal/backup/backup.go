@@ -49,8 +49,9 @@ type PortableManifest struct {
 	ItemImages       []model.ItemImage       `json:"item_images"`
 	MetadataLocks    []model.ItemMetadataLock `json:"metadata_locks"`
 	UserData         []model.UserData        `json:"user_data"`
-	IntroMarkers     []model.IntroMarker     `json:"intro_markers"`
-	Settings         []model.Setting         `json:"settings"`
+	IntroMarkers         []model.IntroMarker         `json:"intro_markers"`
+	Settings             []model.Setting             `json:"settings"`
+	NotificationWebhooks []model.NotificationWebhook `json:"notification_webhooks,omitempty"`
 }
 
 type Service struct {
@@ -130,6 +131,7 @@ func (s *Service) CreatePortable() (*ArchiveInfo, error) {
 	_ = s.db.Gorm.Find(&manifest.UserData).Error
 	_ = s.db.Gorm.Find(&manifest.IntroMarkers).Error
 	_ = s.db.Gorm.Find(&manifest.Settings).Error
+	_ = s.db.Gorm.Find(&manifest.NotificationWebhooks).Error
 
 	filename := fmt.Sprintf("emby-lite-portable-%s.zip", time.Now().UTC().Format("20060102-150405"))
 	fullPath := filepath.Join(s.backupDir, filename)
@@ -309,6 +311,9 @@ func (s *Service) RestorePortable(filename string) (map[string]int, error) {
 		}
 		for i := range manifest.Settings {
 			_ = tx.Save(&manifest.Settings[i]).Error
+		}
+		for i := range manifest.NotificationWebhooks {
+			_ = tx.Save(&manifest.NotificationWebhooks[i]).Error
 		}
 		return nil
 	})

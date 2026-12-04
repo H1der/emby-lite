@@ -26,6 +26,7 @@ import (
 	"emby-lite/internal/scheduler"
 	"emby-lite/internal/scraper"
 	"emby-lite/internal/task"
+	"emby-lite/internal/webhook"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -48,6 +49,7 @@ type AdminHandler struct {
 	monitor   *monitor.LibraryMonitor
 	scheduler *scheduler.Scheduler
 	covers    *cover.Service
+	webhooks  *webhook.Dispatcher
 }
 
 func NewAdminHandler(
@@ -91,6 +93,10 @@ func (a *AdminHandler) SetCoverService(c *cover.Service) {
 	a.covers = c
 }
 
+func (a *AdminHandler) SetWebhooks(disp *webhook.Dispatcher) {
+	a.webhooks = disp
+}
+
 func (a *AdminHandler) RequireAdmin() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		p, err := a.auth.AuthenticateRequest(c.Request)
@@ -116,7 +122,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.30",
+		"version":     "0.3.31",
 	})
 }
 
@@ -969,6 +975,9 @@ func (a *AdminHandler) CreateUser(c *gin.Context) {
 	for _, lid := range body.LibraryIDs {
 		_ = a.db.Gorm.Create(&model.UserLibrary{UserID: user.ID, LibraryID: lid}).Error
 	}
+	if a.webhooks != nil {
+		a.webhooks.EmitUserAdmin(webhook.EventUserCreated, user, "")
+	}
 	c.JSON(http.StatusCreated, user)
 }
 
@@ -1003,6 +1012,12 @@ func (a *AdminHandler) UpdateUser(c *gin.Context) {
 			return
 		}
 	}
+	prevDisabled := user.Disabled
+	prevIsAdmin := user.IsAdmin
+	prevGroupID := user.PermissionGroupID
+	prevCanDownload := user.CanDownload
+	passwordChanged := false
+
 	if body.DisplayName != nil {
 		user.DisplayName = strings.TrimSpace(*body.DisplayName)
 	}
@@ -1013,6 +1028,7 @@ func (a *AdminHandler) UpdateUser(c *gin.Context) {
 			return
 		}
 		user.PasswordHash = hash
+		passwordChanged = true
 	}
 	if body.IsAdmin != nil {
 		user.IsAdmin = *body.IsAdmin
@@ -1037,6 +1053,19 @@ func (a *AdminHandler) UpdateUser(c *gin.Context) {
 		}
 	}
 	a.auth.InvalidateUserCache(c.Request.Context(), user.ID)
+	if a.webhooks != nil {
+		if passwordChanged {
+			a.webhooks.EmitUserAdmin(webhook.EventUserPasswordChanged, &user, "")
+		}
+		if !prevDisabled && user.Disabled {
+			a.webhooks.EmitUserAdmin(webhook.EventUserLockedOut, &user, "管理员已禁用该账号")
+		}
+		canDownloadChanged := (prevCanDownload == nil) != (user.CanDownload == nil) ||
+			(prevCanDownload != nil && user.CanDownload != nil && *prevCanDownload != *user.CanDownload)
+		if prevIsAdmin != user.IsAdmin || prevDisabled != user.Disabled || prevGroupID != user.PermissionGroupID || canDownloadChanged || body.UpdateLibraries {
+			a.webhooks.EmitUserAdmin(webhook.EventUserPolicyUpdated, &user, "")
+		}
+	}
 	c.JSON(http.StatusOK, user)
 }
 
@@ -1056,6 +1085,9 @@ func (a *AdminHandler) DeleteUser(c *gin.Context) {
 	_ = a.db.Gorm.Where("user_id = ?", id).Delete(&model.UserDevice{}).Error
 	_ = a.db.Gorm.Where("id = ?", id).Delete(&model.User{}).Error
 	a.auth.InvalidateUserCache(c.Request.Context(), id)
+	if a.webhooks != nil {
+		a.webhooks.EmitUserAdmin(webhook.EventUserDeleted, &user, "")
+	}
 	c.Status(http.StatusNoContent)
 }
 

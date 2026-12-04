@@ -314,6 +314,10 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 	}
 
 
+	isInitialScan := lib.LastScannedAt == nil
+	var addedItemIDs []string
+	var removedSnaps []RemovedItemSnapshot
+
 	// Prepare and ingest changed/new items.
 	if len(toIngest) > 0 && ctx.Err() == nil {
 		prepared := make([]*preparedIngest, len(toIngest))
@@ -462,6 +466,7 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 			}
 			if added {
 				stats.ItemsAdded++
+				addedItemIDs = append(addedItemIDs, itemID)
 			} else {
 				stats.ItemsUpdated++
 			}
@@ -472,8 +477,9 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 
 	// Clean up files that vanished strictly inside the scanned scopes.
 	if scanErr == nil {
-		removed := s.cleanupMissing(&lib, scopedExisting, seenPaths, seenItems)
+		removed, snaps := s.cleanupMissing(&lib, scopedExisting, seenPaths, seenItems)
 		stats.ItemsRemoved = removed
+		removedSnaps = snaps
 		if plan != nil {
 			stats.ItemsRemoved += s.cleanupStaleFolders(&lib, plan, seenItems)
 		}
@@ -524,6 +530,14 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 			msg += fmt.Sprintf("，自动合并 %d", mergedTotal)
 		}
 		report(len(candidates), len(candidates), msg)
+	}
+
+	if scanErr == nil {
+		var addedToEmit []string
+		if !isInitialScan {
+			addedToEmit = addedItemIDs
+		}
+		s.emitLibraryChange(lib.ID, addedToEmit, removedSnaps)
 	}
 
 	slog.Info("partial library scan finished",

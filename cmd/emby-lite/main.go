@@ -63,6 +63,9 @@ func main() {
 			"cache", cacheStore.BackendName(),
 			"mode", "direct-play/302-only",
 		)
+		if srv.Webhooks != nil {
+			srv.Webhooks.EmitServerStartup()
+		}
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("http server error", "err", err)
 			os.Exit(1)

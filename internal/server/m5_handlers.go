@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"emby-lite/internal/auth"
+	"emby-lite/internal/backup"
 	"emby-lite/internal/files"
 	"emby-lite/internal/migration"
 	"emby-lite/internal/model"
@@ -221,18 +222,28 @@ func (a *AdminHandler) CreateBackup(c *gin.Context) {
 	}
 	_ = c.ShouldBindJSON(&body)
 
-	var info any
+	format := body.Format
+	if strings.TrimSpace(format) == "" {
+		format = "portable-zip"
+	}
+	var info *backup.ArchiveInfo
 	var err error
-	if strings.EqualFold(body.Format, "sqlite-db") {
+	if strings.EqualFold(format, "sqlite-db") {
 		info, err = a.backups.CreateSQLiteNativeSnapshot()
 	} else {
 		info, err = a.backups.CreatePortable()
 	}
 	if err != nil {
+		if a.webhooks != nil {
+			a.webhooks.EmitBackupFailed(format, err.Error())
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	a.recordAudit(c, "backup.create", "backup", body.Format, nil)
+	a.recordAudit(c, "backup.create", "backup", format, nil)
+	if a.webhooks != nil && info != nil {
+		a.webhooks.EmitBackupCompleted(info.Filename, info.Format, info.Size)
+	}
 	c.JSON(http.StatusCreated, info)
 }
 
@@ -258,6 +269,9 @@ func (a *AdminHandler) RestoreBackup(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+	if a.webhooks != nil {
+		a.webhooks.Reload()
 	}
 	a.recordAudit(c, "backup.restore", "backup", filename, map[string]any{"counts": counts})
 	c.JSON(http.StatusOK, gin.H{"ok": true, "counts": counts})

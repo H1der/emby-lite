@@ -39,13 +39,14 @@ type Queue struct {
 	db       *database.DB
 	handlers map[string]HandlerFunc
 
-	mu       sync.Mutex
-	active   map[string]context.CancelFunc
-	subs     map[chan Event]struct{}
-	wakeCh   chan struct{}
-	stopCh   chan struct{}
-	wg       sync.WaitGroup
-	started  bool
+	mu             sync.Mutex
+	active         map[string]context.CancelFunc
+	subs           map[chan Event]struct{}
+	onTaskFinished func(t model.BackgroundTask)
+	wakeCh         chan struct{}
+	stopCh         chan struct{}
+	wg             sync.WaitGroup
+	started        bool
 }
 
 func NewQueue(db *database.DB) *Queue {
@@ -63,6 +64,13 @@ func (q *Queue) Register(taskType string, fn HandlerFunc) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.handlers[taskType] = fn
+}
+
+// SetOnTaskFinished registers a hook called when a task completes or fails.
+func (q *Queue) SetOnTaskFinished(fn func(t model.BackgroundTask)) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.onTaskFinished = fn
 }
 
 // Start recovers interrupted tasks from previous runs and launches worker goroutines.
@@ -337,4 +345,12 @@ func (q *Queue) finishTask(t *model.BackgroundTask, status string, runErr error)
 		"finished_at": now,
 	}).Error
 	q.broadcast(Event{EventType: status, Task: *t})
+	if status == StatusCompleted || status == StatusFailed {
+		q.mu.Lock()
+		fn := q.onTaskFinished
+		q.mu.Unlock()
+		if fn != nil {
+			fn(*t)
+		}
+	}
 }

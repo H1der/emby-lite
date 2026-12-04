@@ -401,6 +401,22 @@ type AuditLog struct {
 	CreatedAt  time.Time `gorm:"index" json:"created_at"`
 }
 
+// NotificationWebhook stores an Emby-compatible outbound webhook notification rule.
+type NotificationWebhook struct {
+	ID             string    `gorm:"primaryKey;size:64" json:"id"`
+	Name           string    `gorm:"size:128;not null" json:"name"`
+	URL            string    `gorm:"type:text;not null" json:"url"`
+	ContentType    string    `gorm:"size:64;default:multipart/form-data;not null" json:"content_type"` // multipart/form-data | application/json
+	Enabled        bool      `gorm:"not null" json:"enabled"`
+	EventsJSON     string    `gorm:"type:text;not null" json:"-"`
+	GroupBySeries  bool      `gorm:"not null" json:"group_by_series"`
+	UserIDsJSON    string    `gorm:"type:text;not null" json:"-"`
+	LibraryIDsJSON string    `gorm:"type:text;not null" json:"-"`
+	DeviceIDsJSON  string    `gorm:"type:text;not null" json:"-"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
 // AllModels returns all GORM entity models in migration order.
 func AllModels() []any {
 	return []any{
@@ -437,5 +453,6 @@ func AllModels() []any {
 		&ProviderCache{},
 		&Setting{},
 		&AuditLog{},
+		&NotificationWebhook{},
 	}
 }

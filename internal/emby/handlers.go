@@ -31,6 +31,7 @@ import (
 	"emby-lite/internal/scheduler"
 	"emby-lite/internal/scraper"
 	"emby-lite/internal/task"
+	"emby-lite/internal/webhook"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -50,6 +51,7 @@ type Handler struct {
 	monitor   *monitor.LibraryMonitor
 	scheduler *scheduler.Scheduler
 	tasks     *task.Queue
+	webhooks  *webhook.Dispatcher
 
 	cacheFlightMu sync.Mutex
 	cacheFlights  map[string]*jsonFlightCall
@@ -78,6 +80,32 @@ func (h *Handler) SetAutomation(mon *monitor.LibraryMonitor, sched *scheduler.Sc
 	h.monitor = mon
 	h.scheduler = sched
 	h.tasks = tasks
+}
+
+// SetWebhooks injects the outbound webhook dispatcher.
+func (h *Handler) SetWebhooks(disp *webhook.Dispatcher) {
+	h.webhooks = disp
+}
+
+func webhookSessionFromClientMeta(meta auth.ClientMeta) webhook.SessionInput {
+	return webhook.SessionInput{
+		RemoteAddr: meta.RemoteAddr,
+		Client:     meta.Client,
+		DeviceName: meta.Device,
+		DeviceID:   meta.DeviceID,
+		Version:    meta.Version,
+	}
+}
+
+func webhookSessionFromPrincipal(c *gin.Context, p *auth.Principal) webhook.SessionInput {
+	if p == nil {
+		return webhook.SessionInput{RemoteAddr: c.ClientIP()}
+	}
+	sess := webhookSessionFromClientMeta(p.Client)
+	if sess.RemoteAddr == "" {
+		sess.RemoteAddr = c.ClientIP()
+	}
+	return sess
 }
 
 func (h *Handler) embyMetadataDir() string {
@@ -260,8 +288,27 @@ func (h *Handler) AuthenticateByName(c *gin.Context) {
 		pw = queryCI(c, "Pw")
 	}
 	meta := auth.ExtractClientMeta(c.Request)
+	if meta.RemoteAddr == "" {
+		meta.RemoteAddr = c.ClientIP()
+	}
 	user, token, err := h.auth.AuthenticateByName(c.Request.Context(), body.Username, pw, meta)
 	if err != nil {
+		if h.webhooks != nil {
+			var knownUser *model.User
+			if uname := strings.TrimSpace(body.Username); uname != "" {
+				var u model.User
+				if h.db.Read().Where("LOWER(username) = ?", strings.ToLower(uname)).First(&u).Error == nil {
+					knownUser = &u
+				}
+			}
+			sess := webhookSessionFromClientMeta(meta)
+			switch {
+			case errors.Is(err, auth.ErrRateLimited), errors.Is(err, auth.ErrUserDisabled):
+				h.webhooks.EmitUserAuth(webhook.EventUserLockedOut, body.Username, knownUser, sess, err.Error())
+			default:
+				h.webhooks.EmitUserAuth(webhook.EventUserAuthFailed, body.Username, knownUser, sess, err.Error())
+			}
+		}
 		switch {
 		case errors.Is(err, auth.ErrRateLimited):
 			jsonErr(c, http.StatusTooManyRequests, err.Error())
@@ -271,6 +318,10 @@ func (h *Handler) AuthenticateByName(c *gin.Context) {
 			jsonErr(c, http.StatusUnauthorized, "invalid username or password")
 		}
 		return
+	}
+
+	if h.webhooks != nil {
+		h.webhooks.EmitUserAuth(webhook.EventUserAuthenticated, user.Username, user, webhookSessionFromClientMeta(meta), "")
 	}
 
 	policy := h.auth.ResolvePolicy(user)
@@ -2995,6 +3046,7 @@ type playbackEventBody struct {
 	PositionTicks *flexInt64 `json:"PositionTicks"`
 	RunTimeTicks  *flexInt64 `json:"RunTimeTicks"`
 	IsPaused      bool       `json:"IsPaused"`
+	EventName     string     `json:"EventName"`
 }
 
 func (h *Handler) ReportPlaying(c *gin.Context) {
@@ -3049,6 +3101,24 @@ func (h *Handler) handlePlaybackEvent(c *gin.Context, kind string) {
 		pos = int64(*body.PositionTicks)
 	}
 
+	// Capture previous lease pause state before updating so progress heartbeats can
+	// accurately detect pause / unpause transitions.
+	var prevPaused bool
+	var hadLease bool
+	if kind == "progress" && h.webhooks != nil {
+		var prevLease model.PlaybackLease
+		q := h.db.Read().Where("user_id = ? AND item_id = ?", p.User.ID, body.ItemID)
+		if body.PlaySessionID != "" {
+			q = q.Where("play_session_id = ?", body.PlaySessionID)
+		} else if p.Client.DeviceID != "" {
+			q = q.Where("device_id = ?", p.Client.DeviceID)
+		}
+		if q.Order("updated_at DESC").First(&prevLease).Error == nil {
+			prevPaused = prevLease.IsPaused
+			hadLease = true
+		}
+	}
+
 	if kind == "stop" {
 		h.auth.ReleaseLease(p.User.ID, body.PlaySessionID, p.Client.DeviceID, body.ItemID)
 	} else if body.PositionTicks == nil || int64(*body.PositionTicks) >= 0 {
@@ -3066,17 +3136,26 @@ func (h *Handler) handlePlaybackEvent(c *gin.Context, kind string) {
 	}
 	now := time.Now().UTC()
 	shouldPersist := false
+	playedToCompletion := false
+	var loadedItem *model.Item
+	getItem := func() *model.Item {
+		if loadedItem == nil {
+			loadedItem = h.getItemByID(body.ItemID)
+		}
+		return loadedItem
+	}
 
 	if hasPos && pos > 0 {
 		var runtime int64
 		if body.RunTimeTicks != nil && int64(*body.RunTimeTicks) > 0 {
 			runtime = int64(*body.RunTimeTicks)
-		} else if item := h.getItemByID(body.ItemID); item != nil {
+		} else if item := getItem(); item != nil {
 			runtime = item.RuntimeTicks
 		}
 		decision := classifyPlaybackPosition(pos, runtime, h.resumeThresholds())
 		switch decision {
 		case playbackDecisionCompleted:
+			playedToCompletion = true
 			ud.Played = true
 			ud.PositionTicks = 0
 			if ud.PlayCount == 0 {
@@ -3114,6 +3193,34 @@ func (h *Handler) handlePlaybackEvent(c *gin.Context, kind string) {
 	if shouldPersist {
 		_ = h.db.Gorm.Save(&ud).Error
 		h.bumpUserDataRev(c.Request.Context(), p.User.ID)
+	}
+
+	if h.webhooks != nil {
+		var whEvent string
+		switch kind {
+		case "start":
+			whEvent = webhook.EventPlaybackStart
+		case "stop":
+			whEvent = webhook.EventPlaybackStop
+		case "progress":
+			evName := strings.ToLower(strings.TrimSpace(body.EventName))
+			switch {
+			case evName == "pause" || (hadLease && !prevPaused && body.IsPaused):
+				whEvent = webhook.EventPlaybackPause
+			case evName == "unpause" || (hadLease && prevPaused && !body.IsPaused):
+				whEvent = webhook.EventPlaybackUnpause
+			}
+		}
+		if whEvent != "" {
+			if item := getItem(); item != nil {
+				h.webhooks.EmitPlayback(whEvent, p.User, item, webhookSessionFromPrincipal(c, p), webhook.PlaybackInput{
+					PlaySessionID:      body.PlaySessionID,
+					MediaSourceID:      body.MediaSourceID,
+					PositionTicks:      pos,
+					PlayedToCompletion: playedToCompletion,
+				})
+			}
+		}
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -3156,6 +3263,8 @@ func (h *Handler) UpdateUserData(c *gin.Context) {
 		return
 	}
 	ud := h.loadOrInitUserData(p.User.ID, itemID)
+	prevPlayed := ud.Played
+	prevFav := ud.IsFavorite
 	if body.PlaybackPositionTicks != nil {
 		if *body.PlaybackPositionTicks < 0 {
 			jsonErr(c, http.StatusBadRequest, "negative position is not allowed")
@@ -3183,6 +3292,21 @@ func (h *Handler) UpdateUserData(c *gin.Context) {
 	ud.UpdatedAt = now
 	_ = h.db.Gorm.Save(ud).Error
 	h.bumpUserDataRev(c.Request.Context(), p.User.ID)
+	if h.webhooks != nil {
+		playedChanged := body.Played != nil && *body.Played != prevPlayed
+		favChanged := body.IsFavorite != nil && *body.IsFavorite != prevFav
+		if playedChanged || favChanged {
+			if item := h.getItemByID(itemID); item != nil {
+				sess := webhookSessionFromPrincipal(c, p)
+				if playedChanged {
+					h.webhooks.EmitPlayedStatus(ud.Played, p.User, item, ud, sess)
+				}
+				if favChanged {
+					h.webhooks.EmitFavorite(ud.IsFavorite, p.User, item, ud, sess)
+				}
+			}
+		}
+	}
 	c.JSON(http.StatusOK, userDataResponse(itemID, ud))
 }
 
@@ -3194,6 +3318,7 @@ func (h *Handler) SetPlayed(played bool) gin.HandlerFunc {
 		}
 		itemID := c.Param("itemId")
 		ud := h.loadOrInitUserData(p.User.ID, itemID)
+		prevPlayed := ud.Played
 		ud.Played = played
 		if played {
 			ud.PositionTicks = 0
@@ -3206,6 +3331,11 @@ func (h *Handler) SetPlayed(played bool) gin.HandlerFunc {
 		ud.UpdatedAt = time.Now().UTC()
 		_ = h.db.Gorm.Save(ud).Error
 		h.bumpUserDataRev(c.Request.Context(), p.User.ID)
+		if h.webhooks != nil && prevPlayed != played {
+			if item := h.getItemByID(itemID); item != nil {
+				h.webhooks.EmitPlayedStatus(played, p.User, item, ud, webhookSessionFromPrincipal(c, p))
+			}
+		}
 		c.JSON(http.StatusOK, userDataResponse(itemID, ud))
 	}
 }
@@ -3218,10 +3348,16 @@ func (h *Handler) SetFavorite(fav bool) gin.HandlerFunc {
 		}
 		itemID := c.Param("itemId")
 		ud := h.loadOrInitUserData(p.User.ID, itemID)
+		prevFav := ud.IsFavorite
 		ud.IsFavorite = fav
 		ud.UpdatedAt = time.Now().UTC()
 		_ = h.db.Gorm.Save(ud).Error
 		h.bumpUserDataRev(c.Request.Context(), p.User.ID)
+		if h.webhooks != nil && prevFav != fav {
+			if item := h.getItemByID(itemID); item != nil {
+				h.webhooks.EmitFavorite(fav, p.User, item, ud, webhookSessionFromPrincipal(c, p))
+			}
+		}
 		c.JSON(http.StatusOK, userDataResponse(itemID, ud))
 	}
 }
