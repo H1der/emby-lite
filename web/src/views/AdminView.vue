@@ -411,6 +411,11 @@
       <AdminOpsPanel />
     </div>
 
+    <!-- Tab: STRM 302 -->
+    <div v-if="activeTab === 'strm302'">
+      <AdminStrm302Panel ref="strm302PanelRef" />
+    </div>
+
     <!-- Tab: Webhooks -->
     <div v-if="activeTab === 'webhooks'">
       <AdminWebhooksPanel ref="webhooksPanelRef" :libraries="libraries" />
@@ -708,12 +713,14 @@ import AdminAccessPanel from '../components/AdminAccessPanel.vue'
 import AdminFilesPanel from '../components/AdminFilesPanel.vue'
 import AdminOpsPanel from '../components/AdminOpsPanel.vue'
 import AdminWebhooksPanel from '../components/AdminWebhooksPanel.vue'
+import AdminStrm302Panel from '../components/AdminStrm302Panel.vue'
 import HomeScreenSettingsModal from '../components/HomeScreenSettingsModal.vue'
 
 const tabs = [
   { key: 'dashboard', label: '概览', icon: '📊' },
   { key: 'libraries', label: '媒体库', icon: '🎞️' },
   { key: 'virtual', label: '虚拟库与片头', icon: '✨' },
+  { key: 'strm302', label: 'STRM 302', icon: '🚀' },
   { key: 'scraper', label: 'TMDB 与刮削', icon: '🔎' },
   { key: 'tasks', label: '后台任务', icon: '⚡' },
   { key: 'users', label: '用户与权限', icon: '👥' },
@@ -738,6 +745,7 @@ const users = ref<any[]>([])
 const tasks = ref<any[]>([])
 const matchQueue = ref<any[]>([])
 const webhooksPanelRef = ref<InstanceType<typeof AdminWebhooksPanel> | null>(null)
+const strm302PanelRef = ref<InstanceType<typeof AdminStrm302Panel> | null>(null)
 const sseConnected = ref(false)
 let evtSource: EventSource | null = null
 
@@ -1100,6 +1108,9 @@ async function ensureTabLoaded(tabKey: string, force = false) {
       break
     case 'users':
       await loadUsersTab()
+      break
+    case 'strm302':
+      if (force) await strm302PanelRef.value?.loadConfig()
       break
     case 'webhooks':
       if (!libraries.value.length) await loadLibrariesTab()

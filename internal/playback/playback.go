@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"emby-lite/internal/config"
 	"emby-lite/internal/database"
 	"emby-lite/internal/model"
+	"emby-lite/internal/strm302"
 
 	"github.com/google/uuid"
 )
@@ -45,6 +47,7 @@ type Service struct {
 	auth      *auth.Service
 	cfg       *config.Config
 	resolvers []Resolver
+	strm302   *strm302.Manager
 }
 
 func NewService(db *database.DB, authSvc *auth.Service, cfg *config.Config, customResolvers ...Resolver) *Service {
@@ -56,6 +59,17 @@ func NewService(db *database.DB, authSvc *auth.Service, cfg *config.Config, cust
 		cfg:       cfg,
 		resolvers: resolvers,
 	}
+}
+
+// SetSTRM302 attaches the configurable STRM 302 resolution manager.
+func (s *Service) SetSTRM302(mgr *strm302.Manager) {
+	s.strm302 = mgr
+}
+
+// ShouldInterceptSTRM reports whether rawStrmURL matches an enabled STRM 302 rule
+// and must be routed through /Videos/:id/stream rather than exposed directly as Path.
+func (s *Service) ShouldInterceptSTRM(rawStrmURL string) bool {
+	return s != nil && s.strm302 != nil && s.strm302.ShouldInterceptURL(rawStrmURL)
 }
 
 // BuildMediaSources builds Emby-compatible MediaSources DTO list for an Item.
@@ -119,7 +133,7 @@ func (s *Service) BuildMediaSourcesBatch(r *http.Request, p *auth.Principal, ite
 			relURL += "&api_key=" + url.QueryEscape(p.Token)
 		}
 
-		pathVal, msProto, isRemote := resolveMediaSourceDisplayPath(&src)
+		pathVal, msProto, isRemote := s.resolveMediaSourceDisplayPath(&src)
 		streamProto := msProto
 
 		// Collect embedded + external subtitles.
@@ -257,12 +271,18 @@ func (s *Service) BuildMediaSourcesBatch(r *http.Request, p *auth.Principal, ite
 	return result
 }
 
-func resolveMediaSourceDisplayPath(src *model.MediaSource) (pathVal, protocol string, isRemote bool) {
+func (s *Service) resolveMediaSourceDisplayPath(src *model.MediaSource) (pathVal, protocol string, isRemote bool) {
 	if src == nil {
 		return "", "File", false
 	}
 	if src.SourceType == "strm" {
 		target := strings.TrimSpace(src.StrmURL)
+		// When matched by an enabled STRM 302 rule, hide the internal upstream URL
+		// and present Protocol="File" so all Emby clients route through DirectStreamUrl
+		// (/Videos/:id/stream) instead of attempting to connect to internal Path directly.
+		if target != "" && s.ShouldInterceptSTRM(target) {
+			return src.Path, "File", false
+		}
 		if target != "" {
 			lower := strings.ToLower(target)
 			if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
@@ -787,11 +807,39 @@ func (s *Service) Stream(w http.ResponseWriter, r *http.Request, p *auth.Princip
 	// STRM / remote redirect branch.
 	if src.SourceType == "strm" {
 		target := strings.TrimSpace(src.StrmURL)
+		if s.strm302 != nil && s.strm302.ReadDiskOnPlay() && src.Path != "" && s.isAllowedPath(src.Path) {
+			if fresh := readSTRMTargetFromDisk(src.Path); fresh != "" && fresh != target {
+				target = fresh
+				src.StrmURL = fresh
+				_ = s.db.Gorm.Model(&model.MediaSource{}).Where("id = ?", src.ID).Update("strm_url", fresh).Error
+			}
+		}
 		// Support local-path STRM (e.g. cross-disk local STRM referencing an absolute file path).
 		if !strings.HasPrefix(strings.ToLower(target), "http://") && !strings.HasPrefix(strings.ToLower(target), "https://") {
 			if target != "" && s.isAllowedPath(target) {
 				s.serveLocalFile(w, r, target, asDownload)
 				return
+			}
+		}
+		if s.strm302 != nil && target != "" {
+			res, err := s.strm302.Resolve(r.Context(), r, target)
+			if err != nil {
+				writeErr(w, http.StatusBadGateway, "failed to resolve strm source: "+err.Error())
+				return
+			}
+			if res != nil {
+				switch res.Action {
+				case strm302.ActionRedirect:
+					w.Header().Set("Location", res.TargetURL)
+					w.Header().Set("Cache-Control", "no-store")
+					w.WriteHeader(http.StatusFound)
+					return
+				case strm302.ActionProxy:
+					if pErr := strm302.ProxyStream(w, r, res.TargetURL, res.ForwardUA, asDownload, filepath.Base(src.Path)); pErr != nil {
+						writeErr(w, http.StatusBadGateway, "failed to proxy strm source: "+pErr.Error())
+					}
+					return
+				}
 			}
 		}
 		for _, res := range s.resolvers {
@@ -959,6 +1007,25 @@ func fallbackVersionLabel(src *model.MediaSource) string {
 	if src.Path != "" {
 		base := filepath.Base(src.Path)
 		return strings.TrimSuffix(base, filepath.Ext(base))
+	}
+	return ""
+}
+
+func readSTRMTargetFromDisk(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 64<<10))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(line, "\xef\xbb\xbf"))
+		if line != "" && !strings.HasPrefix(line, "#") {
+			return line
+		}
 	}
 	return ""
 }

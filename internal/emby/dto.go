@@ -1415,7 +1415,9 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 					if mask.Path {
 						pVal := lr.Path
 						if lr.SourceType == "strm" && strings.TrimSpace(lr.StrmURL) != "" {
-							pVal = strings.TrimSpace(lr.StrmURL)
+							if h.playback == nil || !h.playback.ShouldInterceptSTRM(lr.StrmURL) {
+								pVal = strings.TrimSpace(lr.StrmURL)
+							}
 						}
 						if strings.TrimSpace(pVal) != "" {
 							m["Path"] = pVal

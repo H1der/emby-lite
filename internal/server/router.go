@@ -28,6 +28,7 @@ import (
 	"emby-lite/internal/scanner"
 	"emby-lite/internal/scheduler"
 	"emby-lite/internal/scraper"
+	"emby-lite/internal/strm302"
 	"emby-lite/internal/task"
 	"emby-lite/internal/webhook"
 	"emby-lite/web"
@@ -51,6 +52,7 @@ type Server struct {
 	Monitor   *monitor.LibraryMonitor
 	Scheduler *scheduler.Scheduler
 	Webhooks  *webhook.Dispatcher
+	STRM302   *strm302.Manager
 }
 
 func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
@@ -81,6 +83,19 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	scanSvc.CleanupInvalidFolders()
 	scanSvc.EnsureLibraryRootFolders()
 	pbSvc := playback.NewService(db, authSvc, cfg)
+	strmMgr := strm302.NewManager(db, cacheStore)
+	pbSvc.SetSTRM302(strmMgr)
+	scanSvc.SetSTRMProbeResolver(func(ctx context.Context, src *model.MediaSource) (string, string, error) {
+		const probeUA = "Emby-Lite-Probe/1.0"
+		res, err := strmMgr.ResolveForProbe(ctx, src.StrmURL, probeUA)
+		if err != nil {
+			return "", probeUA, err
+		}
+		if res != nil && res.TargetURL != "" {
+			return res.TargetURL, probeUA, nil
+		}
+		return src.StrmURL, probeUA, nil
+	}, strmMgr.ProbeConcurrency)
 	scraperSvc := scraper.NewService(db)
 	fileMgr := files.NewManager(db, cfg)
 	backupSvc := backup.NewService(db, cfg.Storage.BackupDir)
@@ -313,6 +328,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	adminHandler.SetAutomation(libMonitor, libScheduler)
 	adminHandler.SetCoverService(coverSvc)
 	adminHandler.SetWebhooks(webhookDisp)
+	adminHandler.SetSTRM302(strmMgr)
 
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -425,6 +441,11 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		adminAPI.DELETE("/webhooks/:id", adminHandler.DeleteWebhook)
 		adminAPI.POST("/webhooks/test", adminHandler.TestWebhook)
 		adminAPI.GET("/webhooks/samples", adminHandler.WebhookSamples)
+
+		adminAPI.GET("/strm302/config", adminHandler.GetSTRM302Config)
+		adminAPI.PUT("/strm302/config", adminHandler.UpdateSTRM302Config)
+		adminAPI.POST("/strm302/test", adminHandler.TestSTRM302)
+		adminAPI.DELETE("/strm302/cache", adminHandler.ClearSTRM302Cache)
 	}
 
 	// Restricted Admin File Manager (/api/files/*)
@@ -459,6 +480,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		Monitor:   libMonitor,
 		Scheduler: libScheduler,
 		Webhooks:  webhookDisp,
+		STRM302:   strmMgr,
 	}
 }
 

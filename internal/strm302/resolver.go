@@ -1,0 +1,459 @@
+package strm302
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"emby-lite/internal/cache"
+	"emby-lite/internal/database"
+)
+
+const (
+	cacheKeyPrefix = "strm302:v1:"
+	minCacheTTL    = 15 * time.Second
+	expiryMargin   = 30 * time.Second
+)
+
+// Action defines how playback should handle a resolved STRM source.
+type Action string
+
+const (
+	ActionNotMatched Action = "not_matched"
+	ActionRedirect   Action = "redirect"
+	ActionProxy      Action = "proxy"
+)
+
+// Resolution is the outcome of running the STRM 302 pipeline on a URL.
+type Resolution struct {
+	Action       Action     `json:"action"`
+	TargetURL    string     `json:"target_url,omitempty"`
+	RuleID       string     `json:"rule_id,omitempty"`
+	RuleName     string     `json:"rule_name,omitempty"`
+	RewrittenURL string     `json:"rewritten_url,omitempty"`
+	Cached       bool       `json:"cached"`
+	TTLSeconds   int        `json:"ttl_seconds,omitempty"`
+	ForwardUA    bool       `json:"forward_user_agent"`
+	Hops         []HopTrace `json:"hops,omitempty"`
+	DurationMs   int64      `json:"duration_ms"`
+}
+
+type cachedEntry struct {
+	Action     Action `json:"action"`
+	TargetURL  string `json:"target_url"`
+	RuleID     string `json:"rule_id"`
+	RuleName   string `json:"rule_name"`
+	ForwardUA  bool   `json:"forward_ua"`
+	ExpiresAt  int64  `json:"expires_at"`
+}
+
+type flightCall struct {
+	wg  sync.WaitGroup
+	res *Resolution
+	err error
+}
+
+// Manager orchestrates STRM 302 rule matching, caching, singleflight deduplication,
+// upstream resolution, and live admin configuration updates.
+type Manager struct {
+	db    *database.DB
+	cache cache.Store
+
+	mu       sync.RWMutex
+	cfg      Config
+	compiled []compiledRule
+
+	flightMu sync.Mutex
+	flights  map[string]*flightCall
+}
+
+// NewManager creates a STRM 302 manager and loads persisted config from settings.
+func NewManager(db *database.DB, cacheStore cache.Store) *Manager {
+	m := &Manager{
+		db:      db,
+		cache:   cacheStore,
+		cfg:     DefaultConfig(),
+		flights: make(map[string]*flightCall),
+	}
+	m.Reload()
+	return m
+}
+
+func (m *Manager) secret() string {
+	if m.db == nil {
+		return "default-secret"
+	}
+	return m.db.GetSetting("image_secret", "default-secret")
+}
+
+// Reload refreshes the in-memory compiled rules from the settings table.
+func (m *Manager) Reload() {
+	if m.db == nil {
+		return
+	}
+	raw := m.db.GetSetting(settingConfigKey, "")
+	cfg, err := unmarshalConfig(raw)
+	if err != nil {
+		cfg = DefaultConfig()
+	}
+	compiled, err := compileRules(cfg, m.secret())
+	if err != nil {
+		compiled = nil
+	}
+	m.mu.Lock()
+	m.cfg = cfg
+	m.compiled = compiled
+	m.mu.Unlock()
+}
+
+// GetPublicConfig returns the sanitized admin configuration.
+func (m *Manager) GetPublicConfig() PublicConfig {
+	m.mu.RLock()
+	cfg := m.cfg
+	m.mu.RUnlock()
+	return toPublicConfig(cfg)
+}
+
+// SavePublicConfig validates, encrypts secrets, persists config, reloads rules,
+// invalidates 302 cache entries, and bumps the library DTO revision.
+func (m *Manager) SavePublicConfig(ctx context.Context, in PublicConfig) (PublicConfig, error) {
+	m.mu.RLock()
+	existing := m.cfg
+	m.mu.RUnlock()
+
+	secret := m.secret()
+	nextCfg, err := mergePublicConfig(in, existing, secret)
+	if err != nil {
+		return PublicConfig{}, err
+	}
+	compiled, err := compileRules(nextCfg, secret)
+	if err != nil {
+		return PublicConfig{}, err
+	}
+	encoded, err := marshalConfig(nextCfg)
+	if err != nil {
+		return PublicConfig{}, err
+	}
+	if m.db != nil {
+		if err := m.db.SetSetting(settingConfigKey, encoded, true); err != nil {
+			return PublicConfig{}, err
+		}
+		m.db.BumpLibraryRevision()
+	}
+
+	m.mu.Lock()
+	m.cfg = nextCfg
+	m.compiled = compiled
+	m.mu.Unlock()
+
+	_ = m.ClearCache(ctx)
+	return toPublicConfig(nextCfg), nil
+}
+
+// ClearCache removes all cached STRM 302 resolution results.
+func (m *Manager) ClearCache(ctx context.Context) error {
+	if m.cache == nil {
+		return nil
+	}
+	return m.cache.DeletePrefix(ctx, cacheKeyPrefix)
+}
+
+// ReadDiskOnPlay reports whether playback should re-read .strm files from disk.
+func (m *Manager) ReadDiskOnPlay() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cfg.Enabled && m.cfg.ReadDiskOnPlay
+}
+
+// ProbeConcurrency returns the configured max concurrency for remote STRM probing.
+func (m *Manager) ProbeConcurrency() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.cfg.ProbeConcurrency <= 0 {
+		return defaultProbeConcurrency
+	}
+	return m.cfg.ProbeConcurrency
+}
+
+// ShouldInterceptURL reports whether rawURL matches an enabled STRM 302 rule.
+// Performs zero network I/O and is safe to call on hot DTO / PlaybackInfo paths.
+func (m *Manager) ShouldInterceptURL(rawURL string) bool {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if !m.cfg.Enabled {
+		return false
+	}
+	for i := range m.compiled {
+		if matchCompiledRule(&m.compiled[i], rawURL) {
+			return true
+		}
+	}
+	return false
+}
+
+// Resolve runs the STRM 302 pipeline for an incoming playback/download request.
+func (m *Manager) Resolve(ctx context.Context, r *http.Request, rawURL string) (*Resolution, error) {
+	ua := ""
+	ip := ""
+	if r != nil {
+		ua = r.UserAgent()
+		ip = ClientIP(r)
+	}
+	return m.resolveInternal(ctx, rawURL, ua, ip, false)
+}
+
+// ResolveForProbe runs the STRM 302 pipeline for background media probing using a fixed UA.
+func (m *Manager) ResolveForProbe(ctx context.Context, rawURL, userAgent string) (*Resolution, error) {
+	return m.resolveInternal(ctx, rawURL, userAgent, "", false)
+}
+
+// TestResolve executes the pipeline for admin diagnostics (optionally bypassing cache).
+func (m *Manager) TestResolve(ctx context.Context, rawURL, userAgent, clientIP string, bypassCache bool) (*Resolution, error) {
+	return m.resolveInternal(ctx, rawURL, userAgent, clientIP, bypassCache)
+}
+
+func (m *Manager) resolveInternal(ctx context.Context, rawURL, userAgent, clientIP string, bypassCache bool) (*Resolution, error) {
+	started := time.Now()
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return &Resolution{Action: ActionNotMatched}, errors.New("empty strm url")
+	}
+
+	m.mu.RLock()
+	enabled := m.cfg.Enabled
+	defaultTTL := m.cfg.DefaultTTLSeconds
+	var matched *compiledRule
+	if enabled {
+		for i := range m.compiled {
+			if matchCompiledRule(&m.compiled[i], rawURL) {
+				cp := m.compiled[i]
+				matched = &cp
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+
+	if !enabled || matched == nil {
+		return &Resolution{
+			Action:     ActionNotMatched,
+			DurationMs: time.Since(started).Milliseconds(),
+		}, nil
+	}
+
+	cacheTTL := computeBaseTTL(matched.rule.CacheTTLSeconds, defaultTTL)
+	cacheKey := buildCacheKey(matched.rule.ID, rawURL, userAgent, matched.rule.ForwardUserAgent)
+
+	if !bypassCache && cacheTTL > 0 && m.cache != nil {
+		if cached, ok := m.getCached(ctx, cacheKey); ok {
+			cached.DurationMs = time.Since(started).Milliseconds()
+			return cached, nil
+		}
+	}
+
+	// Singleflight deduplication per cacheKey so burst Range requests only hit upstream once.
+	if !bypassCache {
+		m.flightMu.Lock()
+		if call, ok := m.flights[cacheKey]; ok {
+			m.flightMu.Unlock()
+			call.wg.Wait()
+			if call.err != nil {
+				return call.res, call.err
+			}
+			cp := *call.res
+			cp.DurationMs = time.Since(started).Milliseconds()
+			return &cp, nil
+		}
+		call := &flightCall{}
+		call.wg.Add(1)
+		m.flights[cacheKey] = call
+		m.flightMu.Unlock()
+
+		defer func() {
+			m.flightMu.Lock()
+			delete(m.flights, cacheKey)
+			m.flightMu.Unlock()
+			call.wg.Done()
+		}()
+
+		res, err := m.executeRule(ctx, matched, rawURL, userAgent, clientIP, cacheKey, cacheTTL, bypassCache)
+		if res != nil {
+			res.DurationMs = time.Since(started).Milliseconds()
+		}
+		call.res = res
+		call.err = err
+		return res, err
+	}
+
+	res, err := m.executeRule(ctx, matched, rawURL, userAgent, clientIP, cacheKey, cacheTTL, bypassCache)
+	if res != nil {
+		res.DurationMs = time.Since(started).Milliseconds()
+	}
+	return res, err
+}
+
+func (m *Manager) executeRule(
+	ctx context.Context,
+	cr *compiledRule,
+	rawURL, userAgent, clientIP, cacheKey string,
+	baseTTL time.Duration,
+	bypassCache bool,
+) (*Resolution, error) {
+	rewritten := applyRewrite(cr, rawURL)
+	normURL, err := NormalizeStrmURL(rewritten)
+	if err != nil {
+		return &Resolution{
+			RuleID:       cr.rule.ID,
+			RuleName:     cr.rule.Name,
+			RewrittenURL: rewritten,
+		}, err
+	}
+
+	var res *Resolution
+	switch cr.rule.Mode {
+	case ModeRewriteOnly:
+		res = &Resolution{
+			Action:       ActionRedirect,
+			TargetURL:    normURL,
+			RuleID:       cr.rule.ID,
+			RuleName:     cr.rule.Name,
+			RewrittenURL: normURL,
+			ForwardUA:    cr.rule.ForwardUserAgent,
+			Hops: []HopTrace{{
+				Hop:        1,
+				Method:     "REWRITE",
+				RequestURL: rawURL,
+				Location:   normURL,
+				Note:       "仅 URL 重写并直接 302",
+			}},
+		}
+	case ModeOpenListAPI:
+		res, err = resolveOpenListAPI(ctx, cr, normURL, userAgent, clientIP)
+	case ModeHTTPFollow:
+		res, err = resolveHTTPFollow(ctx, cr, normURL, userAgent, clientIP)
+	default:
+		return nil, errors.New("unsupported strm302 mode: " + cr.rule.Mode)
+	}
+	if err != nil {
+		return res, err
+	}
+
+	effectiveTTL := computeEffectiveTTL(baseTTL, res.TargetURL, time.Now())
+	res.TTLSeconds = int(effectiveTTL.Seconds())
+
+	if !bypassCache && effectiveTTL >= minCacheTTL && m.cache != nil && (res.Action == ActionRedirect || res.Action == ActionProxy) {
+		m.setCached(ctx, cacheKey, res, effectiveTTL)
+	}
+	return res, nil
+}
+
+func matchCompiledRule(cr *compiledRule, rawURL string) bool {
+	if !cr.rule.Enabled {
+		return false
+	}
+	if cr.rule.MatchType == MatchRegex {
+		return cr.matchRe != nil && cr.matchRe.MatchString(rawURL)
+	}
+	return strings.HasPrefix(rawURL, cr.rule.MatchPattern)
+}
+
+func applyRewrite(cr *compiledRule, rawURL string) string {
+	if cr.rule.RewriteFrom == "" {
+		return rawURL
+	}
+	if cr.rule.MatchType == MatchRegex && cr.rewriteRe != nil {
+		return cr.rewriteRe.ReplaceAllString(rawURL, cr.rule.RewriteTo)
+	}
+	if strings.HasPrefix(rawURL, cr.rule.RewriteFrom) {
+		return cr.rule.RewriteTo + strings.TrimPrefix(rawURL, cr.rule.RewriteFrom)
+	}
+	return strings.Replace(rawURL, cr.rule.RewriteFrom, cr.rule.RewriteTo, 1)
+}
+
+func computeBaseTTL(ruleTTL, globalDefault int) time.Duration {
+	if ruleTTL < 0 {
+		return 0
+	}
+	if ruleTTL > 0 {
+		return time.Duration(ruleTTL) * time.Second
+	}
+	if globalDefault <= 0 {
+		return time.Duration(defaultTTLSeconds) * time.Second
+	}
+	return time.Duration(globalDefault) * time.Second
+}
+
+func computeEffectiveTTL(baseTTL time.Duration, targetURL string, now time.Time) time.Duration {
+	if baseTTL <= 0 {
+		return 0
+	}
+	if exp, ok := ExtractURLExpiry(targetURL, now); ok {
+		rem := exp.Sub(now) - expiryMargin
+		if rem < minCacheTTL {
+			return 0
+		}
+		if rem < baseTTL {
+			return rem
+		}
+	}
+	return baseTTL
+}
+
+func buildCacheKey(ruleID, rawURL, userAgent string, forwardUA bool) string {
+	uaPart := ""
+	if forwardUA {
+		uaPart = strings.TrimSpace(userAgent)
+	}
+	sum := sha256.Sum256([]byte(rawURL + "\x00" + uaPart))
+	return cacheKeyPrefix + ruleID + ":" + hex.EncodeToString(sum[:12])
+}
+
+func (m *Manager) getCached(ctx context.Context, key string) (*Resolution, bool) {
+	raw, ok := m.cache.Get(ctx, key)
+	if !ok || len(raw) == 0 {
+		return nil, false
+	}
+	var entry cachedEntry
+	if err := json.Unmarshal(raw, &entry); err != nil || entry.TargetURL == "" {
+		return nil, false
+	}
+	rem := int(time.Until(time.Unix(entry.ExpiresAt, 0)).Seconds())
+	if rem <= 0 {
+		return nil, false
+	}
+	return &Resolution{
+		Action:     entry.Action,
+		TargetURL:  entry.TargetURL,
+		RuleID:     entry.RuleID,
+		RuleName:   entry.RuleName,
+		Cached:     true,
+		TTLSeconds: rem,
+		ForwardUA:  entry.ForwardUA,
+	}, true
+}
+
+func (m *Manager) setCached(ctx context.Context, key string, res *Resolution, ttl time.Duration) {
+	entry := cachedEntry{
+		Action:    res.Action,
+		TargetURL: res.TargetURL,
+		RuleID:    res.RuleID,
+		RuleName:  res.RuleName,
+		ForwardUA: res.ForwardUA,
+		ExpiresAt: time.Now().Add(ttl).Unix(),
+	}
+	b, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	_ = m.cache.Set(ctx, key, b, ttl)
+}

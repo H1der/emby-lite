@@ -20,6 +20,7 @@ type BoundedHTTPRangeReader struct {
 	ctx        context.Context
 	client     *http.Client
 	url        string
+	userAgent  string
 	size       int64
 	pos        int64
 	fetched    int64
@@ -29,13 +30,22 @@ type BoundedHTTPRangeReader struct {
 }
 
 func NewBoundedHTTPRangeReader(ctx context.Context, client *http.Client, targetURL string) (*BoundedHTTPRangeReader, error) {
+	return NewBoundedHTTPRangeReaderWithUA(ctx, client, targetURL, "")
+}
+
+func NewBoundedHTTPRangeReaderWithUA(ctx context.Context, client *http.Client, targetURL, userAgent string) (*BoundedHTTPRangeReader, error) {
 	if client == nil {
 		client = http.DefaultClient
+	}
+	ua := strings.TrimSpace(userAgent)
+	if ua == "" {
+		ua = "Emby-Lite/0.2"
 	}
 	r := &BoundedHTTPRangeReader{
 		ctx:       ctx,
 		client:    client,
 		url:       targetURL,
+		userAgent: ua,
 		maxBudget: defaultMaxTotalBudget,
 	}
 	// Fetch initial chunk via Range: bytes=0-<chunk-1> to simultaneously discover total size & buffer header.
@@ -105,7 +115,7 @@ func (r *BoundedHTTPRangeReader) fetchChunk(start int64) error {
 		return err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	req.Header.Set("User-Agent", "Emby-Lite/0.2")
+	req.Header.Set("User-Agent", r.userAgent)
 
 	resp, err := r.client.Do(req)
 	if err != nil {

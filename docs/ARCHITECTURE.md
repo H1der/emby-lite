@@ -13,7 +13,7 @@
 ### 1.1 核心边界
 
 - **播放定位**：仅做**本地文件 HTTP Range（206）直出**与 **`.strm` / 远程源 302 重定向**，不做服务端视频转码、转封装或 HLS 切片。主打 Infuse、VidHub、SenPlayer、Fileball、Yamby、AfuseKt、Emby 官方客户端等第三方播放器。
-- **媒体源边界**：聚焦本地挂载目录与 `.strm` 文件，不做下载器/PT 订阅整理，但预留**直连源加速 / 302 路由扩展点（Fast Path Hook）**。
+- **媒体源边界**：聚焦本地挂载目录与 `.strm` 文件，不做下载器/PT 订阅或网盘目录直挂；内置可配置的 **STRM 302 解析管线（`internal/strm302`）**，支持按有序规则对 `.strm` 内网/中间服务 URL 执行重写、有界 HTTP 302 跟随与 OpenList/AList API（`/api/fs/get`）直链解析。
 - **运行时形态**：Go 主程序保持 `CGO_ENABLED=0` 静态单二进制（内嵌前端，无 Node 依赖）；当外部依赖能带来更好性能或能力时允许引入（Docker 镜像内置 `ffmpeg` / `ffprobe`）：媒体探测优先走纯 Go 容器头快探，冷门容器由 `ffprobe` 兜底；无本地/在线元数据的影片对照 Jellyfin 实现 `ffmpeg` 容器内嵌封面提取与视频截帧（`thumbnail=n=24` + HDR 色调映射），缩放缓存由纯 Go 图片管线完成。
 - **部署弹性**：开箱即用的单容器 SQLite 起步，无缝升级到 PostgreSQL 与可选 Redis 热缓存。
 
@@ -59,7 +59,8 @@ emby-lite/
 │   ├── repository/                 # 数据访问层 + SQLite(FTS5) / PG(pg_trgm) 方言查询
 │   ├── auth/                       # 密码哈希、Emby 多形态 Token/APIKey 解析、权限范围、设备租约
 │   ├── emby/                       # Emby 协议层（DTO 组装、游标编解码、路由适配器、客户端兼容）
-│   ├── playback/                   # PlaybackInfo 协商、本地 Range 直出、STRM 302、Fast Path 接口、下载开关
+│   ├── playback/                   # PlaybackInfo 协商、本地 Range 直出、STRM 302 收口、Fast Path 接口、下载开关
+│   ├── strm302/                    # 可配置 STRM 302 解析管线（URL/路径重写、有界 HTTP 302 跟随、OpenList/AList API、CacheStore+singleflight 缓存、可选流式反代兜底）
 │   ├── scanner/                    # 增量扫描 v2（指纹、移动识别、命名解析、目录依赖、NFO/外挂字幕发现）
 │   ├── nativeprobe/                # 纯 Go 容器头解析（MP4/MKV/HDR/音轨/字幕 + STRM Range）+ ffprobe 兜底
 │   ├── scraper/                    # 元数据 Provider 接口、NFO 读写、TMDB 客户端、打分器、人工匹配、字段锁定
@@ -223,8 +224,11 @@ emby-lite/
    - 严格优先级：**手工锁定字段 > 本地 NFO / 本地图 > TMDB 刮削缓存 > 文件名解析**。
    - TMDB 原始 JSON 响应持久化写入 `provider_cache`，重刮不重复消耗配额；支持配置自定义 TMDB API Mirror / HTTP 代理。
    - 自动匹配打分器综合标题相似度（繁简折叠 + 中英文别名）、年份、集数/时长；高于阈值自动入库，低于阈值进入 `scrape_match_queue` 供管理员在后台并列对比海报与候选详情一键选定。
-4. **直连播放与 Fast Path 扩展点**：
-   - `playback.Resolver` 接口允许按规则（如域名匹配、STRM 前缀）挂载自定义 302 解析/缓存加速中间件，同时默认直返 STRM 原始 URL，不绑定任何特定第三方网盘服务。
+4. **直连播放与可配置 STRM 302 解析管线（`internal/strm302`）**：
+   - 仅当 `.strm` 命中已启用规则时由服务端发起上游解析（防任意内网 SSRF），未命中规则的 `.strm` 维持 `DirectResolver` 原 URL 302。
+   - **客户端收口**：命中规则的 `.strm` 在 `PlaybackInfo` 与 `ItemDTO` 轻源路径中隐藏上游内网地址（以 `Protocol="File"` + 本地 `.strm` 路径输出），强制 Infuse/VidHub/SenPlayer/Yamby 等客户端统一经 `/Videos/:id/stream`（及 `/original`、`/Download`）触发 302。
+   - **解析链路**：按序匹配前缀/正则规则，支持 URL 规范化（防中文未编码与双重编码）、URL 重写、有界 HTTP 302 跟随（`Range: bytes=0-0` + 跳出上游/私网到达公网 CDN 即停）与 OpenList/AList `POST /api/fs/get`（Token/密码 AES-GCM 加密存库只写不回显）；默认透传客户端 `User-Agent` 与 `X-Forwarded-For`；上游直接返回 `200/206` 时默认不中转，仅规则显式开启 `allow_proxy_fallback` 时流式反代兜底。
+   - **防风控缓存与探测联动**：复用 `CacheStore`（Redis/内存）+ `singleflight` 合并突发 Range 并发请求，Key 绑定 `rule_id + url + UA`（开启透传 UA 时），TTL 结合 URL 过期参数自动截断；异步 `ProbeLibrarySources(includeSTRM=true)` 按独立并发上限复用解析管线并传递一致 UA；播放期默认读库 `strm_url`，支持可选 `read_disk_on_play` 实时读盘回退；管理后台提供规则配置、清空缓存与在线逐跳测试解析（`/api/admin/strm302/*`）。
    - 实际取流前执行三层校验：库级可见性 → 账号/组播放权限 → 同时播放设备租约上限。
 5. **媒体库拼贴封面与图片管线**：
    - 纯 Go 按需缩放（Lanczos/CatmullRom）并落盘内容寻址缓存目录（可随时安全清空重建）。

@@ -61,13 +61,19 @@ type RemovedItemSnapshot struct {
 // LibraryChangeHook is invoked after a scan completes with newly added or removed items.
 type LibraryChangeHook func(libraryID string, addedItemIDs []string, removed []RemovedItemSnapshot)
 
+// STRMProbeResolveFunc resolves a STRM media source into a direct HTTP(S) target URL
+// and matching User-Agent prior to bounded Range probing.
+type STRMProbeResolveFunc func(ctx context.Context, src *model.MediaSource) (targetURL, userAgent string, err error)
+
 type Service struct {
-	db            *database.DB
-	prober        *nativeprobe.Prober
-	concurrency   int
-	mu            sync.Mutex
-	running       map[string]bool
-	libraryChange LibraryChangeHook
+	db                *database.DB
+	prober            *nativeprobe.Prober
+	concurrency       int
+	mu                sync.Mutex
+	running           map[string]bool
+	libraryChange     LibraryChangeHook
+	strmProbeResolver STRMProbeResolveFunc
+	strmProbeConc     func() int
 }
 
 func defaultScanConcurrency() int {
@@ -112,6 +118,15 @@ func (s *Service) Concurrency() int {
 
 func (s *Service) Prober() *nativeprobe.Prober {
 	return s.prober
+}
+
+// SetSTRMProbeResolver attaches an optional STRM 302 resolver and concurrency limiter
+// used only during explicit asynchronous ProbeLibrarySources(includeSTRM=true) runs.
+func (s *Service) SetSTRMProbeResolver(fn STRMProbeResolveFunc, concurrencyFn func() int) {
+	s.mu.Lock()
+	s.strmProbeResolver = fn
+	s.strmProbeConc = concurrencyFn
+	s.mu.Unlock()
 }
 
 // SetLibraryChangeHook registers a callback notified after scans add or remove media items.
@@ -277,6 +292,17 @@ func (s *Service) ProbeLibrarySources(ctx context.Context, libraryID string, inc
 		workers = total
 	}
 
+	strmLimit := 2
+	s.mu.Lock()
+	concFn := s.strmProbeConc
+	s.mu.Unlock()
+	if concFn != nil {
+		if v := concFn(); v > 0 {
+			strmLimit = v
+		}
+	}
+	strmSem := make(chan struct{}, strmLimit)
+
 	type probeOutcome struct {
 		src model.MediaSource
 		res *nativeprobe.Result
@@ -294,7 +320,18 @@ func (s *Service) ProbeLibrarySources(ctx context.Context, libraryID string, inc
 				if ctx.Err() != nil {
 					return
 				}
-				res := s.probeSourceOnly(ctx, &src)
+				var res *nativeprobe.Result
+				if src.SourceType == "strm" {
+					select {
+					case strmSem <- struct{}{}:
+						res = s.probeSourceOnly(ctx, &src)
+						<-strmSem
+					case <-ctx.Done():
+						return
+					}
+				} else {
+					res = s.probeSourceOnly(ctx, &src)
+				}
 				n := int(doneCount.Add(1))
 				if report != nil && (n == 1 || n%5 == 0 || n == total) {
 					report(n, total, fmt.Sprintf("%s正在探测 (%d/%d): %s", libPrefix, n, total, filepath.Base(src.Path)))
@@ -364,10 +401,26 @@ func (s *Service) probeSourceOnly(ctx context.Context, src *model.MediaSource) *
 	var res *nativeprobe.Result
 	var err error
 	if src.SourceType == "strm" {
-		if strings.HasPrefix(strings.ToLower(src.StrmURL), "http://") || strings.HasPrefix(strings.ToLower(src.StrmURL), "https://") {
-			res, err = s.prober.ProbeRemoteURL(ctx, src.StrmURL, src.Container)
-		} else if src.StrmURL != "" {
-			res, err = s.prober.ProbeLocal(ctx, src.StrmURL)
+		targetURL := strings.TrimSpace(src.StrmURL)
+		lower := strings.ToLower(targetURL)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			probeUA := ""
+			s.mu.Lock()
+			resolver := s.strmProbeResolver
+			s.mu.Unlock()
+			if resolver != nil {
+				resolvedURL, resolvedUA, rErr := resolver(ctx, src)
+				if rErr != nil {
+					return nil
+				}
+				if resolvedURL != "" {
+					targetURL = resolvedURL
+				}
+				probeUA = resolvedUA
+			}
+			res, err = s.prober.ProbeRemoteURLWithUA(ctx, targetURL, src.Container, probeUA)
+		} else if targetURL != "" {
+			res, err = s.prober.ProbeLocal(ctx, targetURL)
 		}
 	} else {
 		res, err = s.prober.ProbeLocal(ctx, src.Path)

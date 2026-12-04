@@ -82,7 +82,13 @@ func (p *Prober) ProbeLocalNativeOnly(_ context.Context, path string) (*Result, 
 
 // ProbeRemoteURL probes an HTTP/HTTPS STRM target using bounded Range requests (never downloads the whole file).
 func (p *Prober) ProbeRemoteURL(ctx context.Context, targetURL, extHint string) (*Result, error) {
-	rr, err := NewBoundedHTTPRangeReader(ctx, p.httpClient, targetURL)
+	return p.ProbeRemoteURLWithUA(ctx, targetURL, extHint, "")
+}
+
+// ProbeRemoteURLWithUA probes an HTTP/HTTPS STRM target using bounded Range requests
+// with a caller-specified User-Agent (matching UA-bound cloud-drive 302 direct links).
+func (p *Prober) ProbeRemoteURLWithUA(ctx context.Context, targetURL, extHint, userAgent string) (*Result, error) {
+	rr, err := NewBoundedHTTPRangeReaderWithUA(ctx, p.httpClient, targetURL, userAgent)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +96,7 @@ func (p *Prober) ProbeRemoteURL(ctx context.Context, targetURL, extHint string) 
 		return res, nil
 	}
 	if p.ffprobeBin != "" {
-		return p.probeWithFFprobe(ctx, targetURL)
+		return p.probeWithFFprobeUA(ctx, targetURL, userAgent)
 	}
 	return nil, errors.New("remote container could not be parsed via nativeprobe")
 }
@@ -120,16 +126,26 @@ func probeReadSeeker(rs io.ReadSeeker, size int64, extHint string) (*Result, err
 }
 
 func (p *Prober) probeWithFFprobe(ctx context.Context, target string) (*Result, error) {
+	return p.probeWithFFprobeUA(ctx, target, "")
+}
+
+func (p *Prober) probeWithFFprobeUA(ctx context.Context, target, userAgent string) (*Result, error) {
 	runCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, p.ffprobeBin,
+	args := []string{
 		"-v", "quiet",
 		"-print_format", "json",
 		"-show_format",
 		"-show_streams",
-		target,
-	)
+	}
+	lower := strings.ToLower(strings.TrimSpace(target))
+	if ua := strings.TrimSpace(userAgent); ua != "" && (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) {
+		args = append(args, "-user_agent", ua)
+	}
+	args = append(args, target)
+
+	cmd := exec.CommandContext(runCtx, p.ffprobeBin, args...)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err

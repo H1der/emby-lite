@@ -25,6 +25,7 @@ import (
 	"emby-lite/internal/scanner"
 	"emby-lite/internal/scheduler"
 	"emby-lite/internal/scraper"
+	"emby-lite/internal/strm302"
 	"emby-lite/internal/task"
 	"emby-lite/internal/webhook"
 
@@ -50,6 +51,7 @@ type AdminHandler struct {
 	scheduler *scheduler.Scheduler
 	covers    *cover.Service
 	webhooks  *webhook.Dispatcher
+	strm302   *strm302.Manager
 }
 
 func NewAdminHandler(
@@ -97,6 +99,10 @@ func (a *AdminHandler) SetWebhooks(disp *webhook.Dispatcher) {
 	a.webhooks = disp
 }
 
+func (a *AdminHandler) SetSTRM302(mgr *strm302.Manager) {
+	a.strm302 = mgr
+}
+
 func (a *AdminHandler) RequireAdmin() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		p, err := a.auth.AuthenticateRequest(c.Request)
@@ -122,7 +128,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.32",
+		"version":     "0.3.33",
 	})
 }
 
