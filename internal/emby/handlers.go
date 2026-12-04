@@ -1329,6 +1329,9 @@ func (h *Handler) GetResume(c *gin.Context) {
 	if uidScope != "" && !h.checkUserScope(c, p, uidScope) {
 		return
 	}
+	// Continue Watching is per-user state; API-key callers must still resolve the
+	// scoped user or every resume entry disappears for them.
+	p = h.principalWithScopedUser(p, uidScope)
 	if p == nil || p.User == nil {
 		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
@@ -1495,6 +1498,9 @@ func (h *Handler) GetNextUp(c *gin.Context) {
 	if uidScope != "" && !h.checkUserScope(c, p, uidScope) {
 		return
 	}
+	// Next Up is per-user state; resolve the scoped user for API-key principals
+	// the same way GetResume does, otherwise integrations see an empty rail.
+	p = h.principalWithScopedUser(p, uidScope)
 	if p == nil || p.User == nil {
 		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
@@ -3524,6 +3530,46 @@ func (h *Handler) SplitVersionsCompat(c *gin.Context) {
 }
 
 // --- Helpers ---
+
+// principalWithScopedUser returns a principal carrying the user identified by
+// the request scope, so per-user endpoints behave identically for API-key and
+// token callers.
+//
+// API-key principals have no user of their own. Endpoints such as Continue
+// Watching, Next Up and Favorites are nevertheless scoped to an explicit
+// :userId path segment or UserId query parameter, and MoviePilot-style
+// integrations authenticate with an API key only. Without this, those endpoints
+// returned an empty result for every API-key caller even though the scoped
+// user's state existed.
+func (h *Handler) principalWithScopedUser(p *auth.Principal, scopedUserID string) *auth.Principal {
+	scopedUserID = strings.TrimSpace(scopedUserID)
+	if p == nil || p.User != nil || scopedUserID == "" {
+		return p
+	}
+	u := h.userByID(scopedUserID)
+	if u == nil {
+		return p
+	}
+	return &auth.Principal{IsAPIKey: p.IsAPIKey, User: u, Policy: h.auth.ResolvePolicy(u)}
+}
+
+// userByID loads a user record by identifier, returning nil when absent.
+//
+// API-key authenticated requests carry no user of their own, but several
+// per-user endpoints are scoped by an explicit userId in the path or query. This
+// resolves that scoped user so user-state queries (e.g. Continue Watching) run
+// against the requested user instead of short-circuiting to an empty result.
+func (h *Handler) userByID(userID string) *model.User {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil
+	}
+	var u model.User
+	if err := h.db.Gorm.Where("id = ?", userID).First(&u).Error; err != nil {
+		return nil
+	}
+	return &u
+}
 
 func (h *Handler) checkUserScope(c *gin.Context, p *auth.Principal, targetUserID string) bool {
 	if targetUserID == "" || p == nil || p.IsAPIKey || (p.User != nil && p.User.IsAdmin) {

@@ -101,6 +101,7 @@ func (h *Handler) GetSectionItems(c *gin.Context) {
 		}
 		c.JSON(http.StatusOK, gin.H{"Items": all, "TotalRecordCount": total, "StartIndex": startIndex})
 	case "favorites":
+		p = h.principalWithScopedUser(p, c.Param("userId"))
 		visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
 		if p == nil || p.User == nil || len(visibleIDs) == 0 {
 			c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
