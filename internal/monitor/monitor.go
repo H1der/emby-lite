@@ -46,9 +46,10 @@ type Status struct {
 //   - Coalesces burst events via FileRefresher with configurable LibraryMonitorDelay
 //   - Also serves as the unified entrypoint for external webhook notifications (/Library/Media/Updated)
 type LibraryMonitor struct {
-	db           *database.DB
-	defaultDelay time.Duration
-	onFlush      FlushFunc
+	db            *database.DB
+	defaultDelay  time.Duration
+	onFlush       FlushFunc
+	onStrmChanged func(path string)
 
 	mu               sync.Mutex
 	watcher          *fsnotify.Watcher
@@ -84,6 +85,13 @@ func New(db *database.DB, defaultDelaySeconds int, onFlush FlushFunc) *LibraryMo
 // SetDelayOverride overrides the debounce delay (primarily for tests).
 func (m *LibraryMonitor) SetDelayOverride(d time.Duration) {
 	m.delayOverrideNS.Store(int64(d))
+}
+
+// SetStrmChangeHook registers an optional callback invoked when an existing .strm file is modified on disk.
+func (m *LibraryMonitor) SetStrmChangeHook(fn func(path string)) {
+	m.mu.Lock()
+	m.onStrmChanged = fn
+	m.mu.Unlock()
 }
 
 // DelayDuration resolves the active debounce delay (DB setting > config default > 60s).
@@ -483,6 +491,16 @@ func (m *LibraryMonitor) handleFSNotifyEvent(ev fsnotify.Event) {
 	// When a directory is removed or renamed away, prune stale entries from watchedDirs.
 	if ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
 		m.pruneWatchedSubtree(p)
+	}
+
+	// When a .strm file is modified in place, notify the optional MediaInfo re-extract hook.
+	if ev.Op&fsnotify.Write != 0 && strings.EqualFold(filepath.Ext(p), ".strm") {
+		m.mu.Lock()
+		hook := m.onStrmChanged
+		m.mu.Unlock()
+		if hook != nil {
+			go hook(p)
+		}
 	}
 
 	m.reportChanged(p, true)

@@ -72,6 +72,11 @@ func (s *Service) ShouldInterceptSTRM(rawStrmURL string) bool {
 	return s != nil && s.strm302 != nil && s.strm302.ShouldInterceptURL(rawStrmURL)
 }
 
+// ShouldInterceptSTRMForRequest additionally checks the STRM 302 client blacklist against r.
+func (s *Service) ShouldInterceptSTRMForRequest(r *http.Request, rawStrmURL string) bool {
+	return s != nil && s.strm302 != nil && s.strm302.ShouldInterceptRequest(r, rawStrmURL)
+}
+
 // BuildMediaSources builds Emby-compatible MediaSources DTO list for an Item.
 func (s *Service) BuildMediaSources(r *http.Request, p *auth.Principal, item *model.Item) []map[string]any {
 	if item == nil {
@@ -133,7 +138,7 @@ func (s *Service) BuildMediaSourcesBatch(r *http.Request, p *auth.Principal, ite
 			relURL += "&api_key=" + url.QueryEscape(p.Token)
 		}
 
-		pathVal, msProto, isRemote := s.resolveMediaSourceDisplayPath(&src)
+		pathVal, msProto, isRemote := s.resolveMediaSourceDisplayPath(r, &src)
 		streamProto := msProto
 
 		// Collect embedded + external subtitles.
@@ -271,16 +276,16 @@ func (s *Service) BuildMediaSourcesBatch(r *http.Request, p *auth.Principal, ite
 	return result
 }
 
-func (s *Service) resolveMediaSourceDisplayPath(src *model.MediaSource) (pathVal, protocol string, isRemote bool) {
+func (s *Service) resolveMediaSourceDisplayPath(r *http.Request, src *model.MediaSource) (pathVal, protocol string, isRemote bool) {
 	if src == nil {
 		return "", "File", false
 	}
 	if src.SourceType == "strm" {
 		target := strings.TrimSpace(src.StrmURL)
-		// When matched by an enabled STRM 302 rule, hide the internal upstream URL
-		// and present Protocol="File" so all Emby clients route through DirectStreamUrl
-		// (/Videos/:id/stream) instead of attempting to connect to internal Path directly.
-		if target != "" && s.ShouldInterceptSTRM(target) {
+		// When matched by an enabled STRM 302 rule (and not excluded by client blacklist),
+		// hide the internal upstream URL and present Protocol="File" so Emby clients route
+		// through DirectStreamUrl (/Videos/:id/stream) instead of connecting directly.
+		if target != "" && s.ShouldInterceptSTRMForRequest(r, target) {
 			return src.Path, "File", false
 		}
 		if target != "" {
@@ -789,8 +794,23 @@ func (s *Service) Stream(w http.ResponseWriter, r *http.Request, p *auth.Princip
 		q = q.Where("id = ?", mediaSourceID)
 	}
 	if err := q.Order("height DESC, bitrate DESC, file_size DESC, id ASC").First(&src).Error; err != nil {
-		writeErr(w, http.StatusNotFound, "media source not found")
-		return
+		// Support cross-library virtual multi-version playback when client passes a peer MediaSourceId
+		// while strictly enforcing CanAccessLibrary on the peer source's owning library.
+		if mediaSourceID != "" {
+			var peerSrc model.MediaSource
+			if pErr := s.db.Gorm.Where("id = ?", mediaSourceID).First(&peerSrc).Error; pErr == nil {
+				var owner model.Item
+				if oErr := s.db.Gorm.Where("id = ? AND soft_deleted_at IS NULL", peerSrc.ItemID).First(&owner).Error; oErr == nil &&
+					owner.Type == item.Type && s.auth.CanAccessLibrary(p, owner.LibraryID) {
+					src = peerSrc
+					err = nil
+				}
+			}
+		}
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "media source not found")
+			return
+		}
 	}
 
 	// Enforce concurrent stream lease for non-download playback.

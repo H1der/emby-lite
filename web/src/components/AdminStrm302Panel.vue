@@ -62,6 +62,15 @@
             />
           </div>
         </div>
+
+        <div class="rounded-2xl neu-inset p-3.5 space-y-1.5">
+          <div class="text-xs font-medium text-ink-secondary">全局 302 客户端黑名单（命中时绕过 302 规则改走原样直出）</div>
+          <n-input
+            v-model:value="globalBlacklistText"
+            size="small"
+            placeholder="逗号分隔客户端或 UA 关键词，例如：Infuse, Fileball, SenPlayer"
+          />
+        </div>
       </div>
     </n-card>
 
@@ -408,6 +417,13 @@
               </div>
             </n-form-item>
           </div>
+
+          <n-form-item label="规则级客户端黑名单（可选，逗号分隔）">
+            <n-input
+              v-model:value="ruleBlacklistText"
+              placeholder="命中此黑名单的客户端将跳过本规则，例如：Infuse, VidHub"
+            />
+          </n-form-item>
         </n-form>
       </div>
 
@@ -461,6 +477,7 @@ interface Strm302Rule {
   forward_user_agent: boolean
   cache_ttl_seconds: number
   allow_proxy_fallback: boolean
+  client_blacklist?: string[]
 }
 
 interface Strm302Config {
@@ -468,6 +485,7 @@ interface Strm302Config {
   read_disk_on_play: boolean
   probe_concurrency: number
   default_ttl_seconds: number
+  client_blacklist: string[]
   rules: Strm302Rule[]
 }
 
@@ -484,8 +502,18 @@ const cfg = reactive<Strm302Config>({
   read_disk_on_play: false,
   probe_concurrency: 2,
   default_ttl_seconds: 300,
+  client_blacklist: [],
   rules: [],
 })
+const globalBlacklistText = ref('')
+const ruleBlacklistText = ref('')
+
+function parseCSVList(raw: string): string[] {
+  return raw
+    .split(/[,，;\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
 
 const testForm = reactive({
   url: '',
@@ -535,6 +563,7 @@ function emptyRule(): Strm302Rule {
     forward_user_agent: true,
     cache_ttl_seconds: 0,
     allow_proxy_fallback: false,
+    client_blacklist: [],
   }
 }
 
@@ -571,6 +600,8 @@ function applyServerConfig(data: any) {
   cfg.read_disk_on_play = !!data?.read_disk_on_play
   cfg.probe_concurrency = Number(data?.probe_concurrency || 2)
   cfg.default_ttl_seconds = Number(data?.default_ttl_seconds || 300)
+  cfg.client_blacklist = Array.isArray(data?.client_blacklist) ? data.client_blacklist : []
+  globalBlacklistText.value = cfg.client_blacklist.join(', ')
   cfg.rules = Array.isArray(data?.rules) ? data.rules.map((r: any) => ({ ...emptyRule(), ...r })) : []
 }
 
@@ -589,6 +620,7 @@ async function loadConfig() {
 async function saveConfig() {
   saving.value = true
   try {
+    cfg.client_blacklist = parseCSVList(globalBlacklistText.value)
     const data = await apiFetch('/api/admin/strm302/config', {
       method: 'PUT',
       body: JSON.stringify(cfg),
@@ -605,6 +637,7 @@ async function saveConfig() {
 function openCreate() {
   editingIndex.value = -1
   Object.assign(form, emptyRule())
+  ruleBlacklistText.value = ''
   showEditor.value = true
 }
 
@@ -634,10 +667,12 @@ function openEdit(idx: number) {
     openlist_password: '',
     clear_openlist_password: false,
   })
+  ruleBlacklistText.value = (form.client_blacklist || []).join(', ')
   showEditor.value = true
 }
 
 async function commitRule() {
+  form.client_blacklist = parseCSVList(ruleBlacklistText.value)
   if (!form.match_pattern.trim()) {
     message.warning('请填写匹配模式')
     return

@@ -15,6 +15,7 @@ import (
 
 	"emby-lite/internal/database"
 	"emby-lite/internal/model"
+	"emby-lite/internal/netproxy"
 	"emby-lite/internal/scanner"
 
 	"github.com/google/uuid"
@@ -49,19 +50,39 @@ type MetadataUpdatePayload struct {
 	Genres          []string `json:"genres"`
 	UpdateGenres    bool     `json:"update_genres"`
 	Tags            []string `json:"tags"`
-	UpdateTags      bool     `json:"update_tags"`
-	LockedFields    []string `json:"locked_fields"`
-	WriteNFO        bool     `json:"write_nfo"`
+	UpdateTags        bool              `json:"update_tags"`
+	ProviderIDs       map[string]string `json:"provider_ids"`
+	UpdateProviderIDs bool              `json:"update_provider_ids"`
+	LockedFields      []string          `json:"locked_fields"`
+	WriteNFO          bool              `json:"write_nfo"`
 }
 
 type Service struct {
-	db                *database.DB
-	onFSChangeBegin   func(path string)
-	onFSChangeEnd     func(path string, refreshPath bool)
+	db                 *database.DB
+	netProxy           *netproxy.Manager
+	dataDir            string
+	doubanBaseOverride string
+	onFSChangeBegin    func(path string)
+	onFSChangeEnd      func(path string, refreshPath bool)
 }
 
 func NewService(db *database.DB) *Service {
 	return &Service{db: db}
+}
+
+// SetDataDir sets the writable data directory used for episodegroup.json fallbacks.
+func (s *Service) SetDataDir(dir string) {
+	s.dataDir = strings.TrimSpace(dir)
+}
+
+// SetDoubanBaseForTesting overrides Douban API base URLs in unit tests.
+func (s *Service) SetDoubanBaseForTesting(baseURL string) {
+	s.doubanBaseOverride = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+}
+
+// SetNetProxy attaches the global domain-routed outbound proxy manager (used when TMDB ProxyURL is empty).
+func (s *Service) SetNetProxy(mgr *netproxy.Manager) {
+	s.netProxy = mgr
 }
 
 // SetFileChangeHooks attaches Jellyfin-style LibraryMonitor suppression hooks around local NFO writes.
@@ -159,7 +180,11 @@ func (s *Service) SaveConfig(in TMDBConfig) error {
 }
 
 func (s *Service) Client() *TMDBClient {
-	return NewTMDBClient(s.db, s.GetConfig())
+	var rt http.RoundTripper
+	if s.netProxy != nil {
+		rt = s.netProxy.RoundTripper()
+	}
+	return NewTMDBClientWithTransport(s.db, s.GetConfig(), rt)
 }
 
 // HasCredentials reports whether a TMDB API Key or Read Access Token is configured.
@@ -289,7 +314,7 @@ func (s *Service) ScrapeItem(ctx context.Context, itemID string, force bool) (st
 	}
 
 	cfg := s.GetConfig()
-	client := NewTMDBClient(s.db, cfg)
+	client := s.Client()
 	if !client.HasCredentials() {
 		return "", errors.New("TMDB credentials not configured")
 	}
@@ -375,18 +400,18 @@ func (s *Service) ScrapeItem(ctx context.Context, itemID string, force bool) (st
 	return "queued", nil
 }
 
-// ApplyTMDBMatch fetches full TMDB detail and merges unlocked fields & missing images into the item.
+// ApplyTMDBMatch fetches full TMDB detail (with Chinese fallback, overview filter, and original poster)
+// and merges unlocked fields, Douban Chinese roles (when enabled), and missing images into the item.
 func (s *Service) ApplyTMDBMatch(ctx context.Context, item *model.Item, mediaType string, tmdbID int) error {
 	cfg := s.GetConfig()
-	client := NewTMDBClient(s.db, cfg)
+	enh := s.GetEnhanceConfig()
+	client := s.Client()
 
-	var detail *TMDBDetail
-	var err error
+	effectiveType := "movie"
 	if mediaType == "tv" || item.Type == "Series" {
-		detail, err = client.TVDetail(ctx, tmdbID)
-	} else {
-		detail, err = client.MovieDetail(ctx, tmdbID)
+		effectiveType = "tv"
 	}
+	detail, err := client.FetchDetailEnhanced(ctx, effectiveType, tmdbID, enh)
 	if err != nil {
 		return err
 	}
@@ -432,6 +457,9 @@ func (s *Service) ApplyTMDBMatch(ctx context.Context, item *model.Item, mediaTyp
 	}
 	if item.RuntimeTicks == 0 && detail.Runtime > 0 {
 		item.RuntimeTicks = int64(detail.Runtime) * 60 * 1e7
+	}
+	if strings.TrimSpace(detail.Status) != "" {
+		item.Status = strings.TrimSpace(detail.Status)
 	}
 
 	// Merge ProviderIds
@@ -542,6 +570,8 @@ func (s *Service) ApplyTMDBMatch(ctx context.Context, item *model.Item, mediaTyp
 			idx++
 		}
 	}
+	// Optionally enrich Actor/GuestStar role names with Chinese roles from Douban.
+	_, _ = s.EnhanceItemDoubanRoles(ctx, item)
 
 	} // end wantMeta
 
@@ -750,6 +780,19 @@ func (s *Service) UpdateItemMetadata(itemID string, in MetadataUpdatePayload) er
 	}
 	if in.OfficialRating != nil {
 		item.OfficialRating = strings.TrimSpace(*in.OfficialRating)
+	}
+	if in.UpdateProviderIDs && in.ProviderIDs != nil {
+		cleaned := make(map[string]string, len(in.ProviderIDs))
+		for k, v := range in.ProviderIDs {
+			k = strings.TrimSpace(k)
+			v = strings.TrimSpace(v)
+			if k != "" && v != "" {
+				cleaned[k] = v
+			}
+		}
+		if b, err := json.Marshal(cleaned); err == nil {
+			item.ProviderIDsJSON = string(b)
+		}
 	}
 
 	if err := s.db.Gorm.Save(&item).Error; err != nil {

@@ -16,11 +16,16 @@ import (
 	"emby-lite/internal/config"
 	"emby-lite/internal/cover"
 	"emby-lite/internal/database"
+	"emby-lite/internal/enhance"
 	"emby-lite/internal/files"
 	imgpipe "emby-lite/internal/image"
+	"emby-lite/internal/introskip"
+	"emby-lite/internal/logging"
+	"emby-lite/internal/mediainfo"
 	"emby-lite/internal/migration"
 	"emby-lite/internal/model"
 	"emby-lite/internal/monitor"
+	"emby-lite/internal/netproxy"
 	"emby-lite/internal/playback"
 	"emby-lite/internal/scanner"
 	"emby-lite/internal/scheduler"
@@ -52,6 +57,11 @@ type AdminHandler struct {
 	covers    *cover.Service
 	webhooks  *webhook.Dispatcher
 	strm302   *strm302.Manager
+	netProxy  *netproxy.Manager
+	mediaInfo *mediainfo.Service
+	introSkip *introskip.Service
+	enhance   *enhance.Service
+	logging   *logging.Manager
 }
 
 func NewAdminHandler(
@@ -128,7 +138,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.33",
+		"version":     "0.3.34",
 	})
 }
 

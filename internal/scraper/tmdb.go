@@ -82,21 +82,71 @@ func (it TMDBSearchItem) EffectiveYear() int {
 	return 0
 }
 
+type TMDBSeasonSummary struct {
+	SeasonNumber int    `json:"season_number"`
+	EpisodeCount int    `json:"episode_count"`
+	Name         string `json:"name"`
+	Overview     string `json:"overview"`
+	PosterPath   string `json:"poster_path"`
+	AirDate      string `json:"air_date"`
+}
+
+type TMDBEpisode struct {
+	ID            int     `json:"id"`
+	Name          string  `json:"name"`
+	Overview      string  `json:"overview"`
+	AirDate       string  `json:"air_date"`
+	EpisodeNumber int     `json:"episode_number"`
+	SeasonNumber  int     `json:"season_number"`
+	Order         int     `json:"order"`
+	StillPath     string  `json:"still_path"`
+	VoteAverage   float64 `json:"vote_average"`
+	Runtime       int     `json:"runtime"`
+}
+
+type TMDBSeasonDetail struct {
+	ID           int           `json:"id"`
+	Name         string        `json:"name"`
+	Overview     string        `json:"overview"`
+	PosterPath   string        `json:"poster_path"`
+	SeasonNumber int           `json:"season_number"`
+	AirDate      string        `json:"air_date"`
+	Episodes     []TMDBEpisode `json:"episodes"`
+}
+
+type TMDBImageItem struct {
+	FilePath    string  `json:"file_path"`
+	ISO6391     string  `json:"iso_639_1"`
+	VoteAverage float64 `json:"vote_average"`
+	VoteCount   int     `json:"vote_count"`
+	Width       int     `json:"width"`
+	Height      int     `json:"height"`
+}
+
+type TMDBImagesResponse struct {
+	Posters   []TMDBImageItem `json:"posters"`
+	Backdrops []TMDBImageItem `json:"backdrops"`
+}
+
 type TMDBDetail struct {
-	ID               int     `json:"id"`
-	IMDBID           string  `json:"imdb_id"`
-	Title            string  `json:"title"`
-	OriginalTitle    string  `json:"original_title"`
-	Name             string  `json:"name"`
-	OriginalName     string  `json:"original_name"`
-	Overview         string  `json:"overview"`
-	Tagline          string  `json:"tagline"`
-	ReleaseDate      string  `json:"release_date"`
-	FirstAirDate     string  `json:"first_air_date"`
-	VoteAverage      float64 `json:"vote_average"`
-	Runtime          int     `json:"runtime"`
-	PosterPath       string  `json:"poster_path"`
-	BackdropPath     string  `json:"backdrop_path"`
+	ID               int                 `json:"id"`
+	IMDBID           string              `json:"imdb_id"`
+	OriginalLanguage string              `json:"original_language"`
+	Status           string              `json:"status"`
+	NumberOfSeasons  int                 `json:"number_of_seasons"`
+	Seasons          []TMDBSeasonSummary `json:"seasons"`
+	Title            string              `json:"title"`
+	OriginalTitle    string              `json:"original_title"`
+	Name             string              `json:"name"`
+	OriginalName     string              `json:"original_name"`
+	Overview         string              `json:"overview"`
+	Tagline          string              `json:"tagline"`
+	ReleaseDate      string              `json:"release_date"`
+	FirstAirDate     string              `json:"first_air_date"`
+	VoteAverage      float64             `json:"vote_average"`
+	Runtime          int                 `json:"runtime"`
+	PosterPath       string              `json:"poster_path"`
+	BackdropPath     string              `json:"backdrop_path"`
 	Genres           []struct {
 		ID   int    `json:"id"`
 		Name string `json:"name"`
@@ -160,6 +210,10 @@ type TMDBClient struct {
 }
 
 func NewTMDBClient(db *database.DB, cfg TMDBConfig) *TMDBClient {
+	return NewTMDBClientWithTransport(db, cfg, nil)
+}
+
+func NewTMDBClientWithTransport(db *database.DB, cfg TMDBConfig, fallbackRT http.RoundTripper) *TMDBClient {
 	if strings.TrimSpace(cfg.APIBaseURL) == "" {
 		cfg.APIBaseURL = defaultTMDBAPIBase
 	}
@@ -172,18 +226,24 @@ func NewTMDBClient(db *database.DB, cfg TMDBConfig) *TMDBClient {
 		cfg.Language = defaultTMDBLanguage
 	}
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	var rt http.RoundTripper
 	if strings.TrimSpace(cfg.ProxyURL) != "" {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
 		if pu, err := url.Parse(strings.TrimSpace(cfg.ProxyURL)); err == nil {
 			transport.Proxy = http.ProxyURL(pu)
 		}
+		rt = transport
+	} else if fallbackRT != nil {
+		rt = fallbackRT
+	} else {
+		rt = http.DefaultTransport.(*http.Transport).Clone()
 	}
 	return &TMDBClient{
 		db:  db,
 		cfg: cfg,
 		hc: &http.Client{
 			Timeout:   15 * time.Second,
-			Transport: transport,
+			Transport: rt,
 		},
 	}
 }
@@ -319,10 +379,17 @@ func (c *TMDBClient) SearchTV(ctx context.Context, query string, year int) ([]TM
 }
 
 func (c *TMDBClient) MovieDetail(ctx context.Context, tmdbID int) (*TMDBDetail, error) {
+	return c.MovieDetailWithLang(ctx, tmdbID, c.cfg.Language)
+}
+
+func (c *TMDBClient) MovieDetailWithLang(ctx context.Context, tmdbID int, lang string) (*TMDBDetail, error) {
+	if strings.TrimSpace(lang) == "" {
+		lang = c.cfg.Language
+	}
 	params := url.Values{}
-	params.Set("language", c.cfg.Language)
+	params.Set("language", lang)
 	params.Set("append_to_response", "credits,external_ids")
-	cacheKey := fmt.Sprintf("detail:movie:%d:%s", tmdbID, c.cfg.Language)
+	cacheKey := fmt.Sprintf("detail:movie:%d:%s", tmdbID, lang)
 	var detail TMDBDetail
 	if err := c.getJSON(ctx, cacheKey, cacheTTLDetail, fmt.Sprintf("/movie/%d", tmdbID), params, &detail); err != nil {
 		return nil, err
@@ -331,15 +398,221 @@ func (c *TMDBClient) MovieDetail(ctx context.Context, tmdbID int) (*TMDBDetail, 
 }
 
 func (c *TMDBClient) TVDetail(ctx context.Context, tmdbID int) (*TMDBDetail, error) {
+	return c.TVDetailWithLang(ctx, tmdbID, c.cfg.Language)
+}
+
+func (c *TMDBClient) TVDetailWithLang(ctx context.Context, tmdbID int, lang string) (*TMDBDetail, error) {
+	if strings.TrimSpace(lang) == "" {
+		lang = c.cfg.Language
+	}
 	params := url.Values{}
-	params.Set("language", c.cfg.Language)
+	params.Set("language", lang)
 	params.Set("append_to_response", "credits,external_ids")
-	cacheKey := fmt.Sprintf("detail:tv:%d:%s", tmdbID, c.cfg.Language)
+	cacheKey := fmt.Sprintf("detail:tv:%d:%s", tmdbID, lang)
 	var detail TMDBDetail
 	if err := c.getJSON(ctx, cacheKey, cacheTTLDetail, fmt.Sprintf("/tv/%d", tmdbID), params, &detail); err != nil {
 		return nil, err
 	}
 	return &detail, nil
+}
+
+func (c *TMDBClient) TVSeasonDetailWithLang(ctx context.Context, tmdbID, seasonNum int, lang string) (*TMDBSeasonDetail, error) {
+	if strings.TrimSpace(lang) == "" {
+		lang = c.cfg.Language
+	}
+	params := url.Values{}
+	params.Set("language", lang)
+	cacheKey := fmt.Sprintf("detail:tv:%d:s:%d:%s", tmdbID, seasonNum, lang)
+	var detail TMDBSeasonDetail
+	if err := c.getJSON(ctx, cacheKey, cacheTTLDetail, fmt.Sprintf("/tv/%d/season/%d", tmdbID, seasonNum), params, &detail); err != nil {
+		return nil, err
+	}
+	return &detail, nil
+}
+
+func (c *TMDBClient) GetImages(ctx context.Context, mediaType string, tmdbID int) (*TMDBImagesResponse, error) {
+	endpoint := fmt.Sprintf("/movie/%d/images", tmdbID)
+	if mediaType == "tv" {
+		endpoint = fmt.Sprintf("/tv/%d/images", tmdbID)
+	}
+	cacheKey := fmt.Sprintf("images:%s:%d", mediaType, tmdbID)
+	var resp TMDBImagesResponse
+	if err := c.getJSON(ctx, cacheKey, cacheTTLDetail, endpoint, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// FetchDetailEnhanced fetches Movie or TV metadata applying Chinese fallback languages,
+// optional non-fallback overview blocking, and original-language poster prioritization.
+func (c *TMDBClient) FetchDetailEnhanced(ctx context.Context, mediaType string, tmdbID int, enh EnhanceConfig) (*TMDBDetail, error) {
+	fetch := func(lang string) (*TMDBDetail, error) {
+		if mediaType == "tv" {
+			return c.TVDetailWithLang(ctx, tmdbID, lang)
+		}
+		return c.MovieDetailWithLang(ctx, tmdbID, lang)
+	}
+
+	detail, err := fetch(c.cfg.Language)
+	if err != nil {
+		return nil, err
+	}
+
+	wantZH := wantsChineseLanguage(c.cfg.Language)
+	needTitle := func(d *TMDBDetail) bool {
+		t := strings.TrimSpace(d.EffectiveTitle())
+		if t == "" {
+			return true
+		}
+		return wantZH && !ContainsChinese(t)
+	}
+	needOverview := func(d *TMDBDetail) bool {
+		ov := strings.TrimSpace(d.Overview)
+		if ov == "" {
+			return true
+		}
+		return wantZH && !ContainsChinese(ov)
+	}
+
+	if enh.EnableAlternativeTitleFallback && (needTitle(detail) || needOverview(detail)) {
+		for _, fbLang := range enh.FallbackLanguages {
+			if strings.EqualFold(fbLang, c.cfg.Language) {
+				continue
+			}
+			fb, fbErr := fetch(fbLang)
+			if fbErr != nil || fb == nil {
+				continue
+			}
+			if needTitle(detail) && strings.TrimSpace(fb.EffectiveTitle()) != "" && (!wantZH || ContainsChinese(fb.EffectiveTitle())) {
+				if mediaType == "tv" {
+					detail.Name = fb.EffectiveTitle()
+				} else {
+					detail.Title = fb.EffectiveTitle()
+				}
+			}
+			if needOverview(detail) && strings.TrimSpace(fb.Overview) != "" && (!wantZH || ContainsChinese(fb.Overview)) {
+				detail.Overview = fb.Overview
+			}
+			if strings.TrimSpace(detail.Tagline) == "" && strings.TrimSpace(fb.Tagline) != "" {
+				detail.Tagline = fb.Tagline
+			}
+			if !needTitle(detail) && !needOverview(detail) {
+				break
+			}
+		}
+	}
+
+	// Block non-fallback (e.g. English) overview when explicitly enabled.
+	if enh.BlockNonFallbackLanguage && wantZH && strings.TrimSpace(detail.Overview) != "" && !ContainsChinese(detail.Overview) {
+		detail.Overview = ""
+	}
+
+	// Prioritize original-language poster when enabled.
+	if enh.EnableOriginalPoster && strings.TrimSpace(detail.OriginalLanguage) != "" {
+		if imgs, imgErr := c.GetImages(ctx, mediaType, tmdbID); imgErr == nil && imgs != nil {
+			if bestPoster := pickOriginalLanguageImage(imgs.Posters, detail.OriginalLanguage); bestPoster != "" {
+				detail.PosterPath = bestPoster
+			}
+		}
+	}
+
+	return detail, nil
+}
+
+// FetchSeasonDetailEnhanced fetches a TMDB TV season applying Chinese fallback languages
+// to placeholder episode names ("第 1 集" / "Episode 1") and missing overviews.
+func (c *TMDBClient) FetchSeasonDetailEnhanced(ctx context.Context, tmdbID, seasonNum int, enh EnhanceConfig) (*TMDBSeasonDetail, error) {
+	season, err := c.TVSeasonDetailWithLang(ctx, tmdbID, seasonNum, c.cfg.Language)
+	if err != nil {
+		return nil, err
+	}
+	wantZH := wantsChineseLanguage(c.cfg.Language)
+
+	needsFallback := func() bool {
+		if wantZH && strings.TrimSpace(season.Overview) != "" && !ContainsChinese(season.Overview) {
+			return true
+		}
+		if strings.TrimSpace(season.Overview) == "" {
+			return true
+		}
+		for _, ep := range season.Episodes {
+			if IsPlaceholderEpisodeName(ep.Name) || (wantZH && !ContainsChinese(ep.Name)) {
+				return true
+			}
+			if strings.TrimSpace(ep.Overview) == "" || (wantZH && !ContainsChinese(ep.Overview)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if enh.EnableAlternativeTitleFallback && needsFallback() {
+		for _, fbLang := range enh.FallbackLanguages {
+			if strings.EqualFold(fbLang, c.cfg.Language) {
+				continue
+			}
+			fb, fbErr := c.TVSeasonDetailWithLang(ctx, tmdbID, seasonNum, fbLang)
+			if fbErr != nil || fb == nil {
+				continue
+			}
+			if (strings.TrimSpace(season.Overview) == "" || (wantZH && !ContainsChinese(season.Overview))) &&
+				strings.TrimSpace(fb.Overview) != "" && (!wantZH || ContainsChinese(fb.Overview)) {
+				season.Overview = fb.Overview
+			}
+			fbByEp := make(map[int]TMDBEpisode, len(fb.Episodes))
+			for _, ep := range fb.Episodes {
+				fbByEp[ep.EpisodeNumber] = ep
+			}
+			for i := range season.Episodes {
+				cur := &season.Episodes[i]
+				alt, ok := fbByEp[cur.EpisodeNumber]
+				if !ok {
+					continue
+				}
+				if (IsPlaceholderEpisodeName(cur.Name) || (wantZH && !ContainsChinese(cur.Name))) &&
+					!IsPlaceholderEpisodeName(alt.Name) && (!wantZH || ContainsChinese(alt.Name)) {
+					cur.Name = alt.Name
+				}
+				if (strings.TrimSpace(cur.Overview) == "" || (wantZH && !ContainsChinese(cur.Overview))) &&
+					strings.TrimSpace(alt.Overview) != "" && (!wantZH || ContainsChinese(alt.Overview)) {
+					cur.Overview = alt.Overview
+				}
+			}
+		}
+	}
+
+	if enh.BlockNonFallbackLanguage && wantZH {
+		if strings.TrimSpace(season.Overview) != "" && !ContainsChinese(season.Overview) {
+			season.Overview = ""
+		}
+		for i := range season.Episodes {
+			if strings.TrimSpace(season.Episodes[i].Overview) != "" && !ContainsChinese(season.Episodes[i].Overview) {
+				season.Episodes[i].Overview = ""
+			}
+		}
+	}
+	return season, nil
+}
+
+func pickOriginalLanguageImage(images []TMDBImageItem, origLang string) string {
+	origLang = strings.ToLower(strings.TrimSpace(origLang))
+	if origLang == "" || len(images) == 0 {
+		return ""
+	}
+	var best *TMDBImageItem
+	for i := range images {
+		im := &images[i]
+		if !strings.EqualFold(strings.TrimSpace(im.ISO6391), origLang) || strings.TrimSpace(im.FilePath) == "" {
+			continue
+		}
+		if best == nil || im.VoteCount > best.VoteCount || (im.VoteCount == best.VoteCount && im.VoteAverage > best.VoteAverage) {
+			best = im
+		}
+	}
+	if best != nil {
+		return best.FilePath
+	}
+	return ""
 }
 
 func (c *TMDBClient) getJSON(ctx context.Context, cacheKey string, ttl time.Duration, endpoint string, params url.Values, dst any) error {

@@ -62,8 +62,14 @@ emby-lite/
 │   ├── playback/                   # PlaybackInfo 协商、本地 Range 直出、STRM 302 收口、Fast Path 接口、下载开关
 │   ├── strm302/                    # 可配置 STRM 302 解析管线（URL/路径重写、有界 HTTP 302 跟随、OpenList/AList API、CacheStore+singleflight 缓存、可选流式反代兜底）
 │   ├── scanner/                    # 增量扫描 v2（指纹、移动识别、命名解析、目录依赖、NFO/外挂字幕发现）
-│   ├── nativeprobe/                # 纯 Go 容器头解析（MP4/MKV/HDR/音轨/字幕 + STRM Range）+ ffprobe 兜底
-│   ├── scraper/                    # 元数据 Provider 接口、NFO 读写、TMDB 客户端、打分器、人工匹配、字段锁定
+│   ├── nativeprobe/                # 纯 Go 容器头解析（MP4/MKV/HDR/音轨/字幕/蓝光 ISO UDF+MPLS + STRM Range）+ ffprobe 兜底
+│   ├── netproxy/                   # 全局按域名分流 HTTP/SOCKS5 代理、generate_204 延迟测试与自定义局域网发现地址
+│   ├── mediainfo/                  # MediaInfoKeeper 兼容 -mediainfo.json 持久化、路径模板/:ro 回退、预加载/诊断与批处理
+│   ├── introskip/                  # 片头片尾全链路（章节 OP/ED 映射、IntroDB/TheIntroDB、播放快进打标、FFmpeg 音频指纹引擎）
+│   ├── enhance/                    # 浏览/播放展示美化、跨库非破坏性虚拟多版本、受控白名单深度删除与一键数据库维护
+│   ├── logging/                    # 4000 条内存环形日志缓冲、slog 来源黑名单与倒序 /System/Logs
+│   ├── discovery/                  # Emby UDP 7359 局域网发现响应器（支持自定义地址与 BLOCKED）
+│   ├── scraper/                    # 元数据 Provider 接口、NFO 读写、TMDB 中文回退/剧集组/缺失集、豆瓣中文角色、最近刷新、人工匹配、字段锁定
 │   ├── image/                      # 图片管线（签名校验、按需缩放、磁盘缓存、媒体库拼贴封面）
 │   ├── task/                       # DB 持久化任务队列、Worker 池、SSE 事件总线
 │   ├── files/                      # 受限 Web 文件管理（路径越界/符号链接防御）

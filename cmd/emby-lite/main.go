@@ -45,6 +45,12 @@ func main() {
 
 	srv := server.New(cfg, db, cacheStore)
 	defer srv.Close()
+	if srv.Logging != nil {
+		slog.SetDefault(slog.New(srv.Logging.WrapHandler(slog.Default().Handler())))
+	}
+	if err := srv.StartDiscovery(""); err != nil {
+		slog.Warn("emby udp discovery unavailable (port 7359)", "err", err)
+	}
 	if err := srv.Auth.BootstrapAdminFromEnv(); err != nil {
 		slog.Error("failed to bootstrap initial admin from env", "err", err)
 		os.Exit(1)

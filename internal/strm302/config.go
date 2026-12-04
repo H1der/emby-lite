@@ -43,6 +43,7 @@ type Config struct {
 	ReadDiskOnPlay    bool   `json:"read_disk_on_play"`
 	ProbeConcurrency  int    `json:"probe_concurrency"`
 	DefaultTTLSeconds int    `json:"default_ttl_seconds"`
+	ClientBlacklist   string `json:"client_blacklist,omitempty"`
 	Rules             []Rule `json:"rules"`
 }
 
@@ -67,9 +68,10 @@ type Rule struct {
 	OpenListPathPrefix  string `json:"openlist_path_prefix,omitempty"`
 	OpenListPasswordEnc string `json:"openlist_password_enc,omitempty"`
 
-	ForwardUserAgent   bool `json:"forward_user_agent"`
-	CacheTTLSeconds    int  `json:"cache_ttl_seconds"`
-	AllowProxyFallback bool `json:"allow_proxy_fallback"`
+	ForwardUserAgent   bool   `json:"forward_user_agent"`
+	CacheTTLSeconds    int    `json:"cache_ttl_seconds"`
+	AllowProxyFallback bool   `json:"allow_proxy_fallback"`
+	ClientBlacklist    string `json:"client_blacklist,omitempty"`
 }
 
 // PublicConfig is the admin API representation (secrets are write-only, never echoed).
@@ -78,6 +80,7 @@ type PublicConfig struct {
 	ReadDiskOnPlay    bool         `json:"read_disk_on_play"`
 	ProbeConcurrency  int          `json:"probe_concurrency"`
 	DefaultTTLSeconds int          `json:"default_ttl_seconds"`
+	ClientBlacklist   string       `json:"client_blacklist,omitempty"`
 	Rules             []PublicRule `json:"rules"`
 }
 
@@ -106,9 +109,10 @@ type PublicRule struct {
 	OpenListPassword      string `json:"openlist_password,omitempty"`
 	ClearOpenListPassword bool   `json:"clear_openlist_password,omitempty"`
 
-	ForwardUserAgent   bool `json:"forward_user_agent"`
-	CacheTTLSeconds    int  `json:"cache_ttl_seconds"`
-	AllowProxyFallback bool `json:"allow_proxy_fallback"`
+	ForwardUserAgent   bool   `json:"forward_user_agent"`
+	CacheTTLSeconds    int    `json:"cache_ttl_seconds"`
+	AllowProxyFallback bool   `json:"allow_proxy_fallback"`
+	ClientBlacklist    string `json:"client_blacklist,omitempty"`
 }
 
 type compiledRule struct {
@@ -117,6 +121,7 @@ type compiledRule struct {
 	rewriteRe        *regexp.Regexp
 	openListToken    string
 	openListPassword string
+	blacklistTokens  []string
 }
 
 // DefaultConfig returns safe disabled-by-default settings.
@@ -259,9 +264,47 @@ func compileRules(cfg Config, secret string) ([]compiledRule, error) {
 				cr.openListPassword = pwd
 			}
 		}
+		cr.blacklistTokens = parseBlacklistTokens(r.ClientBlacklist)
 		out = append(out, cr)
 	}
 	return out, nil
+}
+
+func parseBlacklistTokens(raw string) []string {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		switch r {
+		case ',', ';', '\n', '\r':
+			return true
+		default:
+			return false
+		}
+	})
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		t := strings.ToLower(strings.TrimSpace(f))
+		if t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func matchesBlacklist(tokens []string, hints ...string) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+	for _, h := range hints {
+		lh := strings.ToLower(strings.TrimSpace(h))
+		if lh == "" {
+			continue
+		}
+		for _, tok := range tokens {
+			if strings.Contains(lh, tok) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func toPublicConfig(cfg Config) PublicConfig {
@@ -270,6 +313,7 @@ func toPublicConfig(cfg Config) PublicConfig {
 		ReadDiskOnPlay:    cfg.ReadDiskOnPlay,
 		ProbeConcurrency:  cfg.ProbeConcurrency,
 		DefaultTTLSeconds: cfg.DefaultTTLSeconds,
+		ClientBlacklist:   cfg.ClientBlacklist,
 		Rules:             make([]PublicRule, 0, len(cfg.Rules)),
 	}
 	for _, r := range cfg.Rules {
@@ -291,6 +335,7 @@ func toPublicConfig(cfg Config) PublicConfig {
 			ForwardUserAgent:    r.ForwardUserAgent,
 			CacheTTLSeconds:     r.CacheTTLSeconds,
 			AllowProxyFallback:  r.AllowProxyFallback,
+			ClientBlacklist:     r.ClientBlacklist,
 		})
 	}
 	return pub
@@ -307,6 +352,7 @@ func mergePublicConfig(in PublicConfig, existing Config, secret string) (Config,
 		ReadDiskOnPlay:    in.ReadDiskOnPlay,
 		ProbeConcurrency:  in.ProbeConcurrency,
 		DefaultTTLSeconds: in.DefaultTTLSeconds,
+		ClientBlacklist:   strings.TrimSpace(in.ClientBlacklist),
 		Rules:             make([]Rule, 0, len(in.Rules)),
 	}
 	normalizeConfigDefaults(&out)
@@ -332,6 +378,7 @@ func mergePublicConfig(in PublicConfig, existing Config, secret string) (Config,
 			ForwardUserAgent:    pr.ForwardUserAgent,
 			CacheTTLSeconds:     pr.CacheTTLSeconds,
 			AllowProxyFallback:  pr.AllowProxyFallback,
+			ClientBlacklist:     strings.TrimSpace(pr.ClientBlacklist),
 		}
 		if pr.ClearOpenListToken {
 			r.OpenListTokenEnc = ""

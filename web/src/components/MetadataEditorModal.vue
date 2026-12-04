@@ -88,6 +88,27 @@
         <n-input v-model:value="form.tagsText" placeholder="高分, 4K, 收藏" />
       </n-form-item>
 
+      <div class="rounded-2xl neu-inset p-3 mb-4 space-y-2">
+        <div class="text-xs font-semibold text-ink">外部 Provider IDs（TMDB / IMDb / 剧集组 / 豆瓣）</div>
+        <div class="grid grid-cols-2 sm:grid-cols-5 gap-2">
+          <n-form-item label="TMDB" :show-feedback="false">
+            <n-input v-model:value="form.provider_ids.Tmdb" size="small" placeholder="如 157336" />
+          </n-form-item>
+          <n-form-item label="IMDb" :show-feedback="false">
+            <n-input v-model:value="form.provider_ids.Imdb" size="small" placeholder="tt0816692" />
+          </n-form-item>
+          <n-form-item label="TVDB" :show-feedback="false">
+            <n-input v-model:value="form.provider_ids.Tvdb" size="small" placeholder="可选" />
+          </n-form-item>
+          <n-form-item label="TMDB 剧集组" :show-feedback="false">
+            <n-input v-model:value="form.provider_ids.TmdbEg" size="small" placeholder="TmdbEg ID" />
+          </n-form-item>
+          <n-form-item label="豆瓣 ID" :show-feedback="false">
+            <n-input v-model:value="form.provider_ids.Douban" size="small" placeholder="可选" />
+          </n-form-item>
+        </div>
+      </div>
+
       <n-form-item>
         <template #label>
           <div class="flex items-center justify-between w-full">
@@ -141,6 +162,14 @@ const form = reactive({
   official_rating: '',
   genresText: '',
   tagsText: '',
+  provider_ids: {
+    Tmdb: '',
+    Imdb: '',
+    Tvdb: '',
+    TmdbEg: '',
+    Douban: '',
+  } as Record<string, string>,
+  extraProviderIds: {} as Record<string, string>,
   lockedFields: [] as string[],
   writeNFO: false,
 })
@@ -171,6 +200,21 @@ async function load() {
     form.official_rating = data.official_rating || ''
     form.genresText = (data.genres || []).join(', ')
     form.tagsText = (data.tags || []).join(', ')
+    const pids: Record<string, string> = data.provider_ids || {}
+    form.provider_ids = {
+      Tmdb: pids.Tmdb || pids.tmdb || '',
+      Imdb: pids.Imdb || pids.imdb || '',
+      Tvdb: pids.Tvdb || pids.tvdb || '',
+      TmdbEg: pids.TmdbEg || pids.tmdbeg || '',
+      Douban: pids.Douban || pids.douban || '',
+    }
+    const extra: Record<string, string> = {}
+    for (const [k, v] of Object.entries(pids)) {
+      if (!['tmdb', 'imdb', 'tvdb', 'tmdbeg', 'douban'].includes(k.toLowerCase()) && v) {
+        extra[k] = String(v)
+      }
+    }
+    form.extraProviderIds = extra
     form.lockedFields = [...(data.locked_fields || [])]
     form.writeNFO = false
   } finally {
@@ -183,6 +227,11 @@ async function save() {
   try {
     const genres = form.genresText.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
     const tags = form.tagsText.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
+    const mergedProviderIds: Record<string, string> = { ...form.extraProviderIds }
+    for (const [k, v] of Object.entries(form.provider_ids)) {
+      const trimmed = String(v || '').trim()
+      if (trimmed) mergedProviderIds[k] = trimmed
+    }
     await apiFetch(`/api/admin/metadata/${props.itemId}`, {
       method: 'PUT',
       body: JSON.stringify({
@@ -199,6 +248,8 @@ async function save() {
         update_genres: true,
         tags,
         update_tags: true,
+        provider_ids: mergedProviderIds,
+        update_provider_ids: true,
         locked_fields: form.lockedFields,
         write_nfo: form.writeNFO,
       }),

@@ -1,5 +1,28 @@
 <template>
   <div class="space-y-4">
+    <!-- Notification Enhancement Policy -->
+    <n-card size="small" title="通知增强策略（收藏剧集更新 & 接管入库事件）">
+      <template #header-extra>
+        <n-button size="small" type="primary" :loading="savingNotifPolicy" @click="saveNotifPolicy">保存策略</n-button>
+      </template>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
+          <div>
+            <div class="text-sm font-semibold text-ink">启用收藏剧集更新通知</div>
+            <div class="text-xs text-ink-muted">当用户收藏的剧集有新集入库时推送 <code>favorites.update</code> 事件</div>
+          </div>
+          <n-switch v-model:value="notifPolicy.enable_notification_enhance" />
+        </div>
+        <div class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
+          <div>
+            <div class="text-sm font-semibold text-ink">接管系统新媒体通知 (library.new)</div>
+            <div class="text-xs text-ink-muted">关闭泛化全库 <code>library.new</code>，仅将收藏剧集更新通过 <code>library.new</code> 发出</div>
+          </div>
+          <n-switch v-model:value="notifPolicy.take_over_system_library_new" :disabled="!notifPolicy.enable_notification_enhance" />
+        </div>
+      </div>
+    </n-card>
+
     <n-card size="small" title="通知与 Webhook（兼容 Emby 4.8+ / MoviePilot）">
       <template #header-extra>
         <div class="flex items-center gap-2">
@@ -244,7 +267,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import {
   NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NModal, NSelect, NSwitch, NTag, useMessage,
 } from 'naive-ui'
-import { apiFetch } from '../api/client'
+import { apiFetch, getEnhanceConfig, updateEnhanceConfig } from '../api/client'
 
 interface EventMeta {
   key: string
@@ -296,6 +319,41 @@ const lastTestResult = ref<any>(null)
 const showSampleModal = ref(false)
 const samples = ref<any[]>([])
 const selectedSampleKey = ref('')
+
+const savingNotifPolicy = ref(false)
+const notifPolicy = reactive({
+  enable_notification_enhance: true,
+  take_over_system_library_new: false,
+})
+
+async function loadNotifPolicy() {
+  try {
+    const cfg = await getEnhanceConfig()
+    notifPolicy.enable_notification_enhance = cfg.enable_notification_enhance !== false
+    notifPolicy.take_over_system_library_new = Boolean(cfg.take_over_system_library_new)
+  } catch {
+    // ignore
+  }
+}
+
+async function saveNotifPolicy() {
+  savingNotifPolicy.value = true
+  try {
+    const latest = await getEnhanceConfig()
+    const saved = await updateEnhanceConfig({
+      ...latest,
+      enable_notification_enhance: notifPolicy.enable_notification_enhance,
+      take_over_system_library_new: notifPolicy.take_over_system_library_new,
+    })
+    notifPolicy.enable_notification_enhance = saved.enable_notification_enhance !== false
+    notifPolicy.take_over_system_library_new = Boolean(saved.take_over_system_library_new)
+    message.success('通知增强策略已保存')
+  } catch (e: any) {
+    message.error(e.message || '保存通知策略失败')
+  } finally {
+    savingNotifPolicy.value = false
+  }
+}
 
 const contentTypeOptions = [
   { label: 'multipart/form-data', value: 'multipart/form-data' },
@@ -619,5 +677,8 @@ async function copySampleJSON() {
 
 defineExpose({ loadAll })
 
-onMounted(loadAll)
+onMounted(() => {
+  loadAll()
+  loadNotifPolicy()
+})
 </script>

@@ -23,9 +23,14 @@ import (
 	"emby-lite/internal/cache"
 	"emby-lite/internal/config"
 	"emby-lite/internal/database"
+	"emby-lite/internal/enhance"
 	imgpipe "emby-lite/internal/image"
+	"emby-lite/internal/introskip"
+	"emby-lite/internal/logging"
+	"emby-lite/internal/mediainfo"
 	"emby-lite/internal/model"
 	"emby-lite/internal/monitor"
+	"emby-lite/internal/netproxy"
 	"emby-lite/internal/playback"
 	"emby-lite/internal/scanner"
 	"emby-lite/internal/scheduler"
@@ -52,6 +57,11 @@ type Handler struct {
 	scheduler *scheduler.Scheduler
 	tasks     *task.Queue
 	webhooks  *webhook.Dispatcher
+	mediainfo *mediainfo.Service
+	introskip *introskip.Service
+	enhance   *enhance.Service
+	logging   *logging.Manager
+	netproxy  *netproxy.Manager
 
 	cacheFlightMu sync.Mutex
 	cacheFlights  map[string]*jsonFlightCall
@@ -85,6 +95,48 @@ func (h *Handler) SetAutomation(mon *monitor.LibraryMonitor, sched *scheduler.Sc
 // SetWebhooks injects the outbound webhook dispatcher.
 func (h *Handler) SetWebhooks(disp *webhook.Dispatcher) {
 	h.webhooks = disp
+}
+
+// SetMediaInfo injects the MediaInfo persistence and prefetch service.
+func (h *Handler) SetMediaInfo(svc *mediainfo.Service) {
+	h.mediainfo = svc
+}
+
+// SetIntroSkip injects the intro/credits detection and playback-marking service.
+func (h *Handler) SetIntroSkip(svc *introskip.Service) {
+	h.introskip = svc
+}
+
+// SetEnhance injects the browsing/display/maintenance/deep-delete enhancement service.
+func (h *Handler) SetEnhance(svc *enhance.Service) {
+	h.enhance = svc
+}
+
+// SetLogging injects the in-memory ring-buffer log manager.
+func (h *Handler) SetLogging(mgr *logging.Manager) {
+	h.logging = mgr
+}
+
+// SetNetProxy injects the global domain proxy & discovery address manager.
+func (h *Handler) SetNetProxy(mgr *netproxy.Manager) {
+	h.netproxy = mgr
+}
+
+func (h *Handler) enhanceConfig() enhance.Config {
+	if h == nil || h.enhance == nil {
+		return enhance.DefaultConfig()
+	}
+	return h.enhance.GetConfig()
+}
+
+func (h *Handler) effectiveLocalAddress(origin string) string {
+	if h != nil && h.netproxy != nil {
+		custom := strings.TrimRight(strings.TrimSpace(h.netproxy.CustomLocalDiscoveryAddress()), "/")
+		if custom != "" && !strings.EqualFold(custom, "BLOCKED") {
+			return custom
+		}
+	}
+	return origin
 }
 
 func webhookSessionFromClientMeta(meta auth.ClientMeta) webhook.SessionInput {
@@ -171,10 +223,11 @@ func (h *Handler) Ping(c *gin.Context) {
 
 func (h *Handler) SystemInfoPublic(c *gin.Context) {
 	origin := playback.PublicOrigin(c.Request, h.cfg.Server.PublicURL)
+	localAddr := h.effectiveLocalAddress(origin)
 	httpPort, httpsPort, isHTTPS := originPorts(origin)
 	c.JSON(http.StatusOK, gin.H{
-		"LocalAddress":           origin,
-		"LocalAddresses":         []string{origin},
+		"LocalAddress":           localAddr,
+		"LocalAddresses":         []string{localAddr},
 		"WanAddress":             origin,
 		"RemoteAddresses":        []string{origin},
 		"ServerName":             h.serverName(),
@@ -192,14 +245,15 @@ func (h *Handler) SystemInfoPublic(c *gin.Context) {
 
 func (h *Handler) SystemInfo(c *gin.Context) {
 	origin := playback.PublicOrigin(c.Request, h.cfg.Server.PublicURL)
+	localAddr := h.effectiveLocalAddress(origin)
 	httpPort, httpsPort, isHTTPS := originPorts(origin)
 	wsPort := httpPort
 	if isHTTPS {
 		wsPort = httpsPort
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"LocalAddress":               origin,
-		"LocalAddresses":             []string{origin},
+		"LocalAddress":               localAddr,
+		"LocalAddresses":             []string{localAddr},
 		"WanAddress":                 origin,
 		"RemoteAddresses":            []string{origin},
 		"ServerName":                 h.serverName(),
@@ -1274,6 +1328,9 @@ func (h *Handler) GetItemDetail(c *gin.Context) {
 	if !h.auth.CanAccessLibrary(p, item.LibraryID) {
 		jsonErr(c, http.StatusNotFound, "item not found")
 		return
+	}
+	if h.mediainfo != nil {
+		h.mediainfo.OnItemDetailViewed(&item)
 	}
 	dto := h.itemDTO(c.Request, p, &item, true)
 	if selectedSourceID := strings.TrimSpace(queryCI(c, "MediaSourceId")); selectedSourceID != "" {
@@ -2566,8 +2623,13 @@ func (h *Handler) GetItemImage(c *gin.Context) {
 			}
 		}
 		if fallbackSeriesID != "" {
-			// Fallback to Series poster when episode lacks a thumb.
-			err = h.db.Gorm.Where("item_id = ? AND kind = ? AND index_num = ?", fallbackSeriesID, "Primary", 0).First(&img).Error
+			if h.enhanceConfig().EnableEpisodeBackdropFallback {
+				err = h.db.Gorm.Where("item_id = ? AND kind = ? AND index_num = ?", fallbackSeriesID, "Backdrop", 0).First(&img).Error
+			}
+			if err != nil {
+				// Fallback to Series poster when episode lacks a thumb (and backdrop unavailable).
+				err = h.db.Gorm.Where("item_id = ? AND kind = ? AND index_num = ?", fallbackSeriesID, "Primary", 0).First(&img).Error
+			}
 		}
 	} else if err != nil && imgType == "Primary" && item.Type == "Folder" {
 		// Fallback to a child/descendant item's Primary poster when a Folder has no own artwork.
@@ -2992,23 +3054,92 @@ func (h *Handler) PlaybackInfo(c *gin.Context) {
 		return
 	}
 	selectedSourceID := queryCI(c, "MediaSourceId")
-	if selectedSourceID == "" && c.Request.Body != nil {
+	isPlayback := strings.EqualFold(queryCI(c, "IsPlayback"), "true")
+	if c.Request.Body != nil {
 		// Tolerate arbitrary Emby 4.8-4.10 client DeviceProfile payloads (e.g. string/int MinSegments or MaxAudioChannels).
 		var raw map[string]any
 		if b, err := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20)); err == nil && len(b) > 0 {
 			if json.Unmarshal(b, &raw) == nil {
 				for k, v := range raw {
-					if strings.EqualFold(k, "MediaSourceId") {
+					if selectedSourceID == "" && strings.EqualFold(k, "MediaSourceId") {
 						if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
 							selectedSourceID = strings.TrimSpace(s)
 						}
-						break
+					}
+					if strings.EqualFold(k, "IsPlayback") {
+						if bv, ok := v.(bool); ok {
+							isPlayback = bv
+						}
 					}
 				}
 			}
 		}
 	}
-	c.JSON(http.StatusOK, h.playback.BuildPlaybackInfoWithSource(c.Request, p, item, selectedSourceID))
+
+	enhCfg := h.enhanceConfig()
+	resp := h.playback.BuildPlaybackInfoWithSource(c.Request, p, item, "")
+	sources, _ := resp["MediaSources"].([]map[string]any)
+
+	// Non-destructive cross-library virtual multi-version aggregation (strictly bounded by visibleIDs).
+	wantCrossLib := enhCfg.MergeMultiVersion &&
+		((item.Type == "Movie" && enhCfg.MergeMoviesScope == "global") ||
+			(item.Type == "Episode" && enhCfg.MergeSeriesScope == "global"))
+	if wantCrossLib {
+		if visibleIDs, vErr := h.auth.VisibleLibraryIDs(p); vErr == nil && len(visibleIDs) > 1 {
+			peerIDs := enhance.FindCrossLibraryPeerIDs(h.db, visibleIDs, item)
+			if len(peerIDs) > 0 {
+				var peerItems []model.Item
+				if h.db.Read().Where("id IN ? AND soft_deleted_at IS NULL", peerIDs).Find(&peerItems).Error == nil {
+					seenSrc := make(map[string]bool, len(sources))
+					for _, ms := range sources {
+						if sid, ok := ms["Id"].(string); ok && sid != "" {
+							seenSrc[sid] = true
+						}
+					}
+					for i := range peerItems {
+						for _, pms := range h.playback.BuildMediaSources(c.Request, p, &peerItems[i]) {
+							sid, _ := pms["Id"].(string)
+							if sid != "" && seenSrc[sid] {
+								continue
+							}
+							if sid != "" {
+								seenSrc[sid] = true
+							}
+							sources = append(sources, pms)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if strings.TrimSpace(selectedSourceID) != "" {
+		sources = playback.FilterMediaSources(sources, item.ID, selectedSourceID)
+	}
+
+	if enhCfg.EnablePlaybackMediaSourceName {
+		for _, ms := range sources {
+			if name := enhance.FormatBeautifiedMediaSourceName(ms); name != "" {
+				ms["Name"] = name
+			}
+		}
+	}
+
+	if enhCfg.EnableIntroMarkerCards && !isPlayback && item.Type == "Episode" {
+		var mk model.IntroMarker
+		err := h.db.Read().Where("item_id = ?", item.ID).First(&mk).Error
+		if err != nil && item.SeriesID != "" {
+			err = h.db.Read().Where("series_id = ? AND season_num = ? AND item_id = ''", item.SeriesID, item.SeasonNum).First(&mk).Error
+		}
+		if err == nil {
+			for _, ms := range sources {
+				enhance.AppendIntroMarkerCards(ms, &mk, item.RuntimeTicks)
+			}
+		}
+	}
+
+	resp["MediaSources"] = sources
+	c.JSON(http.StatusOK, resp)
 }
 
 func (h *Handler) StreamVideo(c *gin.Context) {
@@ -3228,6 +3359,21 @@ func (h *Handler) handlePlaybackEvent(c *gin.Context, kind string) {
 			}
 		}
 	}
+	if h.mediainfo != nil {
+		switch kind {
+		case "start":
+			if item := getItem(); item != nil {
+				h.mediainfo.OnPlaybackStarted(body.PlaySessionID, item)
+			}
+		case "stop":
+			h.mediainfo.OnPlaybackStopped(body.PlaySessionID)
+		}
+	}
+	if h.introskip != nil {
+		if item := getItem(); item != nil {
+			h.introskip.OnPlaybackEvent(kind, body.EventName, body.PlaySessionID, p.User, item, pos, body.IsPaused)
+		}
+	}
 	c.Status(http.StatusNoContent)
 }
 
@@ -3362,6 +3508,23 @@ func (h *Handler) SetFavorite(fav bool) gin.HandlerFunc {
 		if h.webhooks != nil && prevFav != fav {
 			if item := h.getItemByID(itemID); item != nil {
 				h.webhooks.EmitFavorite(fav, p.User, item, ud, webhookSessionFromPrincipal(c, p))
+			}
+		}
+		if fav && !prevFav && h.introskip != nil && h.introskip.GetConfig().ScanIntroOnFavorite {
+			if item := h.getItemByID(itemID); item != nil {
+				if h.tasks != nil {
+					switch item.Type {
+					case "Series":
+						_, _, _ = h.tasks.Enqueue("scan_intro", 4, map[string]any{"series_id": item.ID}, "收藏剧集扫描片头："+item.Name)
+					case "Season":
+						_, _, _ = h.tasks.Enqueue("scan_intro", 4, map[string]any{"series_id": item.SeriesID, "season_num": item.SeasonNum}, "收藏季扫描片头："+item.Name)
+					case "Episode":
+						_, _, _ = h.tasks.Enqueue("scan_intro", 4, map[string]any{"series_id": item.SeriesID, "season_num": item.SeasonNum}, "收藏剧集扫描片头："+item.Name)
+						if h.mediainfo != nil && !h.mediainfo.HasValidMediaInfo(item.ID) {
+							h.mediainfo.EnqueueExtractItem(item.ID, "favorite", false)
+						}
+					}
+				}
 			}
 		}
 		c.JSON(http.StatusOK, userDataResponse(itemID, ud))
@@ -3877,9 +4040,26 @@ func (h *Handler) applyItemSearch(q *gorm.DB, rawTerm string) *gorm.DB {
 	if term == "" {
 		return q
 	}
+	excludeOrig := h.enhanceConfig().ExcludeOriginalTitleFromSearch
 	tokens := strings.Fields(strings.ToLower(term))
 	if len(tokens) <= 1 {
 		like := "%" + escapeSQLLike(strings.ToLower(term)) + "%"
+		if excludeOrig {
+			switch {
+			case h.db.Dialect == "postgres" && h.db.HasTrgm:
+				return q.Where("(items.name % ? OR items.name ILIKE ? ESCAPE '\\' OR items.sort_name ILIKE ? ESCAPE '\\' OR items.pinyin_initials ILIKE ? ESCAPE '\\')",
+					term, like, like, like)
+			case h.db.Dialect == "sqlite" && h.db.HasFTS5:
+				ftsQuery := sanitizeFTSQuery(term)
+				if ftsQuery != "" {
+					return q.Where("(items.id IN (SELECT item_id FROM items_fts WHERE items_fts MATCH ?) OR LOWER(items.name) LIKE ? ESCAPE '\\' OR LOWER(items.sort_name) LIKE ? ESCAPE '\\' OR items.pinyin_initials LIKE ? ESCAPE '\\')",
+						"{name pinyin_initials} : "+ftsQuery, like, like, like)
+				}
+				return q.Where("(LOWER(items.name) LIKE ? ESCAPE '\\' OR LOWER(items.sort_name) LIKE ? ESCAPE '\\' OR items.pinyin_initials LIKE ? ESCAPE '\\')", like, like, like)
+			default:
+				return q.Where("(LOWER(items.name) LIKE ? ESCAPE '\\' OR LOWER(items.sort_name) LIKE ? ESCAPE '\\' OR items.pinyin_initials LIKE ? ESCAPE '\\')", like, like, like)
+			}
+		}
 		switch {
 		case h.db.Dialect == "postgres" && h.db.HasTrgm:
 			return q.Where("(items.name % ? OR items.original_name % ? OR items.name ILIKE ? ESCAPE '\\' OR items.original_name ILIKE ? ESCAPE '\\' OR items.sort_name ILIKE ? ESCAPE '\\' OR items.pinyin_initials ILIKE ? ESCAPE '\\')",
@@ -3897,13 +4077,61 @@ func (h *Handler) applyItemSearch(q *gorm.DB, rawTerm string) *gorm.DB {
 	}
 	for _, tok := range tokens {
 		like := "%" + escapeSQLLike(tok) + "%"
-		if h.db.Dialect == "postgres" {
+		if excludeOrig {
+			if h.db.Dialect == "postgres" {
+				q = q.Where("(items.name ILIKE ? ESCAPE '\\' OR items.sort_name ILIKE ? ESCAPE '\\' OR items.pinyin_initials ILIKE ? ESCAPE '\\')", like, like, like)
+			} else {
+				q = q.Where("(LOWER(items.name) LIKE ? ESCAPE '\\' OR LOWER(items.sort_name) LIKE ? ESCAPE '\\' OR items.pinyin_initials LIKE ? ESCAPE '\\')", like, like, like)
+			}
+		} else if h.db.Dialect == "postgres" {
 			q = q.Where("(items.name ILIKE ? ESCAPE '\\' OR items.original_name ILIKE ? ESCAPE '\\' OR items.sort_name ILIKE ? ESCAPE '\\' OR items.pinyin_initials ILIKE ? ESCAPE '\\')", like, like, like, like)
 		} else {
 			q = q.Where("(LOWER(items.name) LIKE ? ESCAPE '\\' OR LOWER(items.original_name) LIKE ? ESCAPE '\\' OR LOWER(items.sort_name) LIKE ? ESCAPE '\\' OR items.pinyin_initials LIKE ? ESCAPE '\\')", like, like, like, like)
 		}
 	}
 	return q
+}
+
+// GetSystemLogs implements Emby GET /System/Logs (admin-only).
+func (h *Handler) GetSystemLogs(c *gin.Context) {
+	p := getPrincipal(c)
+	if p == nil || (!p.IsAPIKey && (p.User == nil || !p.User.IsAdmin)) {
+		jsonErr(c, http.StatusForbidden, "admin required")
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	size := 0
+	if h.logging != nil {
+		size = len(h.logging.RenderText(nil, 2000))
+	}
+	c.JSON(http.StatusOK, []map[string]any{
+		{
+			"Name":         "emby-lite.log",
+			"DateCreated":  now,
+			"DateModified": now,
+			"Size":         size,
+		},
+	})
+}
+
+// GetSystemLogFile implements Emby GET /System/Logs/Log and /System/Logs/:name (admin-only).
+func (h *Handler) GetSystemLogFile(c *gin.Context) {
+	p := getPrincipal(c)
+	if p == nil || (!p.IsAPIKey && (p.User == nil || !p.User.IsAdmin)) {
+		jsonErr(c, http.StatusForbidden, "admin required")
+		return
+	}
+	var rev *bool
+	if raw := strings.TrimSpace(queryCI(c, "reverse")); raw != "" {
+		b := strings.EqualFold(raw, "true") || raw == "1"
+		rev = &b
+	}
+	limit := queryIntCI(c, "limit", 2000)
+	text := ""
+	if h.logging != nil {
+		text = h.logging.RenderText(rev, limit)
+	}
+	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(text))
 }
 
 func sanitizeFTSQuery(raw string) string {

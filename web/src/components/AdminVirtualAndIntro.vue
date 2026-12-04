@@ -1,5 +1,6 @@
 <template>
-  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mt-2">
+  <div class="space-y-6 mt-2">
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
     <!-- Virtual Libraries -->
     <n-card size="small" title="虚拟库 / 组合库">
       <template #header-extra>
@@ -60,6 +61,138 @@
             </div>
           </div>
           <n-button size="tiny" type="error" quaternary @click="deleteMarker(m.id)">删除</n-button>
+        </div>
+      </div>
+    </n-card>
+    </div>
+
+    <!-- Phase 2: Full Intro/Credits Auto-Detection, Online Providers & Playback Marking Engine -->
+    <n-card size="small" title="片头 / 片尾自动检测、在线片头库与播放行为打标">
+      <template #header-extra>
+        <div class="flex flex-wrap items-center gap-2">
+          <n-select
+            v-model:value="scanLibraryId"
+            size="tiny"
+            clearable
+            :options="libraryOptions"
+            placeholder="全部剧集库"
+            style="width: 150px"
+          />
+          <n-button size="tiny" secondary :loading="scanningIntro" @click="triggerIntroScan">▶ 扫描片头片尾</n-button>
+          <n-button size="tiny" secondary :loading="submittingIntro" @click="triggerIntroSubmit">⬆ 共享最近标记</n-button>
+          <n-button size="tiny" type="primary" :loading="savingIntroCfg" @click="saveIntroSkipCfg">保存引擎配置</n-button>
+        </div>
+      </template>
+
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 text-xs">
+        <!-- Online Providers -->
+        <div class="rounded-2xl neu-inset p-3.5 space-y-2.5">
+          <div class="text-sm font-semibold text-ink">在线片头库 (IntroDB / TheIntroDB)</div>
+          <div class="flex items-center justify-between">
+            <span>启用 IntroDB 查询与共享</span>
+            <n-switch v-model:value="introCfg.enable_introdb" size="small" />
+          </div>
+          <n-input v-model:value="introCfg.introdb_base_url" size="small" placeholder="https://api.introdb.app" />
+          <div class="space-y-1">
+            <div class="flex items-center gap-1.5 text-ink-muted">
+              <span>IntroDB API Key（只写不回显）</span>
+              <n-tag v-if="introCfg.has_introdb_api_key" size="tiny" type="success">已保存</n-tag>
+            </div>
+            <n-input
+              v-model:value="introCfg.introdb_api_key"
+              size="small"
+              type="password"
+              show-password-on="click"
+              placeholder="留空保持不变"
+            />
+          </div>
+          <div class="flex items-center justify-between pt-2 border-t border-black/5 dark:border-white/10">
+            <span>启用 TheIntroDB 查询与共享</span>
+            <n-switch v-model:value="introCfg.enable_theintrodb" size="small" />
+          </div>
+          <n-input v-model:value="introCfg.theintrodb_base_url" size="small" placeholder="https://api.theintrodb.org/v4" />
+          <div class="space-y-1">
+            <div class="flex items-center gap-1.5 text-ink-muted">
+              <span>TheIntroDB API Key（只写不回显）</span>
+              <n-tag v-if="introCfg.has_theintrodb_api_key" size="tiny" type="success">已保存</n-tag>
+            </div>
+            <n-input
+              v-model:value="introCfg.theintrodb_api_key"
+              size="small"
+              type="password"
+              show-password-on="click"
+              placeholder="留空保持不变"
+            />
+          </div>
+          <div class="flex items-center justify-between pt-1">
+            <span class="text-ink-muted">共享回溯天数</span>
+            <n-input-number v-model:value="introCfg.submit_window_days" size="small" :min="1" :max="90" style="width: 110px" />
+          </div>
+        </div>
+
+        <!-- Audio Fingerprint & Chapters -->
+        <div class="rounded-2xl neu-inset p-3.5 space-y-2.5">
+          <div class="text-sm font-semibold text-ink">音频指纹与内嵌章节识别</div>
+          <div class="flex items-center justify-between">
+            <span>过滤普通章节 (Chapter 01/02)</span>
+            <n-switch v-model:value="introCfg.filter_plain_chapters" size="small" />
+          </div>
+          <div class="flex items-center justify-between">
+            <span>收藏剧集 / 新集入库自动扫描片头</span>
+            <n-switch v-model:value="introCfg.scan_intro_on_favorite" size="small" />
+          </div>
+          <div class="grid grid-cols-2 gap-2 pt-1">
+            <div>
+              <div class="text-ink-muted mb-1">片头指纹窗口(分)</div>
+              <n-input-number v-model:value="introCfg.intro_detection_fingerprint_minutes" size="small" :min="2" :max="20" class="w-full" />
+            </div>
+            <div>
+              <div class="text-ink-muted mb-1">FFmpeg 指纹并发</div>
+              <n-input-number v-model:value="introCfg.intro_detection_max_concurrent_count" size="small" :min="1" :max="8" class="w-full" />
+            </div>
+          </div>
+          <div class="pt-1">
+            <div class="text-ink-muted mb-1">限定生效媒体库（留空为全部）</div>
+            <n-select v-model:value="introCfg.library_scope" size="small" multiple clearable :options="libraryOptions" />
+          </div>
+          <div class="text-[11px] text-ink-muted leading-relaxed">
+            优先级：手动标记 &gt; 同季音频指纹 &gt; 内嵌章节 OP/ED 关键字 &gt; TheIntroDB / IntroDB &gt; 播放快进行为打标。
+          </div>
+        </div>
+
+        <!-- Playback Behavior Auto-Marker -->
+        <div class="rounded-2xl neu-inset p-3.5 space-y-2.5">
+          <div class="text-sm font-semibold text-ink">播放快进行为自动打标</div>
+          <div class="flex items-center justify-between">
+            <span>启用片头快进自动打标</span>
+            <n-switch v-model:value="introCfg.enable_intro_marker" size="small" />
+          </div>
+          <div>
+            <div class="text-ink-muted mb-1">片头同季传播模式</div>
+            <n-select v-model:value="introCfg.intro_marker_mode" size="small" :options="markerModeOptions" />
+          </div>
+          <div class="flex items-center justify-between pt-1">
+            <span>启用片尾跳过自动打标</span>
+            <n-switch v-model:value="introCfg.enable_credits_marker" size="small" />
+          </div>
+          <div>
+            <div class="text-ink-muted mb-1">片尾同季传播模式</div>
+            <n-select v-model:value="introCfg.credits_marker_mode" size="small" :options="markerModeOptions" />
+          </div>
+          <div class="grid grid-cols-3 gap-2 pt-1">
+            <div>
+              <div class="text-[11px] text-ink-muted mb-1">开场剧情(s)</div>
+              <n-input-number v-model:value="introCfg.min_opening_plot_duration_seconds" size="small" :min="0" :max="600" class="w-full" />
+            </div>
+            <div>
+              <div class="text-[11px] text-ink-muted mb-1">最大片头(s)</div>
+              <n-input-number v-model:value="introCfg.max_intro_duration_seconds" size="small" :min="30" :max="900" class="w-full" />
+            </div>
+            <div>
+              <div class="text-[11px] text-ink-muted mb-1">最大片尾(s)</div>
+              <n-input-number v-model:value="introCfg.max_credits_duration_seconds" size="small" :min="30" :max="900" class="w-full" />
+            </div>
+          </div>
         </div>
       </div>
     </n-card>
@@ -132,9 +265,11 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
-  NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NTag, useMessage,
+  NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NSwitch, NTag, useMessage,
 } from 'naive-ui'
-import { apiFetch } from '../api/client'
+import {
+  apiFetch, getIntroSkipConfig, scanIntroSkip, submitIntroSkipMarkers, updateIntroSkipConfig,
+} from '../api/client'
 
 const props = defineProps<{ libraries: any[] }>()
 const message = useMessage()
@@ -177,14 +312,90 @@ const sortOptions = [
   { label: '按年份', value: 'ProductionYear' },
   { label: '按名称', value: 'SortName' },
 ]
+const markerModeOptions = [
+  { label: '仅当前集 (CurrentOnly)', value: 'CurrentOnly' },
+  { label: '补齐同季缺失集 (FillMissing)', value: 'FillMissing' },
+  { label: '覆盖同季非手动/非指纹集 (Overwrite)', value: 'Overwrite' },
+]
+
+const savingIntroCfg = ref(false)
+const scanningIntro = ref(false)
+const submittingIntro = ref(false)
+const scanLibraryId = ref<string | null>(null)
+const introCfg = reactive<any>({
+  enable_introdb: false,
+  introdb_base_url: 'https://api.introdb.app',
+  has_introdb_api_key: false,
+  introdb_api_key: '',
+  enable_theintrodb: false,
+  theintrodb_base_url: 'https://api.theintrodb.org/v4',
+  has_theintrodb_api_key: false,
+  theintrodb_api_key: '',
+  scan_intro_on_favorite: false,
+  filter_plain_chapters: true,
+  intro_detection_fingerprint_minutes: 10,
+  intro_detection_max_concurrent_count: 2,
+  enable_intro_marker: false,
+  intro_marker_mode: 'FillMissing',
+  enable_credits_marker: false,
+  credits_marker_mode: 'FillMissing',
+  min_opening_plot_duration_seconds: 15,
+  max_intro_duration_seconds: 300,
+  max_credits_duration_seconds: 300,
+  library_scope: [] as string[],
+  submit_window_days: 7,
+})
 
 async function load() {
-  const [vl, mk] = await Promise.all([
+  const [vl, mk, ic] = await Promise.all([
     apiFetch('/api/admin/virtual-libraries'),
     apiFetch('/api/admin/intro-markers'),
+    getIntroSkipConfig().catch(() => null),
   ])
   vlibs.value = vl.items || []
   markers.value = mk.items || []
+  if (ic) {
+    Object.assign(introCfg, ic, { introdb_api_key: '', theintrodb_api_key: '' })
+    if (!Array.isArray(introCfg.library_scope)) introCfg.library_scope = []
+  }
+}
+
+async function saveIntroSkipCfg() {
+  savingIntroCfg.value = true
+  try {
+    const saved = await updateIntroSkipConfig(introCfg)
+    Object.assign(introCfg, saved, { introdb_api_key: '', theintrodb_api_key: '' })
+    message.success('片头片尾引擎配置已保存')
+  } catch (e: any) {
+    message.error(e.message || '保存配置失败')
+  } finally {
+    savingIntroCfg.value = false
+  }
+}
+
+async function triggerIntroScan() {
+  scanningIntro.value = true
+  try {
+    const body = scanLibraryId.value ? { library_id: scanLibraryId.value } : {}
+    await scanIntroSkip(body)
+    message.success('片头片尾扫描任务已加入后台队列')
+  } catch (e: any) {
+    message.error(e.message || '启动扫描失败')
+  } finally {
+    scanningIntro.value = false
+  }
+}
+
+async function triggerIntroSubmit() {
+  submittingIntro.value = true
+  try {
+    await submitIntroSkipMarkers({ days: introCfg.submit_window_days || 7 })
+    message.success('片头片尾共享上报任务已加入后台队列')
+  } catch (e: any) {
+    message.error(e.message || '启动共享上报失败')
+  } finally {
+    submittingIntro.value = false
+  }
 }
 
 function openCreateVLib() {

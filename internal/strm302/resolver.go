@@ -65,9 +65,10 @@ type Manager struct {
 	db    *database.DB
 	cache cache.Store
 
-	mu       sync.RWMutex
-	cfg      Config
-	compiled []compiledRule
+	mu              sync.RWMutex
+	cfg             Config
+	compiled        []compiledRule
+	globalBlacklist []string
 
 	flightMu sync.Mutex
 	flights  map[string]*flightCall
@@ -109,6 +110,7 @@ func (m *Manager) Reload() {
 	m.mu.Lock()
 	m.cfg = cfg
 	m.compiled = compiled
+	m.globalBlacklist = parseBlacklistTokens(cfg.ClientBlacklist)
 	m.mu.Unlock()
 }
 
@@ -150,6 +152,7 @@ func (m *Manager) SavePublicConfig(ctx context.Context, in PublicConfig) (Public
 	m.mu.Lock()
 	m.cfg = nextCfg
 	m.compiled = compiled
+	m.globalBlacklist = parseBlacklistTokens(nextCfg.ClientBlacklist)
 	m.mu.Unlock()
 
 	_ = m.ClearCache(ctx)
@@ -184,17 +187,30 @@ func (m *Manager) ProbeConcurrency() int {
 // ShouldInterceptURL reports whether rawURL matches an enabled STRM 302 rule.
 // Performs zero network I/O and is safe to call on hot DTO / PlaybackInfo paths.
 func (m *Manager) ShouldInterceptURL(rawURL string) bool {
+	return m.ShouldInterceptRequest(nil, rawURL)
+}
+
+// ShouldInterceptRequest reports whether rawURL matches an enabled STRM 302 rule and the
+// requesting client is not excluded by the global or rule-level client blacklist.
+func (m *Manager) ShouldInterceptRequest(r *http.Request, rawURL string) bool {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return false
 	}
+	clientHints := requestClientHints(r)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if !m.cfg.Enabled {
 		return false
 	}
+	if matchesBlacklist(m.globalBlacklist, clientHints...) {
+		return false
+	}
 	for i := range m.compiled {
 		if matchCompiledRule(&m.compiled[i], rawURL) {
+			if matchesBlacklist(m.compiled[i].blacklistTokens, clientHints...) {
+				return false
+			}
 			return true
 		}
 	}
@@ -205,11 +221,12 @@ func (m *Manager) ShouldInterceptURL(rawURL string) bool {
 func (m *Manager) Resolve(ctx context.Context, r *http.Request, rawURL string) (*Resolution, error) {
 	ua := ""
 	ip := ""
+	clientHints := requestClientHints(r)
 	if r != nil {
 		ua = r.UserAgent()
 		ip = ClientIP(r)
 	}
-	return m.resolveInternal(ctx, rawURL, ua, ip, false)
+	return m.resolveInternal(ctx, rawURL, ua, ip, false, clientHints...)
 }
 
 // ResolveForProbe runs the STRM 302 pipeline for background media probing using a fixed UA.
@@ -219,10 +236,23 @@ func (m *Manager) ResolveForProbe(ctx context.Context, rawURL, userAgent string)
 
 // TestResolve executes the pipeline for admin diagnostics (optionally bypassing cache).
 func (m *Manager) TestResolve(ctx context.Context, rawURL, userAgent, clientIP string, bypassCache bool) (*Resolution, error) {
-	return m.resolveInternal(ctx, rawURL, userAgent, clientIP, bypassCache)
+	return m.resolveInternal(ctx, rawURL, userAgent, clientIP, bypassCache, userAgent)
 }
 
-func (m *Manager) resolveInternal(ctx context.Context, rawURL, userAgent, clientIP string, bypassCache bool) (*Resolution, error) {
+func requestClientHints(r *http.Request) []string {
+	if r == nil {
+		return nil
+	}
+	return []string{
+		r.Header.Get("X-Emby-Client"),
+		r.Header.Get("X-Emby-Authorization"),
+		r.Header.Get("Authorization"),
+		r.Header.Get("X-MediaBrowser-Authorization"),
+		r.UserAgent(),
+	}
+}
+
+func (m *Manager) resolveInternal(ctx context.Context, rawURL, userAgent, clientIP string, bypassCache bool, clientHints ...string) (*Resolution, error) {
 	started := time.Now()
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
@@ -232,12 +262,15 @@ func (m *Manager) resolveInternal(ctx context.Context, rawURL, userAgent, client
 	m.mu.RLock()
 	enabled := m.cfg.Enabled
 	defaultTTL := m.cfg.DefaultTTLSeconds
+	globalBL := m.globalBlacklist
 	var matched *compiledRule
-	if enabled {
+	if enabled && !matchesBlacklist(globalBL, clientHints...) {
 		for i := range m.compiled {
 			if matchCompiledRule(&m.compiled[i], rawURL) {
-				cp := m.compiled[i]
-				matched = &cp
+				if !matchesBlacklist(m.compiled[i].blacklistTokens, clientHints...) {
+					cp := m.compiled[i]
+					matched = &cp
+				}
 				break
 			}
 		}

@@ -32,7 +32,9 @@ const (
 	// v11: physical library root folders materialized and Web library defaults to recursive media.
 	// v12: folder cards inherit PrimaryImageItemId/PrimaryImageTag from descendants, Filename sort
 	// ranks by base name, and non-recursive library queries keep root folder semantics.
-	dtoCacheVersion = "v12"
+	// v13: Phase 4 browsing/display enhancements (episode backdrop fallback, 16:9 aspect ratio,
+	// person filtering, series total episode count, enforce library order, beautified source names).
+	dtoCacheVersion = "v13"
 )
 
 type jsonFlightCall struct {
@@ -177,7 +179,11 @@ func (h *Handler) buildUserViewsItems(p *auth.Principal, visibleIDs []string, in
 		}
 	}
 
-	sortViewsByOrderedViews(items, cfg.OrderedViews)
+	uid := ""
+	if p != nil && p.User != nil {
+		uid = p.User.ID
+	}
+	sortViewsByOrderedViews(items, h.effectiveOrderedViews(uid, cfg))
 	return items, nil
 }
 

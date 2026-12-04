@@ -18,8 +18,11 @@ const (
 	EventBackupFailed    = "backup.failed"
 
 	// Library events
-	EventLibraryNew     = "library.new"
-	EventLibraryDeleted = "library.deleted"
+	EventLibraryNew      = "library.new"
+	EventLibraryDeleted  = "library.deleted"
+	EventFavoritesUpdate = "favorites.update"
+	EventDeepDelete      = "deep.delete"
+	EventIntroSkipUpdate = "introskip.update"
 
 	// Playback events
 	EventPlaybackStart   = "playback.start"
@@ -86,6 +89,9 @@ func Catalog() []EventCategory {
 			Events: []EventMeta{
 				{Key: EventLibraryNew, WireEvent: EventLibraryNew, Label: "已添加新媒体"},
 				{Key: EventLibraryDeleted, WireEvent: EventLibraryDeleted, Label: "媒体已移除"},
+				{Key: EventFavoritesUpdate, WireEvent: EventFavoritesUpdate, Label: "收藏剧集更新"},
+				{Key: EventDeepDelete, WireEvent: EventDeepDelete, Label: "深度删除完成"},
+				{Key: EventIntroSkipUpdate, WireEvent: EventIntroSkipUpdate, Label: "片头片尾打标更新"},
 			},
 		},
 		{

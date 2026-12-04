@@ -283,6 +283,180 @@
       </n-card>
     </div>
 
+    <!-- MediaInfo Persistence & Global Domain HTTP Proxy / Discovery -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <n-card size="small" title="MediaInfo 持久化、预加载与蓝光探测">
+        <template #header-extra>
+          <div class="flex items-center gap-1.5">
+            <n-button size="tiny" secondary :loading="miExporting" @click="runMediaInfoExport">批量备份 JSON</n-button>
+            <n-button size="tiny" secondary :loading="miRestoring" @click="runMediaInfoRestore">批量恢复 JSON</n-button>
+            <n-button size="tiny" type="primary" :loading="miSaving" @click="saveMediaInfoCfg">保存</n-button>
+          </div>
+        </template>
+        <n-form label-placement="top" size="small" class="space-y-1">
+          <n-form-item label="MediaInfo JSON 根路径 / 模板（支持 {Path} / {Library} / {TMDB}；只读目录自动回退 DATA_DIR/mediainfo/fallback）">
+            <div class="flex gap-2 w-full">
+              <n-input v-model:value="miCfg.mediainfo_json_root_folder" placeholder="留空表示默认 <DATA_DIR>/mediainfo" />
+              <n-button secondary @click="openPicker('mediainfo')">📁</n-button>
+            </div>
+          </n-form-item>
+          <div class="grid grid-cols-2 gap-3">
+            <n-form-item label="异步提取并发数">
+              <n-input-number v-model:value="miCfg.max_concurrent_count" :min="1" :max="20" class="w-full" />
+            </n-form-item>
+            <n-form-item label="失败重试次数">
+              <n-input-number v-model:value="miCfg.extract_mediainfo_attempt_count" :min="1" :max="10" class="w-full" />
+            </n-form-item>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+            <n-checkbox v-model:checked="miCfg.enable_mediainfo_prefetch">播放时 5 秒后预加载下一集</n-checkbox>
+            <n-checkbox v-model:checked="miCfg.extract_mediainfo_on_item_detail">打开详情页按需提取缺失信息</n-checkbox>
+            <n-checkbox v-model:checked="miCfg.watch_strm_content_changes">.strm 内容变更时自动重提</n-checkbox>
+            <n-checkbox v-model:checked="miCfg.delete_mediainfo_json_on_remove">条目移除时联动删除持久化 JSON</n-checkbox>
+          </div>
+        </n-form>
+      </n-card>
+
+      <n-card size="small" title="全局按域名分流代理 & UDP 7359 局域网发现">
+        <template #header-extra>
+          <div class="flex items-center gap-1.5">
+            <n-button size="tiny" secondary :loading="proxyTesting" @click="runProxyTest">测试代理连通性</n-button>
+            <n-button size="tiny" type="primary" :loading="proxySaving" @click="saveProxyCfg">保存</n-button>
+          </div>
+        </template>
+        <n-form label-placement="top" size="small">
+          <div class="flex items-center justify-between mb-2">
+            <n-checkbox v-model:checked="proxyCfg.enable_proxy_server">启用全局按域名出站代理（作用于 TMDB/豆瓣/IntroDB/Webhook）</n-checkbox>
+            <n-tag v-if="proxyCfg.has_proxy_server_url" size="tiny" type="success">{{ proxyCfg.proxy_server_url_display || '已配置' }}</n-tag>
+          </div>
+          <n-form-item label="代理服务器地址（HTTP/HTTPS/SOCKS5，认证凭据只写不回显）">
+            <n-input
+              v-model:value="proxyCfg.proxy_server_url"
+              type="password"
+              show-password-on="click"
+              placeholder="http://127.0.0.1:7890 或 socks5://user:pass@host:1080（留空保持不变）"
+            />
+          </n-form-item>
+          <n-form-item label="分流代理域名列表（逗号分隔，仅命中域名走代理）">
+            <n-input v-model:value="proxyCfg.proxy_domains" type="textarea" :rows="2" />
+          </n-form-item>
+          <n-form-item label="自定义局域网发现地址（UDP 7359 与 /System/Info/Public；填 BLOCKED 可禁用）">
+            <n-input v-model:value="proxyCfg.custom_local_discovery_address" placeholder="例如：http://192.168.1.10:8096 或 BLOCKED（留空自动探测 LAN IP）" />
+          </n-form-item>
+          <div class="flex flex-wrap items-center gap-4">
+            <n-checkbox v-model:checked="proxyCfg.ignore_certificate_validation">忽略上游 HTTPS 证书校验</n-checkbox>
+            <n-checkbox v-model:checked="proxyCfg.enable_gzip">启用出站 Gzip 压缩</n-checkbox>
+            <n-checkbox v-if="proxyCfg.has_proxy_server_url" v-model:checked="proxyCfg.clear_proxy_server_url">清除已保存代理地址</n-checkbox>
+          </div>
+          <div v-if="proxyTestRes" class="mt-2 rounded-xl neu-inset px-3 py-2 text-xs">
+            <n-tag size="tiny" :type="proxyTestRes.ok ? 'success' : 'error'">{{ proxyTestRes.ok ? '连通成功' : '连通失败' }}</n-tag>
+            <span class="ml-2 text-ink-secondary">
+              HTTP {{ proxyTestRes.status_code || '-' }} · {{ proxyTestRes.latency_ms ?? 0 }} ms
+              <span v-if="proxyTestRes.error" class="text-rose-500 ml-1">{{ proxyTestRes.error }}</span>
+            </span>
+          </div>
+        </n-form>
+      </n-card>
+    </div>
+
+    <!-- Controlled DeepDelete + One-Click DB Maintenance & System Ring Logs -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <n-card size="small" title="受控白名单深度删除 & 一键数据库维护">
+        <template #header-extra>
+          <n-button size="tiny" type="primary" :loading="ddSaving" @click="saveDeepDeleteCfg">保存安全策略</n-button>
+        </template>
+        <div class="space-y-4">
+          <div class="rounded-2xl neu-inset p-3.5 space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <div class="text-sm font-semibold text-ink">允许管理员执行深度物理删除 (DeepDelete)</div>
+                <div class="text-xs text-ink-muted">
+                  默认关闭。开启后仅允许删除位于「媒体库根目录 ∪ 下方额外白名单」内的媒体文件、伴生文件与空父目录，严格禁止符号链接越界与根目录删除。
+                </div>
+              </div>
+              <n-switch v-model:value="ddCfg.enable_deep_delete" />
+            </div>
+            <div class="space-y-1.5 pt-1 border-t border-black/5 dark:border-white/10">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-medium text-ink-secondary">额外允许删除的白名单目录</span>
+                <n-button size="tiny" dashed @click="openPicker('deepdelete')">+ 添加目录</n-button>
+              </div>
+              <div v-if="ddCfg.deep_delete_allowed_paths.length === 0" class="text-[11px] text-ink-muted">
+                未添加额外白名单（默认仅覆盖各媒体库配置的物理根目录）
+              </div>
+              <div
+                v-for="(p, idx) in ddCfg.deep_delete_allowed_paths"
+                :key="p"
+                class="flex items-center justify-between gap-2 rounded-xl glass-card px-2.5 py-1 text-xs font-mono"
+              >
+                <span class="truncate">{{ p }}</span>
+                <n-button size="tiny" type="error" quaternary @click="ddCfg.deep_delete_allowed_paths.splice(idx, 1)">移除</n-button>
+              </div>
+            </div>
+          </div>
+
+          <div class="rounded-2xl neu-inset p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div class="min-w-0 flex-1">
+              <div class="text-sm font-semibold text-ink">一键数据库维护</div>
+              <div class="text-xs text-ink-muted">
+                后台任务分批重算排序名/拼音、重建 SQLite FTS5 索引、清理失效本地图记录，并按 TMDB ID 合并重复演职员。
+              </div>
+            </div>
+            <n-button size="small" type="warning" secondary @click="showMaintConfirm = true">⚡ 执行维护</n-button>
+          </div>
+        </div>
+      </n-card>
+
+      <n-card size="small" title="系统运行日志（内存环形缓冲 + /System/Logs）">
+        <template #header-extra>
+          <div class="flex items-center gap-1.5">
+            <n-button size="tiny" secondary :loading="logLoading" @click="loadLogEntries">刷新日志</n-button>
+            <n-button size="tiny" type="primary" :loading="logSaving" @click="saveLogCfg">保存设置</n-button>
+          </div>
+        </template>
+        <div class="space-y-2.5 text-xs">
+          <div class="flex flex-wrap items-center gap-4">
+            <n-checkbox v-model:checked="logCfg.enable_system_log_reverse">日志倒序展示（最新置顶）</n-checkbox>
+            <n-checkbox v-model:checked="logCfg.enable_detailed_network_request_logging">记录详细网络请求日志</n-checkbox>
+          </div>
+          <n-input
+            v-model:value="logCfg.system_log_name_blacklist"
+            size="small"
+            placeholder="日志来源黑名单（分号分隔，- 结尾按前缀过滤），例如：HttpClient;TheMovieDb;SessionsService-"
+          />
+          <div class="rounded-xl neu-inset p-2.5 font-mono text-[11px] max-h-60 overflow-y-auto space-y-1 text-ink-secondary">
+            <div v-if="logEntries.length === 0" class="text-center py-6 text-ink-muted font-sans">暂无已捕获日志</div>
+            <div v-for="(e, idx) in logEntries" :key="idx" class="break-all leading-snug">
+              <span class="text-ink-muted">{{ e.timestamp }}</span>
+              <span class="ml-1.5 font-semibold" :class="e.level === 'ERROR' ? 'text-rose-500' : e.level === 'WARN' ? 'text-amber-500' : 'text-sky-600 dark:text-sky-400'">
+                [{{ e.level }}]
+              </span>
+              <span v-if="e.source" class="ml-1 text-indigo-500">{{ e.source }}:</span>
+              <span class="ml-1 text-ink">{{ e.message }}</span>
+            </div>
+          </div>
+        </div>
+      </n-card>
+    </div>
+
+    <n-modal v-model:show="showMaintConfirm" preset="card" title="确认执行一键数据库维护？" class="max-w-md">
+      <div class="text-xs text-ink-secondary leading-relaxed space-y-2">
+        <p>即将向后台任务队列提交「一键数据库维护」任务，执行以下无损优化：</p>
+        <ul class="list-disc pl-5 space-y-1">
+          <li>按当前「拼音排序」配置分批重算全部条目的 SortName 与 PinyinInitials</li>
+          <li>重建 SQLite FTS5 全文检索索引（PostgreSQL 自动跳过）</li>
+          <li>清理磁盘文件已不存在的失效本地图片记录</li>
+          <li>按相同 TMDB ID 安全合并重复演职员记录</li>
+        </ul>
+      </div>
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <n-button size="small" secondary @click="showMaintConfirm = false">取消</n-button>
+          <n-button size="small" type="warning" :loading="maintRunning" @click="confirmRunMaintenance">立即执行</n-button>
+        </div>
+      </template>
+    </n-modal>
+
     <DirectoryPicker
       v-model:show="pickerOpen"
       :title="pickerTitle"
@@ -294,8 +468,24 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NProgress, NTag, useMessage } from 'naive-ui'
-import { apiFetch, getToken } from '../api/client'
+import { NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, NProgress, NSwitch, NTag, useMessage } from 'naive-ui'
+import {
+  apiFetch,
+  exportMediaInfo,
+  getEnhanceConfig,
+  getLoggingConfig,
+  getLoggingEntries,
+  getMediaInfoConfig,
+  getNetProxyConfig,
+  getToken,
+  restoreMediaInfo,
+  runDatabaseMaintenance,
+  testNetProxy,
+  updateEnhanceConfig,
+  updateLoggingConfig,
+  updateMediaInfoConfig,
+  updateNetProxyConfig,
+} from '../api/client'
 import DirectoryPicker from './DirectoryPicker.vue'
 
 const message = useMessage()
@@ -366,13 +556,15 @@ const migTaskTagType = computed<'default' | 'info' | 'success' | 'warning' | 'er
 
 // Visual directory picker state
 const pickerOpen = ref(false)
-const pickerTarget = ref<'config' | 'root' | 'mapping' | 'snapshot'>('config')
+const pickerTarget = ref<'config' | 'root' | 'mapping' | 'snapshot' | 'mediainfo' | 'deepdelete'>('config')
 const pickerMappingIdx = ref(-1)
 
 const pickerTitle = computed(() => {
   if (pickerTarget.value === 'config') return '选择原 Emby 配置根目录'
   if (pickerTarget.value === 'root') return '选择 Emby root/default 目录'
   if (pickerTarget.value === 'snapshot') return '选择旧库原始快照保存目录'
+  if (pickerTarget.value === 'mediainfo') return '选择 MediaInfo JSON 存储根目录'
+  if (pickerTarget.value === 'deepdelete') return '选择允许深度删除的白名单目录'
   return '选择映射后的本机目录'
 })
 
@@ -380,6 +572,8 @@ const pickerSelected = computed(() => {
   if (pickerTarget.value === 'config' && migForm.emby_config_dir) return [migForm.emby_config_dir]
   if (pickerTarget.value === 'root' && migForm.root_default_dir) return [migForm.root_default_dir]
   if (pickerTarget.value === 'snapshot' && migForm.snapshot_dir) return [migForm.snapshot_dir]
+  if (pickerTarget.value === 'mediainfo' && miCfg.mediainfo_json_root_folder) return [miCfg.mediainfo_json_root_folder]
+  if (pickerTarget.value === 'deepdelete') return [...ddCfg.deep_delete_allowed_paths]
   if (pickerTarget.value === 'mapping' && pickerMappingIdx.value >= 0) {
     const val = migForm.path_mappings[pickerMappingIdx.value]?.to
     return val ? [val] : []
@@ -387,7 +581,7 @@ const pickerSelected = computed(() => {
   return []
 })
 
-function openPicker(target: 'config' | 'root' | 'mapping' | 'snapshot', idx = -1) {
+function openPicker(target: 'config' | 'root' | 'mapping' | 'snapshot' | 'mediainfo' | 'deepdelete', idx = -1) {
   pickerTarget.value = target
   pickerMappingIdx.value = idx
   pickerOpen.value = true
@@ -400,10 +594,201 @@ function onPickerSelect(path: string) {
     migForm.root_default_dir = path
   } else if (pickerTarget.value === 'snapshot') {
     migForm.snapshot_dir = path
+  } else if (pickerTarget.value === 'mediainfo') {
+    miCfg.mediainfo_json_root_folder = path
+  } else if (pickerTarget.value === 'deepdelete') {
+    if (path && !ddCfg.deep_delete_allowed_paths.includes(path)) {
+      ddCfg.deep_delete_allowed_paths.push(path)
+    }
   } else if (pickerTarget.value === 'mapping' && pickerMappingIdx.value >= 0) {
     migForm.path_mappings[pickerMappingIdx.value].to = path
   }
   pickerOpen.value = false
+}
+
+// Phase 1 & 4 Ops States (MediaInfo, NetProxy, DeepDelete, Maintenance, Logging)
+const miSaving = ref(false)
+const miExporting = ref(false)
+const miRestoring = ref(false)
+const miCfg = reactive<any>({
+  enable_mediainfo_prefetch: true,
+  extract_mediainfo_on_item_detail: false,
+  delete_mediainfo_json_on_remove: false,
+  watch_strm_content_changes: true,
+  mediainfo_json_root_folder: '',
+  extract_mediainfo_attempt_count: 3,
+  max_concurrent_count: 1,
+})
+
+const proxySaving = ref(false)
+const proxyTesting = ref(false)
+const proxyTestRes = ref<any>(null)
+const proxyCfg = reactive<any>({
+  enable_proxy_server: false,
+  has_proxy_server_url: false,
+  proxy_server_url_display: '',
+  proxy_server_url: '',
+  clear_proxy_server_url: false,
+  proxy_domains: '',
+  ignore_certificate_validation: false,
+  enable_gzip: true,
+  custom_local_discovery_address: '',
+})
+
+const ddSaving = ref(false)
+const ddCfg = reactive({
+  enable_deep_delete: false,
+  deep_delete_allowed_paths: [] as string[],
+})
+const showMaintConfirm = ref(false)
+const maintRunning = ref(false)
+
+const logSaving = ref(false)
+const logLoading = ref(false)
+const logEntries = ref<any[]>([])
+const logCfg = reactive({
+  system_log_name_blacklist: '',
+  enable_detailed_network_request_logging: true,
+  enable_system_log_reverse: false,
+})
+
+async function loadOpsExtras() {
+  const [mi, np, enh, lc] = await Promise.all([
+    getMediaInfoConfig().catch(() => null),
+    getNetProxyConfig().catch(() => null),
+    getEnhanceConfig().catch(() => null),
+    getLoggingConfig().catch(() => null),
+  ])
+  if (mi) Object.assign(miCfg, mi)
+  if (np) Object.assign(proxyCfg, np, { proxy_server_url: '', clear_proxy_server_url: false })
+  if (enh) {
+    ddCfg.enable_deep_delete = Boolean(enh.enable_deep_delete)
+    ddCfg.deep_delete_allowed_paths = Array.isArray(enh.deep_delete_allowed_paths) ? [...enh.deep_delete_allowed_paths] : []
+  }
+  if (lc) Object.assign(logCfg, lc)
+  await loadLogEntries()
+}
+
+async function saveMediaInfoCfg() {
+  miSaving.value = true
+  try {
+    const saved = await updateMediaInfoConfig(miCfg)
+    Object.assign(miCfg, saved)
+    message.success('MediaInfo 持久化配置已保存')
+  } catch (e: any) {
+    message.error(e.message || '保存失败')
+  } finally {
+    miSaving.value = false
+  }
+}
+
+async function runMediaInfoExport() {
+  miExporting.value = true
+  try {
+    await exportMediaInfo({})
+    message.success('MediaInfo 批量备份任务已提交到后台队列')
+  } catch (e: any) {
+    message.error(e.message || '启动备份失败')
+  } finally {
+    miExporting.value = false
+  }
+}
+
+async function runMediaInfoRestore() {
+  miRestoring.value = true
+  try {
+    await restoreMediaInfo({})
+    message.success('MediaInfo 批量恢复任务已提交到后台队列')
+  } catch (e: any) {
+    message.error(e.message || '启动恢复失败')
+  } finally {
+    miRestoring.value = false
+  }
+}
+
+async function saveProxyCfg() {
+  proxySaving.value = true
+  try {
+    const saved = await updateNetProxyConfig(proxyCfg)
+    Object.assign(proxyCfg, saved, { proxy_server_url: '', clear_proxy_server_url: false })
+    message.success('全局代理与局域网发现配置已保存')
+  } catch (e: any) {
+    message.error(e.message || '保存代理配置失败')
+  } finally {
+    proxySaving.value = false
+  }
+}
+
+async function runProxyTest() {
+  proxyTesting.value = true
+  proxyTestRes.value = null
+  try {
+    proxyTestRes.value = await testNetProxy(
+      proxyCfg.proxy_server_url ? { proxy_server_url: proxyCfg.proxy_server_url } : {},
+    )
+  } catch (e: any) {
+    proxyTestRes.value = { ok: false, error: e.message || '测试失败' }
+  } finally {
+    proxyTesting.value = false
+  }
+}
+
+async function saveDeepDeleteCfg() {
+  ddSaving.value = true
+  try {
+    const latest = await getEnhanceConfig()
+    const saved = await updateEnhanceConfig({
+      ...latest,
+      enable_deep_delete: ddCfg.enable_deep_delete,
+      deep_delete_allowed_paths: ddCfg.deep_delete_allowed_paths,
+    })
+    ddCfg.enable_deep_delete = Boolean(saved.enable_deep_delete)
+    ddCfg.deep_delete_allowed_paths = Array.isArray(saved.deep_delete_allowed_paths) ? [...saved.deep_delete_allowed_paths] : []
+    message.success('深度删除安全策略已保存')
+  } catch (e: any) {
+    message.error(e.message || '保存失败')
+  } finally {
+    ddSaving.value = false
+  }
+}
+
+async function confirmRunMaintenance() {
+  maintRunning.value = true
+  try {
+    await runDatabaseMaintenance()
+    showMaintConfirm.value = false
+    message.success('一键数据库维护任务已提交，请在「后台任务」页查看进度')
+  } catch (e: any) {
+    message.error(e.message || '提交维护任务失败')
+  } finally {
+    maintRunning.value = false
+  }
+}
+
+async function saveLogCfg() {
+  logSaving.value = true
+  try {
+    const saved = await updateLoggingConfig(logCfg)
+    Object.assign(logCfg, saved)
+    message.success('日志配置已保存')
+    await loadLogEntries()
+  } catch (e: any) {
+    message.error(e.message || '保存日志配置失败')
+  } finally {
+    logSaving.value = false
+  }
+}
+
+async function loadLogEntries() {
+  logLoading.value = true
+  try {
+    const res = await getLoggingEntries(200)
+    logEntries.value = res.entries || []
+  } catch {
+    // ignore
+  } finally {
+    logLoading.value = false
+  }
 }
 
 function addPathMapping() {
@@ -623,7 +1008,7 @@ async function deleteKey(id: string) {
 }
 
 onMounted(async () => {
-  await load()
+  await Promise.all([load(), loadOpsExtras()])
   // Reattach to a migration started before this page load, so a refresh never hides progress.
   let saved = ''
   try {

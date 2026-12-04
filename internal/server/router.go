@@ -8,7 +8,9 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"emby-lite/internal/audit"
 	"emby-lite/internal/auth"
@@ -17,13 +19,19 @@ import (
 	"emby-lite/internal/config"
 	"emby-lite/internal/cover"
 	"emby-lite/internal/database"
+	"emby-lite/internal/discovery"
 	"emby-lite/internal/emby"
+	"emby-lite/internal/enhance"
 	"emby-lite/internal/files"
 	imgpipe "emby-lite/internal/image"
+	"emby-lite/internal/introskip"
+	"emby-lite/internal/logging"
+	"emby-lite/internal/mediainfo"
 	"emby-lite/internal/migration"
 	"emby-lite/internal/model"
 	"emby-lite/internal/monitor"
 	"emby-lite/internal/nativeprobe"
+	"emby-lite/internal/netproxy"
 	"emby-lite/internal/playback"
 	"emby-lite/internal/scanner"
 	"emby-lite/internal/scheduler"
@@ -53,6 +61,12 @@ type Server struct {
 	Scheduler *scheduler.Scheduler
 	Webhooks  *webhook.Dispatcher
 	STRM302   *strm302.Manager
+	NetProxy  *netproxy.Manager
+	MediaInfo *mediainfo.Service
+	IntroSkip *introskip.Service
+	Enhance   *enhance.Service
+	Logging   *logging.Manager
+	Discovery *discovery.Responder
 }
 
 func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
@@ -62,9 +76,12 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		gin.SetMode(gin.ReleaseMode)
 	}
 
+	netProxyMgr := netproxy.NewManager(db)
 	prober := nativeprobe.New(nativeprobe.Options{
 		EnableFFprobeFallback: true,
 		FFprobePath:           cfg.Media.FFprobePath,
+		HTTPClient:            netProxyMgr.NewHTTPClient(25 * time.Second),
+		TempDir:               filepath.Join(cfg.Storage.CacheDir, "iso-probe"),
 	})
 	imgPipeline := imgpipe.NewPipeline(cfg.Storage.CacheDir)
 	videoExtractor := imgpipe.NewVideoExtractor(imgpipe.ExtractorOptions{
@@ -85,7 +102,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	pbSvc := playback.NewService(db, authSvc, cfg)
 	strmMgr := strm302.NewManager(db, cacheStore)
 	pbSvc.SetSTRM302(strmMgr)
-	scanSvc.SetSTRMProbeResolver(func(ctx context.Context, src *model.MediaSource) (string, string, error) {
+	strmProbeResolve := func(ctx context.Context, src *model.MediaSource) (string, string, error) {
 		const probeUA = "Emby-Lite-Probe/1.0"
 		res, err := strmMgr.ResolveForProbe(ctx, src.StrmURL, probeUA)
 		if err != nil {
@@ -95,18 +112,100 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 			return res.TargetURL, probeUA, nil
 		}
 		return src.StrmURL, probeUA, nil
-	}, strmMgr.ProbeConcurrency)
+	}
+	scanSvc.SetSTRMProbeResolver(strmProbeResolve, strmMgr.ProbeConcurrency)
+	mediaInfoSvc := mediainfo.NewService(db, prober, cfg.Storage.DataDir)
+	mediaInfoSvc.SetSTRMResolver(strmProbeResolve)
+	scanSvc.SetMediaInfoRestoreFunc(func(filePath, itemType, tmdbID string) (*nativeprobe.Result, bool) {
+		res, _, ok := mediaInfoSvc.TryRestoreFromJSON(mediainfo.PathInput{
+			MediaPath: filePath,
+			ItemType:  itemType,
+			TMDBID:    tmdbID,
+		})
+		return res, ok
+	})
 	scraperSvc := scraper.NewService(db)
+	scraperSvc.SetNetProxy(netProxyMgr)
+	scraperSvc.SetDataDir(cfg.Storage.DataDir)
 	fileMgr := files.NewManager(db, cfg)
 	backupSvc := backup.NewService(db, cfg.Storage.BackupDir)
 	migSvc := migration.NewService(db)
 	auditLog := audit.NewLogger(db)
 	taskQueue := task.NewQueue(db)
+	enhanceSvc := enhance.NewService(db)
+	logMgr := logging.NewManager(db)
 	webhookDisp := webhook.NewDispatcher(db, cfg)
+	webhookDisp.SetHTTPClient(netProxyMgr.NewHTTPClient(10 * time.Second))
+	webhookDisp.SetTakeOverLibraryNewFunc(func() bool {
+		c := enhanceSvc.GetConfig()
+		return c.EnableNotificationEnhance && c.TakeOverSystemLibraryNew
+	})
+
+	introSkipSvc := introskip.NewService(db, cfg.Storage.DataDir, cfg.Media.FFmpegPath)
+	introSkipSvc.SetHTTPClient(netProxyMgr.NewHTTPClient(12 * time.Second))
+	introSkipSvc.SetSTRMResolver(strmProbeResolve)
+	introSkipSvc.SetMarkerUpdateHook(func(ev introskip.MarkerUpdateEvent) {
+		if ev.Item == nil {
+			return
+		}
+		title := fmt.Sprintf("片头片尾打标更新：%s", ev.Item.Name)
+		desc := fmt.Sprintf("类型=%s，来源=%s，影响集数=%d", ev.Kind, ev.Source, ev.AffectedEpisodes)
+		webhookDisp.EmitIntroSkipUpdate(ev.User, ev.Item, title, desc)
+	})
+	mediaInfoSvc.SetChaptersAppliedHook(func(item *model.Item, chapters []nativeprobe.ChapterInfo) {
+		introSkipSvc.ApplyEmbeddedChaptersForItem(item, chapters)
+	})
 
 	scanSvc.SetLibraryChangeHook(func(libraryID string, addedItemIDs []string, removed []scanner.RemovedItemSnapshot) {
 		if len(addedItemIDs) > 0 {
 			webhookDisp.EmitLibraryAdded(libraryID, addedItemIDs)
+			if enhanceSvc.GetConfig().EnableNotificationEnhance {
+				emitFavoritesUpdateForAddedEpisodes(db, webhookDisp, libraryID, addedItemIDs)
+			}
+			var lib model.Library
+			if err := db.Read().Select("id, kind, metadata_options_json").Where("id = ?", libraryID).First(&lib).Error; err == nil && lib.Kind != "boxsets" {
+				opts := lib.EffectiveMetadataOptions()
+				if opts.IngestExtractMediaInfo {
+					for _, id := range addedItemIDs {
+						if !mediaInfoSvc.HasValidMediaInfo(id) {
+							mediaInfoSvc.EnqueueExtractItem(id, "ingest", false)
+						}
+					}
+				}
+				if opts.IngestScanIntro || introSkipSvc.GetConfig().ScanIntroOnFavorite {
+					var addedEps []model.Item
+					_ = db.Read().Where("id IN ? AND type = 'Episode' AND soft_deleted_at IS NULL", addedItemIDs).Find(&addedEps).Error
+					seenSeasons := make(map[string]bool)
+					for _, ep := range addedEps {
+						if ep.SeriesID == "" {
+							continue
+						}
+						shouldScan := opts.IngestScanIntro
+						if !shouldScan && introSkipSvc.GetConfig().ScanIntroOnFavorite {
+							var favCount int64
+							db.Read().Model(&model.UserData{}).
+								Where("item_id IN ? AND is_favorite = ?", []string{ep.SeriesID, ep.ID}, true).
+								Count(&favCount)
+							if favCount > 0 {
+								shouldScan = true
+								if !mediaInfoSvc.HasValidMediaInfo(ep.ID) {
+									mediaInfoSvc.EnqueueExtractItem(ep.ID, "favorite_ingest", false)
+								}
+							}
+						}
+						if shouldScan {
+							key := fmt.Sprintf("%s:%d", ep.SeriesID, ep.SeasonNum)
+							if !seenSeasons[key] {
+								seenSeasons[key] = true
+								_, _, _ = taskQueue.Enqueue("scan_intro", 4, map[string]any{
+									"series_id":  ep.SeriesID,
+									"season_num": ep.SeasonNum,
+								}, fmt.Sprintf("新集入库扫描片头（S%02d）", ep.SeasonNum))
+							}
+						}
+					}
+				}
+			}
 		}
 		if len(removed) > 0 {
 			snaps := make([]webhook.DeletedItemSnapshot, len(removed))
@@ -116,6 +215,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 					Path:      r.Path,
 					Container: r.Container,
 				}
+				mediaInfoSvc.OnItemRemoved(&r.Item, []string{r.Path})
 			}
 			webhookDisp.EmitLibraryDeleted(libraryID, snaps)
 		}
@@ -158,7 +258,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 			return
 		}
 		opts := lib.EffectiveMetadataOptions()
-		if lib.Kind == "boxsets" || !opts.AutoScrapeOnScan || (!opts.HasMetadataFetcher(model.FetcherTMDB) && !opts.HasImageFetcher(model.FetcherTMDB)) {
+		if lib.Kind == "boxsets" || (!opts.AutoScrapeOnScan && !opts.IngestRefreshMetadata) || (!opts.HasMetadataFetcher(model.FetcherTMDB) && !opts.HasImageFetcher(model.FetcherTMDB)) {
 			return
 		}
 		msg := "扫描后自动刮削 TMDB"
@@ -246,6 +346,121 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		})
 		return err
 	})
+	taskQueue.Register("export_mediainfo", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
+		var p struct {
+			LibraryIDs []string `json:"library_ids"`
+		}
+		_ = json.Unmarshal(payload, &p)
+		stats, err := mediaInfoSvc.ExportLibrary(ctx, p.LibraryIDs, func(progress, total int, msg string) {
+			report(progress, total, msg)
+		})
+		if err == nil && stats != nil {
+			report(stats.Total, stats.Total, fmt.Sprintf("媒体信息备份完成：成功 %d，跳过 %d，失败 %d", stats.Succeeded, stats.Skipped, stats.Failed))
+		}
+		return err
+	})
+	taskQueue.Register("restore_mediainfo", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
+		var p struct {
+			LibraryIDs []string `json:"library_ids"`
+		}
+		_ = json.Unmarshal(payload, &p)
+		stats, err := mediaInfoSvc.RestoreLibrary(ctx, p.LibraryIDs, func(progress, total int, msg string) {
+			report(progress, total, msg)
+		})
+		if err == nil && stats != nil {
+			report(stats.Total, stats.Total, fmt.Sprintf("媒体信息恢复完成：成功 %d，跳过 %d，失败 %d", stats.Succeeded, stats.Skipped, stats.Failed))
+		}
+		return err
+	})
+	taskQueue.Register("scan_intro", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
+		var p struct {
+			ItemID    string `json:"item_id"`
+			SeriesID  string `json:"series_id"`
+			SeasonNum *int   `json:"season_num"`
+			LibraryID string `json:"library_id"`
+		}
+		_ = json.Unmarshal(payload, &p)
+		switch {
+		case p.ItemID != "":
+			matched, err := introSkipSvc.ScanItem(ctx, p.ItemID)
+			if err == nil {
+				if matched {
+					report(1, 1, "单条目片头扫描完成：已更新标记")
+				} else {
+					report(1, 1, "单条目片头扫描完成：未发现新标记")
+				}
+			}
+			return err
+		case p.SeriesID != "" && p.SeasonNum != nil:
+			st, err := introSkipSvc.ScanSeason(ctx, p.SeriesID, *p.SeasonNum, func(progress, total int, msg string) {
+				report(progress, total, msg)
+			})
+			if err == nil && st != nil {
+				report(st.EpisodesTotal, st.EpisodesTotal, fmt.Sprintf("季片头扫描完成：命中 %d 集（指纹 %d 集）", st.MatchedEpisodes, st.Fingerprinted))
+			}
+			return err
+		case p.SeriesID != "":
+			matched, err := introSkipSvc.ScanSeries(ctx, p.SeriesID, func(progress, total int, msg string) {
+				report(progress, total, msg)
+			})
+			if err == nil {
+				report(1, 1, fmt.Sprintf("剧集片头扫描完成：共命中 %d 集", matched))
+			}
+			return err
+		case p.LibraryID != "":
+			var seriesIDs []string
+			_ = db.Read().Model(&model.Item{}).
+				Where("library_id = ? AND type = 'Series' AND soft_deleted_at IS NULL", p.LibraryID).
+				Pluck("id", &seriesIDs).Error
+			totalMatched := 0
+			for idx, sid := range seriesIDs {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				m, _ := introSkipSvc.ScanSeries(ctx, sid, nil)
+				totalMatched += m
+				report(idx+1, len(seriesIDs), fmt.Sprintf("媒体库片头扫描：%d / %d 部剧（命中 %d 集）", idx+1, len(seriesIDs), totalMatched))
+			}
+			return nil
+		default:
+			return nil
+		}
+	})
+	taskQueue.Register("submit_intro_markers", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
+		var p struct {
+			Days       int      `json:"days"`
+			LibraryIDs []string `json:"library_ids"`
+		}
+		_ = json.Unmarshal(payload, &p)
+		st, err := introSkipSvc.SubmitRecentMarkers(ctx, p.Days, p.LibraryIDs, func(progress, total int, msg string) {
+			report(progress, total, msg)
+		})
+		if err == nil && st != nil {
+			report(st.Total, st.Total, fmt.Sprintf("片头片尾共享完成：已提交 %d，跳过 %d，失败 %d", st.Submitted, st.Skipped, st.Failed))
+		}
+		return err
+	})
+	taskQueue.Register("refresh_recent_metadata", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
+		opts := scraperSvc.GetRecentRefreshConfig()
+		_ = json.Unmarshal(payload, &opts)
+		st, err := scraperSvc.RefreshRecentMetadata(ctx, opts, func(progress, total int, msg string) {
+			report(progress, total, msg)
+		})
+		if err == nil && st != nil {
+			report(st.Total, st.Total, fmt.Sprintf("最近入库元数据刷新完成：刷新 %d，剧集 %d，跳过 %d，失败 %d", st.Refreshed, st.EpisodesRefreshed, st.Skipped, st.Failed))
+		}
+		return err
+	})
+	taskQueue.Register("maintain_database", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
+		rep, err := enhanceSvc.MaintainDatabase(ctx, func(progress, total int, msg string) {
+			report(progress, total, msg)
+		})
+		if err == nil && rep != nil {
+			report(rep.ItemsProcessed, rep.ItemsProcessed, fmt.Sprintf("数据库维护完成：更新排序 %d，失效图片 %d，合并重复演职员 %d",
+				rep.SortNamesUpdated, rep.BrokenImagesRemoved, rep.DuplicatePeopleRemoved))
+		}
+		return err
+	})
 	taskQueue.Register("migrate_emby", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
 		var req migration.EmbyMigrationRequest
 		if err := json.Unmarshal(payload, &req); err != nil {
@@ -316,6 +531,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	if err := libMonitor.Start(); err != nil {
 		slog.Warn("failed to start realtime library monitor", "err", err)
 	}
+	libMonitor.SetStrmChangeHook(mediaInfoSvc.OnStrmPathChanged)
 	scraperSvc.SetFileChangeHooks(libMonitor.ReportFileSystemChangeBeginning, libMonitor.ReportFileSystemChangeComplete)
 
 	libScheduler := scheduler.New(db, taskQueue, scanSvc)
@@ -324,11 +540,21 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	embyHandler := emby.NewHandler(db, cacheStore, cfg, authSvc, scanSvc, pbSvc, imgPipeline, scraperSvc)
 	embyHandler.SetAutomation(libMonitor, libScheduler, taskQueue)
 	embyHandler.SetWebhooks(webhookDisp)
+	embyHandler.SetMediaInfo(mediaInfoSvc)
+	embyHandler.SetIntroSkip(introSkipSvc)
+	embyHandler.SetEnhance(enhanceSvc)
+	embyHandler.SetLogging(logMgr)
+	embyHandler.SetNetProxy(netProxyMgr)
 	adminHandler := NewAdminHandler(db, cacheStore, cfg, authSvc, scanSvc, pbSvc, taskQueue, imgPipeline, scraperSvc, fileMgr, backupSvc, migSvc, auditLog)
 	adminHandler.SetAutomation(libMonitor, libScheduler)
 	adminHandler.SetCoverService(coverSvc)
 	adminHandler.SetWebhooks(webhookDisp)
 	adminHandler.SetSTRM302(strmMgr)
+	adminHandler.SetNetProxy(netProxyMgr)
+	adminHandler.SetMediaInfo(mediaInfoSvc)
+	adminHandler.SetIntroSkip(introSkipSvc)
+	adminHandler.SetEnhance(enhanceSvc)
+	adminHandler.SetLogging(logMgr)
 
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -351,6 +577,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		webAPI.PUT("/home-settings", embyHandler.RequireAuth(), embyHandler.UpdateWebHomeSettings)
 		webAPI.GET("/external-play/:itemId", adminHandler.ExternalPlay)
 		webAPI.GET("/intro/:itemId", adminHandler.GetItemIntroWeb)
+		webAPI.GET("/items/:itemId/missing-episodes", embyHandler.RequireAuth(), adminHandler.GetItemMissingEpisodesWeb)
 	}
 
 	// Admin console APIs (strictly admin session only)
@@ -397,6 +624,12 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		adminAPI.POST("/scraper/search", adminHandler.ManualTMDBSearch)
 		adminAPI.POST("/scraper/queue/:itemId/resolve", adminHandler.ResolveManualMatch)
 		adminAPI.POST("/scraper/queue/:itemId/ignore", adminHandler.IgnoreManualMatch)
+		adminAPI.GET("/scraper/enhance", adminHandler.GetScraperEnhanceConfig)
+		adminAPI.PUT("/scraper/enhance", adminHandler.UpdateScraperEnhanceConfig)
+		adminAPI.GET("/scraper/recent-refresh/config", adminHandler.GetRecentRefreshConfig)
+		adminAPI.PUT("/scraper/recent-refresh/config", adminHandler.UpdateRecentRefreshConfig)
+		adminAPI.POST("/scraper/recent-refresh/run", adminHandler.RunRecentMetadataRefresh)
+		adminAPI.POST("/items/:id/scrape-episodes", adminHandler.ScrapeSeriesEpisodes)
 
 		adminAPI.GET("/metadata/:itemId", adminHandler.GetItemMetadata)
 		adminAPI.PUT("/metadata/:itemId", adminHandler.UpdateItemMetadata)
@@ -446,6 +679,34 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		adminAPI.PUT("/strm302/config", adminHandler.UpdateSTRM302Config)
 		adminAPI.POST("/strm302/test", adminHandler.TestSTRM302)
 		adminAPI.DELETE("/strm302/cache", adminHandler.ClearSTRM302Cache)
+
+		adminAPI.GET("/netproxy/config", adminHandler.GetNetProxyConfig)
+		adminAPI.PUT("/netproxy/config", adminHandler.UpdateNetProxyConfig)
+		adminAPI.POST("/netproxy/test", adminHandler.TestNetProxy)
+
+		adminAPI.GET("/mediainfo/config", adminHandler.GetMediaInfoConfig)
+		adminAPI.PUT("/mediainfo/config", adminHandler.UpdateMediaInfoConfig)
+		adminAPI.GET("/mediainfo/status", adminHandler.GetMediaInfoStatus)
+		adminAPI.POST("/mediainfo/export", adminHandler.ExportMediaInfo)
+		adminAPI.POST("/mediainfo/restore", adminHandler.RestoreMediaInfo)
+		adminAPI.POST("/items/:id/mediainfo/extract", adminHandler.ExtractItemMediaInfo)
+		adminAPI.DELETE("/items/:id/mediainfo/json", adminHandler.DeleteItemMediaInfoJSON)
+		adminAPI.GET("/items/:id/mediainfo/diagnose", adminHandler.DiagnoseItemMediaInfo)
+
+		adminAPI.GET("/introskip/config", adminHandler.GetIntroSkipConfig)
+		adminAPI.PUT("/introskip/config", adminHandler.UpdateIntroSkipConfig)
+		adminAPI.POST("/introskip/scan", adminHandler.ScanIntroSkip)
+		adminAPI.POST("/introskip/submit", adminHandler.SubmitIntroSkipMarkers)
+		adminAPI.POST("/items/:id/intro/set", adminHandler.SetItemIntroManual)
+		adminAPI.DELETE("/items/:id/intro", adminHandler.ClearItemIntro)
+
+		adminAPI.GET("/enhance/config", adminHandler.GetEnhanceConfig)
+		adminAPI.PUT("/enhance/config", adminHandler.UpdateEnhanceConfig)
+		adminAPI.GET("/logging/config", adminHandler.GetLoggingConfig)
+		adminAPI.PUT("/logging/config", adminHandler.UpdateLoggingConfig)
+		adminAPI.GET("/logging/entries", adminHandler.GetLoggingEntries)
+		adminAPI.POST("/maintenance/run", adminHandler.RunDatabaseMaintenance)
+		adminAPI.DELETE("/items/:id", adminHandler.DeleteAdminItem)
 	}
 
 	// Restricted Admin File Manager (/api/files/*)
@@ -481,10 +742,95 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		Scheduler: libScheduler,
 		Webhooks:  webhookDisp,
 		STRM302:   strmMgr,
+		NetProxy:  netProxyMgr,
+		MediaInfo: mediaInfoSvc,
+		IntroSkip: introSkipSvc,
+		Enhance:   enhanceSvc,
+		Logging:   logMgr,
+	}
+}
+
+// StartDiscovery binds the Emby UDP 7359 LAN server discovery responder.
+func (s *Server) StartDiscovery(listenAddr string) error {
+	httpPort := "8096"
+	if addr := strings.TrimSpace(s.Cfg.Server.ListenAddr); addr != "" {
+		if idx := strings.LastIndex(addr, ":"); idx >= 0 && idx+1 < len(addr) {
+			httpPort = addr[idx+1:]
+		}
+	}
+	resp := discovery.NewResponder(listenAddr, httpPort, func() (string, string, string) {
+		sid := s.DB.GetSetting("server_id", "emby-lite-server")
+		sname := s.DB.GetSetting("server_name", s.Cfg.Server.ServerName)
+		custom := ""
+		if s.NetProxy != nil {
+			custom = s.NetProxy.CustomLocalDiscoveryAddress()
+		}
+		return sid, sname, custom
+	})
+	if err := resp.Start(); err != nil {
+		return err
+	}
+	s.Discovery = resp
+	return nil
+}
+
+func emitFavoritesUpdateForAddedEpisodes(db *database.DB, disp *webhook.Dispatcher, libraryID string, addedItemIDs []string) {
+	if db == nil || disp == nil || len(addedItemIDs) == 0 {
+		return
+	}
+	var addedEps []model.Item
+	if err := db.Read().Where("id IN ? AND type = 'Episode' AND soft_deleted_at IS NULL AND series_id <> ''", addedItemIDs).Find(&addedEps).Error; err != nil || len(addedEps) == 0 {
+		return
+	}
+	epsBySeries := make(map[string][]model.Item)
+	seriesIDs := make([]string, 0)
+	for _, ep := range addedEps {
+		if _, exists := epsBySeries[ep.SeriesID]; !exists {
+			seriesIDs = append(seriesIDs, ep.SeriesID)
+		}
+		epsBySeries[ep.SeriesID] = append(epsBySeries[ep.SeriesID], ep)
+	}
+	var favRows []model.UserData
+	if err := db.Read().Where("item_id IN ? AND is_favorite = ?", seriesIDs, true).Find(&favRows).Error; err != nil || len(favRows) == 0 {
+		return
+	}
+	var seriesRows []model.Item
+	_ = db.Read().Where("id IN ? AND soft_deleted_at IS NULL", seriesIDs).Find(&seriesRows).Error
+	seriesMap := make(map[string]model.Item, len(seriesRows))
+	for _, s := range seriesRows {
+		seriesMap[s.ID] = s
+	}
+	userIDSet := make(map[string]bool)
+	userIDs := make([]string, 0, len(favRows))
+	for _, fr := range favRows {
+		if !userIDSet[fr.UserID] {
+			userIDSet[fr.UserID] = true
+			userIDs = append(userIDs, fr.UserID)
+		}
+	}
+	var users []model.User
+	_ = db.Read().Where("id IN ?", userIDs).Find(&users).Error
+	userMap := make(map[string]model.User, len(users))
+	for _, u := range users {
+		userMap[u.ID] = u
+	}
+	for _, fr := range favRows {
+		ser, okS := seriesMap[fr.ItemID]
+		usr, okU := userMap[fr.UserID]
+		if !okS || !okU {
+			continue
+		}
+		disp.EmitFavoritesUpdate(libraryID, &usr, &ser, epsBySeries[fr.ItemID])
 	}
 }
 
 func (s *Server) Close() {
+	if s.Discovery != nil {
+		s.Discovery.Stop()
+	}
+	if s.MediaInfo != nil {
+		s.MediaInfo.Close()
+	}
 	if s.Scheduler != nil {
 		s.Scheduler.Stop()
 	}
@@ -562,6 +908,9 @@ func registerEmbyRoutes(r *gin.Engine, h *emby.Handler) {
 		authed.GET("/system/configuration", h.SystemConfiguration)
 		authed.GET("/system/wakeonlaninfo", h.EmptyArray)
 		authed.GET("/system/activitylog/entries", h.EmptyItemsResult)
+		authed.GET("/system/logs", h.GetSystemLogs)
+		authed.GET("/system/logs/log", h.GetSystemLogFile)
+		authed.GET("/system/logs/:name", h.GetSystemLogFile)
 		authed.GET("/web/configurationpages", h.EmptyArray)
 		authed.GET("/users/me", h.UserMe)
 		authed.GET("/users/:userId", h.GetUser)
@@ -636,6 +985,8 @@ func registerEmbyRoutes(r *gin.Engine, h *emby.Handler) {
 		authed.GET("/users/:userId/shows/:seriesId/episodes", h.GetEpisodes)
 		authed.GET("/shows/nextup", h.GetNextUp)
 		authed.GET("/users/:userId/shows/nextup", h.GetNextUp)
+		authed.GET("/shows/missing", h.GetMissingEpisodes)
+		authed.GET("/users/:userId/shows/missing", h.GetMissingEpisodes)
 		authed.GET("/shows/upcoming", h.EmptyItemsResult)
 		authed.GET("/users/:userId/shows/upcoming", h.EmptyItemsResult)
 		authed.GET("/movies/recommendations", h.EmptyArray)
@@ -741,7 +1092,7 @@ var embyPrefixCtxKey = embyPrefixCtxKeyType{}
 // embyPathNormalizerMiddleware strips /emby prefix, collapses duplicate slashes and trailing slashes,
 // and folds known Emby route keywords to lowercase while preserving dynamic IDs intact.
 var embyKeywords = map[string]bool{
-	"system": true, "ping": true, "info": true, "public": true, "endpoint": true, "configuration": true, "wakeonlaninfo": true, "activitylog": true, "entries": true,
+	"system": true, "ping": true, "info": true, "public": true, "endpoint": true, "configuration": true, "wakeonlaninfo": true, "activitylog": true, "entries": true, "logs": true, "log": true,
 	"startup": true, "complete": true, "quickconnect": true, "enabled": true,
 	"branding": true, "css": true, "css.css": true,
 	"localization": true, "options": true, "cultures": true, "countries": true, "parentalratings": true,
@@ -755,7 +1106,7 @@ var embyKeywords = map[string]bool{
 	"remoteimages": true, "providers": true,
 	"mediasegments": true, "search": true, "hints": true,
 	"userdata": true, "playeditems": true, "favoriteitems": true, "delete": true, "hidefromresume": true, "groupingoptions": true,
-	"shows": true, "series": true, "seasons": true, "episodes": true, "nextup": true, "upcoming": true,
+	"shows": true, "series": true, "seasons": true, "episodes": true, "nextup": true, "upcoming": true, "missing": true,
 	"movies": true, "recommendations": true, "genres": true, "musicgenres": true, "tags": true, "studios": true, "persons": true,
 	"artists": true, "albumartists": true, "livetv": true, "recordings": true,
 	"displaypreferences": true, "videos": true, "additionalparts": true, "subtitles": true, "scheduledtasks": true, "running": true, "triggers": true,

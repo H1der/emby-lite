@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"emby-lite/internal/auth"
+	"emby-lite/internal/enhance"
 	"emby-lite/internal/model"
 	"emby-lite/internal/playback"
 )
@@ -585,6 +586,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 	}
 
 	// 3. Batch-load UserData + Series/Season UnplayedItemCount.
+	enhCfg := h.enhanceConfig()
 	userDataByItem := make(map[string]model.UserData, len(itemIDs))
 	if uid != "" {
 		var uds []model.UserData
@@ -603,7 +605,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		uq := rdb.Table("items").
 			Select("series_id AS owner_id, COUNT(*) AS cnt").
 			Where("series_id IN ? AND type = ? AND soft_deleted_at IS NULL", allSeriesIDs, "Episode")
-		if uid != "" {
+		if uid != "" && !enhCfg.EnableSeriesTotalEpisodeCount {
 			uq = uq.Where("NOT EXISTS (SELECT 1 FROM user_data ud WHERE ud.user_id = ? AND ud.item_id = items.id AND ud.played = ?)", uid, true)
 		}
 		_ = uq.Group("series_id").Scan(&rows).Error
@@ -621,7 +623,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		uq := rdb.Table("items").
 			Select("season_id AS owner_id, COUNT(*) AS cnt").
 			Where("season_id IN ? AND type = ? AND soft_deleted_at IS NULL", allSeasonIDs, "Episode")
-		if uid != "" {
+		if uid != "" && !enhCfg.EnableSeriesTotalEpisodeCount {
 			uq = uq.Where("NOT EXISTS (SELECT 1 FROM user_data ud WHERE ud.user_id = ? AND ud.item_id = items.id AND ud.played = ?)", uid, true)
 		}
 		_ = uq.Group("season_id").Scan(&rows).Error
@@ -686,6 +688,9 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		chaptersByItem = make(map[string][]model.ItemChapter, len(itemIDs))
 		var allChapters []model.ItemChapter
 		_ = rdb.Where("item_id IN ?", itemIDs).Order("item_id, index_num").Find(&allChapters).Error
+		if h.introskip != nil {
+			allChapters = h.introskip.FilterChaptersIfEnabled(allChapters)
+		}
 		for _, c := range allChapters {
 			chaptersByItem[c.ItemID] = append(chaptersByItem[c.ItemID], c)
 		}
@@ -716,14 +721,23 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		}
 		embyPersonImgCache := make(map[string]bool)
 		peopleByItem = make(map[string][]map[string]any, len(itemIDs))
+		hideNoImg := enhCfg.HideNoImage()
+		hideNonActors := enhCfg.HideNonActors()
 		for _, pr := range pRows {
+			if hideNonActors && !strings.EqualFold(pr.RoleType, "Actor") && !strings.EqualFold(pr.RoleType, "GuestStar") {
+				continue
+			}
+			hasImg := h.personHasPrimaryImage(reqCtx, metaDir, canTMDB, pr.PersonID, pr.Name, pr.TMDBID, pr.ThumbPath, embyPersonImgCache)
+			if hideNoImg && !hasImg {
+				continue
+			}
 			pe := map[string]any{
 				"Id":   pr.PersonID,
 				"Name": pr.Name,
 				"Role": pr.RoleName,
 				"Type": pr.RoleType,
 			}
-			if h.personHasPrimaryImage(reqCtx, metaDir, canTMDB, pr.PersonID, pr.Name, pr.TMDBID, pr.ThumbPath, embyPersonImgCache) {
+			if hasImg {
 				pe["PrimaryImageTag"] = h.signTag(p, pr.PersonID, "Primary", "person")
 			}
 			peopleByItem[pr.ItemID] = append(peopleByItem[pr.ItemID], pe)
@@ -732,6 +746,15 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 
 	if mask.MediaSources && len(playableItems) > 0 {
 		mediaSourcesByItem = h.playback.BuildMediaSourcesBatch(r, p, playableItems)
+		if enhCfg.EnablePlaybackMediaSourceName {
+			for _, srcs := range mediaSourcesByItem {
+				for _, ms := range srcs {
+					if name := enhance.FormatBeautifiedMediaSourceName(ms); name != "" {
+						ms["Name"] = name
+					}
+				}
+			}
+		}
 	} else if needLightSource && len(playableItems) > 0 {
 		playIDs := make([]string, len(playableItems))
 		for i := range playableItems {
@@ -1126,7 +1149,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		if item.Type == "Episode" {
 			aspectRatio = 16.0 / 9.0
 		}
-		if primaryImgWidth > 0 && primaryImgHeight > 0 {
+		if primaryImgWidth > 0 && primaryImgHeight > 0 && !(item.Type == "Episode" && enhCfg.EnableEpisodeImageAspectRatioOptimize) {
 			aspectRatio = float64(primaryImgWidth) / float64(primaryImgHeight)
 		}
 
@@ -1319,9 +1342,15 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 				m["ParentPrimaryImageTag"] = seriesPrimaryTag
 			}
 			if _, hasOwnPrimary := m["PrimaryImageItemId"]; !hasOwnPrimary && rh.seriesID != "" {
-				m["PrimaryImageItemId"] = rh.seriesID
-				if seriesPrimaryTag != "" {
-					m["PrimaryImageTag"] = seriesPrimaryTag
+				if enhCfg.EnableEpisodeBackdropFallback && len(parentBackdrops) > 0 {
+					m["PrimaryImageItemId"] = item.ID
+					m["PrimaryImageTag"] = parentBackdrops[0]
+					imageTags["Primary"] = parentBackdrops[0]
+				} else {
+					m["PrimaryImageItemId"] = rh.seriesID
+					if seriesPrimaryTag != "" {
+						m["PrimaryImageTag"] = seriesPrimaryTag
+					}
 				}
 			}
 			if len(parentBackdrops) > 0 {

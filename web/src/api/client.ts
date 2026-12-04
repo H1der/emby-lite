@@ -30,7 +30,7 @@ export async function apiFetch<T = any>(path: string, init: RequestInit = {}): P
   }
   headers.set(
     'X-Emby-Authorization',
-    `MediaBrowser Client="Emby-Lite Web", Device="Browser", DeviceId="${getDeviceId()}", Version="0.3.33"`,
+    `MediaBrowser Client="Emby-Lite Web", Device="Browser", DeviceId="${getDeviceId()}", Version="0.3.34"`,
   )
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
@@ -145,3 +145,70 @@ export function itemImageUrl(
   if (token) params.set('api_key', token)
   return `/emby/Items/${encodeURIComponent(itemId)}/Images/${kind}?${params.toString()}`
 }
+
+// --- Phase 1–4 MediaInfoKeeper Integrated APIs ---
+
+export const getNetProxyConfig = () => apiFetch('/api/admin/netproxy/config')
+export const updateNetProxyConfig = (body: any) =>
+  apiFetch('/api/admin/netproxy/config', { method: 'PUT', body: JSON.stringify(body) })
+export const testNetProxy = (body?: any) =>
+  apiFetch('/api/admin/netproxy/test', { method: 'POST', body: body ? JSON.stringify(body) : '{}' })
+
+export const getMediaInfoConfig = () => apiFetch('/api/admin/mediainfo/config')
+export const updateMediaInfoConfig = (body: any) =>
+  apiFetch('/api/admin/mediainfo/config', { method: 'PUT', body: JSON.stringify(body) })
+export const exportMediaInfo = (body?: any) =>
+  apiFetch('/api/admin/mediainfo/export', { method: 'POST', body: JSON.stringify(body || {}) })
+export const restoreMediaInfo = (body?: any) =>
+  apiFetch('/api/admin/mediainfo/restore', { method: 'POST', body: JSON.stringify(body || {}) })
+export const extractItemMediaInfo = (id: string, force = true) =>
+  apiFetch(`/api/admin/items/${encodeURIComponent(id)}/mediainfo/extract?force=${force ? 'true' : 'false'}`, {
+    method: 'POST',
+  })
+export const deleteItemMediaInfoJSON = (id: string) =>
+  apiFetch(`/api/admin/items/${encodeURIComponent(id)}/mediainfo/json`, { method: 'DELETE' })
+export const diagnoseItemMediaInfo = (id: string) =>
+  apiFetch(`/api/admin/items/${encodeURIComponent(id)}/mediainfo/diagnose`)
+
+export const getIntroSkipConfig = () => apiFetch('/api/admin/introskip/config')
+export const updateIntroSkipConfig = (body: any) =>
+  apiFetch('/api/admin/introskip/config', { method: 'PUT', body: JSON.stringify(body) })
+export const scanIntroSkip = (body?: any) =>
+  apiFetch('/api/admin/introskip/scan', { method: 'POST', body: JSON.stringify(body || {}) })
+export const submitIntroSkipMarkers = (body?: any) =>
+  apiFetch('/api/admin/introskip/submit', { method: 'POST', body: JSON.stringify(body || {}) })
+export const setItemIntroManual = (id: string, body: any) =>
+  apiFetch(`/api/admin/items/${encodeURIComponent(id)}/intro/set`, { method: 'POST', body: JSON.stringify(body) })
+export const clearItemIntro = (id: string, applySeason = false) =>
+  apiFetch(`/api/admin/items/${encodeURIComponent(id)}/intro?apply_season=${applySeason ? 'true' : 'false'}`, {
+    method: 'DELETE',
+  })
+
+export const getScraperEnhanceConfig = () => apiFetch('/api/admin/scraper/enhance')
+export const updateScraperEnhanceConfig = (body: any) =>
+  apiFetch('/api/admin/scraper/enhance', { method: 'PUT', body: JSON.stringify(body) })
+export const getRecentRefreshConfig = () => apiFetch('/api/admin/scraper/recent-refresh/config')
+export const updateRecentRefreshConfig = (body: any) =>
+  apiFetch('/api/admin/scraper/recent-refresh/config', { method: 'PUT', body: JSON.stringify(body) })
+export const runRecentMetadataRefresh = (body?: any) =>
+  apiFetch('/api/admin/scraper/recent-refresh/run', { method: 'POST', body: body ? JSON.stringify(body) : '{}' })
+export const scrapeSeriesEpisodes = (id: string) =>
+  apiFetch(`/api/admin/items/${encodeURIComponent(id)}/scrape-episodes`, { method: 'POST' })
+export const getItemMissingEpisodes = (id: string) =>
+  apiFetch(`/api/web/items/${encodeURIComponent(id)}/missing-episodes`)
+
+export const getEnhanceConfig = () => apiFetch('/api/admin/enhance/config')
+export const updateEnhanceConfig = (body: any) =>
+  apiFetch('/api/admin/enhance/config', { method: 'PUT', body: JSON.stringify(body) })
+export const getLoggingConfig = () => apiFetch('/api/admin/logging/config')
+export const updateLoggingConfig = (body: any) =>
+  apiFetch('/api/admin/logging/config', { method: 'PUT', body: JSON.stringify(body) })
+export const getLoggingEntries = (limit = 300, reverse?: boolean) => {
+  const params = new URLSearchParams({ limit: String(limit) })
+  if (typeof reverse === 'boolean') params.set('reverse', String(reverse))
+  return apiFetch(`/api/admin/logging/entries?${params.toString()}`)
+}
+export const runDatabaseMaintenance = () => apiFetch('/api/admin/maintenance/run', { method: 'POST' })
+export const deleteAdminItem = (id: string, deep = false) =>
+  apiFetch(`/api/admin/items/${encodeURIComponent(id)}?deep=${deep ? 'true' : 'false'}`, { method: 'DELETE' })
+

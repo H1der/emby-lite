@@ -23,13 +23,20 @@ var (
 )
 
 // LibraryMetadataOptions configures per-library metadata & image fetchers and their priority order,
-// following Jellyfin's per-library LibraryOptions / TypeOptions model.
+// following Jellyfin's per-library LibraryOptions / TypeOptions model, plus MediaInfoKeeper-aligned
+// ingest and merge scopes.
 type LibraryMetadataOptions struct {
-	MetadataFetchers     []string `json:"metadata_fetchers"`
-	MetadataFetcherOrder []string `json:"metadata_fetcher_order"`
-	ImageFetchers        []string `json:"image_fetchers"`
-	ImageFetcherOrder    []string `json:"image_fetcher_order"`
-	AutoScrapeOnScan     bool     `json:"auto_scrape_on_scan"`
+	MetadataFetchers       []string `json:"metadata_fetchers"`
+	MetadataFetcherOrder   []string `json:"metadata_fetcher_order"`
+	ImageFetchers          []string `json:"image_fetchers"`
+	ImageFetcherOrder      []string `json:"image_fetcher_order"`
+	AutoScrapeOnScan       bool     `json:"auto_scrape_on_scan"`
+	IngestExtractMediaInfo bool     `json:"ingest_extract_mediainfo"`
+	IngestRefreshMetadata  bool     `json:"ingest_refresh_metadata"`
+	IngestScanIntro        bool     `json:"ingest_scan_intro"`
+	EnableDoubanRole       bool     `json:"enable_douban_role"`
+	MergeMoviesScope       string   `json:"merge_movies_scope,omitempty"` // folder | library | global
+	MergeSeriesScope       string   `json:"merge_series_scope,omitempty"` // library | global
 }
 
 // DefaultLibraryMetadataOptions returns safe defaults for new and existing libraries:
@@ -37,22 +44,46 @@ type LibraryMetadataOptions struct {
 // is OFF by default so regular libraries do not run ffmpeg on every ingested file.
 func DefaultLibraryMetadataOptions() LibraryMetadataOptions {
 	return LibraryMetadataOptions{
-		MetadataFetchers:     []string{FetcherLocalNFO, FetcherTMDB},
-		MetadataFetcherOrder: append([]string(nil), AllMetadataFetcherOrder...),
-		ImageFetchers:        []string{FetcherLocalImages, FetcherTMDB},
-		ImageFetcherOrder:    append([]string(nil), AllImageFetcherOrder...),
-		AutoScrapeOnScan:     false,
+		MetadataFetchers:       []string{FetcherLocalNFO, FetcherTMDB},
+		MetadataFetcherOrder:   append([]string(nil), AllMetadataFetcherOrder...),
+		ImageFetchers:          []string{FetcherLocalImages, FetcherTMDB},
+		ImageFetcherOrder:      append([]string(nil), AllImageFetcherOrder...),
+		AutoScrapeOnScan:       false,
+		IngestExtractMediaInfo: false,
+		IngestRefreshMetadata:  false,
+		IngestScanIntro:        false,
+		EnableDoubanRole:       false,
+		MergeMoviesScope:       "library",
+		MergeSeriesScope:       "library",
 	}
 }
 
 // Normalize filters unknown fetcher IDs, deduplicates, and ensures order slices contain every known fetcher.
 func (o LibraryMetadataOptions) Normalize() LibraryMetadataOptions {
+	movieScope := strings.ToLower(strings.TrimSpace(o.MergeMoviesScope))
+	switch movieScope {
+	case "folder", "library", "global":
+	default:
+		movieScope = "library"
+	}
+	seriesScope := strings.ToLower(strings.TrimSpace(o.MergeSeriesScope))
+	switch seriesScope {
+	case "library", "global":
+	default:
+		seriesScope = "library"
+	}
 	out := LibraryMetadataOptions{
-		MetadataFetchers:     normalizeFetcherEnabled(o.MetadataFetchers, AllMetadataFetcherOrder),
-		MetadataFetcherOrder: normalizeFetcherOrder(o.MetadataFetcherOrder, AllMetadataFetcherOrder),
-		ImageFetchers:        normalizeFetcherEnabled(o.ImageFetchers, AllImageFetcherOrder),
-		ImageFetcherOrder:    normalizeFetcherOrder(o.ImageFetcherOrder, AllImageFetcherOrder),
-		AutoScrapeOnScan:     o.AutoScrapeOnScan,
+		MetadataFetchers:       normalizeFetcherEnabled(o.MetadataFetchers, AllMetadataFetcherOrder),
+		MetadataFetcherOrder:   normalizeFetcherOrder(o.MetadataFetcherOrder, AllMetadataFetcherOrder),
+		ImageFetchers:          normalizeFetcherEnabled(o.ImageFetchers, AllImageFetcherOrder),
+		ImageFetcherOrder:      normalizeFetcherOrder(o.ImageFetcherOrder, AllImageFetcherOrder),
+		AutoScrapeOnScan:       o.AutoScrapeOnScan,
+		IngestExtractMediaInfo: o.IngestExtractMediaInfo,
+		IngestRefreshMetadata:  o.IngestRefreshMetadata,
+		IngestScanIntro:        o.IngestScanIntro,
+		EnableDoubanRole:       o.EnableDoubanRole,
+		MergeMoviesScope:       movieScope,
+		MergeSeriesScope:       seriesScope,
 	}
 	return out
 }

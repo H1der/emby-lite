@@ -627,6 +627,21 @@ func consolidateMoviesTx(tx *gorm.DB, hasFTS bool, lib *model.Library, stats *Co
 		srcByItem[src.ItemID] = append(srcByItem[src.ItemID], src)
 	}
 
+	libOpts := lib.EffectiveMetadataOptions()
+	folderScopeOnly := strings.EqualFold(strings.TrimSpace(libOpts.MergeMoviesScope), "folder")
+	if !folderScopeOnly && !strings.Contains(lib.MetadataOptionsJSON, `"merge_movies_scope"`) {
+		// Check global enhance.config fallback without creating a package cycle.
+		var setting model.Setting
+		if tx.Where("key = ?", "enhance.config").First(&setting).Error == nil && strings.TrimSpace(setting.Value) != "" {
+			var g struct {
+				MergeMoviesScope string `json:"merge_movies_scope"`
+			}
+			if json.Unmarshal([]byte(setting.Value), &g) == nil && strings.EqualFold(strings.TrimSpace(g.MergeMoviesScope), "folder") {
+				folderScopeOnly = true
+			}
+		}
+	}
+
 	uf := newDSU(n)
 	pids := make([]map[string]string, n)
 	byProvider := make(map[string][]int, n)
@@ -637,18 +652,25 @@ func consolidateMoviesTx(tx *gorm.DB, hasFTS bool, lib *model.Library, stats *Co
 	for i := range movies {
 		m := &movies[i]
 		pids[i] = parseProviderIDMap(m.ProviderIDsJSON)
+		normDir := strings.ToLower(filepath.ToSlash(filepath.Clean(m.DirPath)))
 		for _, pk := range []string{"Tmdb", "Imdb"} {
 			if val := strings.ToLower(strings.TrimSpace(pids[i][pk])); val != "" {
-				byProvider[pk+":"+val] = append(byProvider[pk+":"+val], i)
+				key := pk + ":" + val
+				if folderScopeOnly {
+					if normDir == "" {
+						continue
+					}
+					key = normDir + "|" + key
+				}
+				byProvider[key] = append(byProvider[key], i)
 			}
 		}
 
-		normDir := strings.ToLower(filepath.ToSlash(filepath.Clean(m.DirPath)))
 		normTitle := NormalizeMergeTitle(m.Name)
 		if normDir != "" && normTitle != "" {
 			byDirTitle[normDir+"|"+normTitle] = append(byDirTitle[normDir+"|"+normTitle], i)
 		}
-		if normTitle != "" && m.Year > 0 {
+		if !folderScopeOnly && normTitle != "" && m.Year > 0 {
 			byTitleYear[fmt.Sprintf("%s|%d", normTitle, m.Year)] = append(byTitleYear[fmt.Sprintf("%s|%d", normTitle, m.Year)], i)
 		}
 

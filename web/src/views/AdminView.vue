@@ -158,6 +158,9 @@
                     <n-tag v-if="lib.kind !== 'boxsets' && libHasImageFetcher(lib, 'embedded')" size="tiny" type="info">内嵌封面</n-tag>
                     <n-tag v-if="lib.kind !== 'boxsets' && libHasImageFetcher(lib, 'screen_grabber')" size="tiny" type="info">视频截帧</n-tag>
                     <n-tag v-if="lib.kind !== 'boxsets' && lib.metadata_options?.auto_scrape_on_scan" size="tiny" type="success">入库自动刮削</n-tag>
+                    <n-tag v-if="lib.kind !== 'boxsets' && lib.metadata_options?.ingest_extract_mediainfo" size="tiny" type="info">入库提取MediaInfo</n-tag>
+                    <n-tag v-if="lib.kind !== 'boxsets' && lib.metadata_options?.ingest_scan_intro" size="tiny" type="info">入库扫片头</n-tag>
+                    <n-tag v-if="lib.kind !== 'boxsets' && lib.metadata_options?.enable_douban_role" size="tiny" type="success">豆瓣角色</n-tag>
                     <n-tag v-if="lib.hidden" size="tiny" type="warning">隐藏</n-tag>
                     <n-tag v-if="lib.show_in_my_media === false" size="tiny" type="warning">不显示:我的媒体库</n-tag>
                     <n-tag v-if="lib.show_in_resume === false" size="tiny" type="warning">不显示:继续观看</n-tag>
@@ -203,8 +206,14 @@
       <AdminVirtualAndIntro :libraries="libraries" />
     </div>
 
+    <!-- Tab: Enhance Experience (MediaInfoKeeper Hybrid Panel) -->
+    <div v-if="activeTab === 'enhance'">
+      <AdminEnhancePanel ref="enhancePanelRef" />
+    </div>
+
     <!-- Tab: TMDB & Match Queue -->
-    <div v-if="activeTab === 'scraper'" class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    <div v-if="activeTab === 'scraper'" class="space-y-6">
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <n-card size="small" title="TMDB 刮削配置（凭据加密存储，只写不回显）">
         <n-form label-placement="top" size="small" @submit.prevent="saveTMDB">
           <n-form-item>
@@ -306,6 +315,68 @@
           </div>
         </div>
       </n-card>
+      </div>
+
+      <!-- Phase 3: TMDB Enhance, Episode Groups, Douban Roles & Recent Metadata Refresh -->
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <n-card size="small" title="TMDB 中文回退、剧集组与豆瓣角色名增强">
+          <template #header-extra>
+            <n-button size="tiny" type="primary" :loading="savingScraperEnh" @click="saveScraperEnhance">保存增强配置</n-button>
+          </template>
+          <n-form label-placement="top" size="small">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-3">
+              <n-checkbox v-model:checked="scraperEnh.enable_alternative_title_fallback">启用中文备选语言回退链</n-checkbox>
+              <n-checkbox v-model:checked="scraperEnh.block_non_fallback_language">屏蔽非备选语言（英文）简介</n-checkbox>
+              <n-checkbox v-model:checked="scraperEnh.enable_original_poster">优先使用原语言海报</n-checkbox>
+              <n-checkbox v-model:checked="scraperEnh.enable_moviedb_episode_group">支持 TMDB 剧集组 (TmdbEg)</n-checkbox>
+              <n-checkbox v-model:checked="scraperEnh.enable_local_episode_group">读取本地 episodegroup.json</n-checkbox>
+              <n-checkbox v-model:checked="scraperEnh.enable_missing_episodes_enhance">启用缺失剧集查询增强</n-checkbox>
+              <n-checkbox v-model:checked="scraperEnh.enable_douban_role">全局启用豆瓣中文角色名补全</n-checkbox>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <n-form-item label="备选语言回退顺序" class="sm:col-span-2">
+                <n-select
+                  v-model:value="scraperEnh.fallback_languages"
+                  multiple
+                  :options="fallbackLangOptions"
+                  placeholder="zh-SG, zh-HK, zh-TW"
+                />
+              </n-form-item>
+              <n-form-item label="刮削并发数">
+                <n-input-number v-model:value="scraperEnh.max_concurrent_count" :min="1" :max="20" class="w-full" />
+              </n-form-item>
+            </div>
+          </n-form>
+        </n-card>
+
+        <n-card size="small" title="刷新最近入库元数据（补全刚开播/缺中文条目）">
+          <template #header-extra>
+            <div class="flex items-center gap-1.5">
+              <n-button size="tiny" secondary :loading="savingRecentRefresh" @click="saveRecentRefresh">保存配置</n-button>
+              <n-button size="tiny" type="primary" :loading="runningRecentRefresh" @click="triggerRecentRefresh">⚡ 立即执行</n-button>
+            </div>
+          </template>
+          <n-form label-placement="top" size="small">
+            <div class="grid grid-cols-2 gap-3">
+              <n-form-item label="回溯入库天数">
+                <n-input-number v-model:value="recentRefresh.days" :min="1" :max="365" class="w-full" />
+              </n-form-item>
+              <n-form-item label="刷新模式">
+                <n-select v-model:value="recentRefresh.mode" :options="refreshModeOptions" />
+              </n-form-item>
+            </div>
+            <n-form-item label="限定媒体库（留空为全部）">
+              <n-select v-model:value="recentRefresh.library_ids" multiple clearable :options="libraryOptions" placeholder="全部媒体库" />
+            </n-form-item>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <n-checkbox v-model:checked="recentRefresh.enable_premiere_date_filter">仅刷新近期首播条目</n-checkbox>
+              <n-checkbox v-model:checked="recentRefresh.refresh_completed_series_episodes">已完结剧集连同刷新全集</n-checkbox>
+              <n-checkbox v-model:checked="recentRefresh.replace_existing_images">替换已有海报/背景图</n-checkbox>
+              <n-checkbox v-model:checked="recentRefresh.replace_existing_thumbnails">替换已有单集缩略图</n-checkbox>
+            </div>
+          </n-form>
+        </n-card>
+      </div>
     </div>
 
     <!-- Tab: Tasks -->
@@ -634,6 +705,24 @@
                 如果启用，分布在此媒体库中多个文件夹中的剧集（含不同季目录）将自动合并为一部。
               </div>
             </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-black/5 dark:border-white/10">
+              <div v-if="libForm.kind === 'movies' || libForm.kind === 'mixed'">
+                <div class="text-[11px] text-ink-muted mb-1">电影多版本合并范围</div>
+                <n-select v-model:value="libForm.metadata_options.merge_movies_scope" size="small" :options="libMovieScopeOptions" />
+              </div>
+              <div v-if="libForm.kind === 'tvshows' || libForm.kind === 'mixed'">
+                <div class="text-[11px] text-ink-muted mb-1">剧集多版本合并范围</div>
+                <n-select v-model:value="libForm.metadata_options.merge_series_scope" size="small" :options="libSeriesScopeOptions" />
+              </div>
+            </div>
+          </div>
+        </n-form-item>
+        <n-form-item v-if="libForm.kind !== 'boxsets'" label="入库自动化与豆瓣增强">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full">
+            <n-checkbox v-model:checked="libForm.metadata_options.ingest_extract_mediainfo">入库自动提取并持久化 MediaInfo</n-checkbox>
+            <n-checkbox v-model:checked="libForm.metadata_options.ingest_refresh_metadata">入库后自动刷新元数据</n-checkbox>
+            <n-checkbox v-model:checked="libForm.metadata_options.ingest_scan_intro">新集入库自动扫描片头片尾</n-checkbox>
+            <n-checkbox v-model:checked="libForm.metadata_options.enable_douban_role">启用豆瓣中文角色名补全</n-checkbox>
           </div>
         </n-form-item>
         <n-form-item label="首页展示范围（全局默认）">
@@ -705,10 +794,20 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, NProgress, NSelect, NTag, useMessage,
 } from 'naive-ui'
-import { apiFetch, getToken, invalidateApiCache } from '../api/client'
+import {
+  apiFetch,
+  getRecentRefreshConfig,
+  getScraperEnhanceConfig,
+  getToken,
+  invalidateApiCache,
+  runRecentMetadataRefresh,
+  updateRecentRefreshConfig,
+  updateScraperEnhanceConfig,
+} from '../api/client'
 import { useAuthStore } from '../stores/auth'
 import DirectoryPicker from '../components/DirectoryPicker.vue'
 import AdminVirtualAndIntro from '../components/AdminVirtualAndIntro.vue'
+import AdminEnhancePanel from '../components/AdminEnhancePanel.vue'
 import AdminAccessPanel from '../components/AdminAccessPanel.vue'
 import AdminFilesPanel from '../components/AdminFilesPanel.vue'
 import AdminOpsPanel from '../components/AdminOpsPanel.vue'
@@ -720,6 +819,7 @@ const tabs = [
   { key: 'dashboard', label: '概览', icon: '📊' },
   { key: 'libraries', label: '媒体库', icon: '🎞️' },
   { key: 'virtual', label: '虚拟库与片头', icon: '✨' },
+  { key: 'enhance', label: '增强体验', icon: '🎨' },
   { key: 'strm302', label: 'STRM 302', icon: '🚀' },
   { key: 'scraper', label: 'TMDB 与刮削', icon: '🔎' },
   { key: 'tasks', label: '后台任务', icon: '⚡' },
@@ -746,6 +846,7 @@ const tasks = ref<any[]>([])
 const matchQueue = ref<any[]>([])
 const webhooksPanelRef = ref<InstanceType<typeof AdminWebhooksPanel> | null>(null)
 const strm302PanelRef = ref<InstanceType<typeof AdminStrm302Panel> | null>(null)
+const enhancePanelRef = ref<InstanceType<typeof AdminEnhancePanel> | null>(null)
 const sseConnected = ref(false)
 let evtSource: EventSource | null = null
 
@@ -775,6 +876,49 @@ const tmdbForm = reactive({
   write_nfo: false,
 })
 const testingTMDB = ref(false)
+
+const savingScraperEnh = ref(false)
+const savingRecentRefresh = ref(false)
+const runningRecentRefresh = ref(false)
+const fallbackLangOptions = [
+  { label: 'zh-CN (简体中文)', value: 'zh-CN' },
+  { label: 'zh-SG (新加坡中文)', value: 'zh-SG' },
+  { label: 'zh-HK (香港繁体)', value: 'zh-HK' },
+  { label: 'zh-TW (台湾繁体)', value: 'zh-TW' },
+]
+const refreshModeOptions = [
+  { label: '仅补缺 (Fill)', value: 'Fill' },
+  { label: '覆盖刷新 (Replace)', value: 'Replace' },
+]
+const libMovieScopeOptions = [
+  { label: '仅同目录 (folder)', value: 'folder' },
+  { label: '同媒体库内 (library)', value: 'library' },
+  { label: '跨库虚拟聚合 (global)', value: 'global' },
+]
+const libSeriesScopeOptions = [
+  { label: '同媒体库内 (library)', value: 'library' },
+  { label: '跨库虚拟聚合 (global)', value: 'global' },
+]
+const scraperEnh = reactive<any>({
+  max_concurrent_count: 3,
+  enable_alternative_title_fallback: true,
+  fallback_languages: ['zh-SG', 'zh-HK', 'zh-TW'],
+  block_non_fallback_language: false,
+  enable_original_poster: false,
+  enable_moviedb_episode_group: true,
+  enable_missing_episodes_enhance: true,
+  enable_local_episode_group: false,
+  enable_douban_role: false,
+})
+const recentRefresh = reactive<any>({
+  days: 3,
+  mode: 'Fill',
+  replace_existing_images: false,
+  replace_existing_thumbnails: false,
+  enable_premiere_date_filter: false,
+  refresh_completed_series_episodes: false,
+  library_ids: [] as string[],
+})
 
 const showManualSearchModal = ref(false)
 const manualSearchTarget = ref<any>(null)
@@ -809,6 +953,12 @@ function defaultLibMetadataOptions() {
     image_fetchers: ['local_images', 'tmdb'],
     image_fetcher_order: [...defaultImageOrder],
     auto_scrape_on_scan: false,
+    ingest_extract_mediainfo: false,
+    ingest_refresh_metadata: false,
+    ingest_scan_intro: false,
+    enable_douban_role: false,
+    merge_movies_scope: 'library',
+    merge_series_scope: 'library',
   }
 }
 
@@ -831,6 +981,12 @@ function normalizeLibMetadataOptions(raw: any) {
       : [...def.image_fetchers],
     image_fetcher_order: ifOrder,
     auto_scrape_on_scan: Boolean(raw.auto_scrape_on_scan),
+    ingest_extract_mediainfo: Boolean(raw.ingest_extract_mediainfo),
+    ingest_refresh_metadata: Boolean(raw.ingest_refresh_metadata),
+    ingest_scan_intro: Boolean(raw.ingest_scan_intro),
+    enable_douban_role: Boolean(raw.enable_douban_role),
+    merge_movies_scope: raw.merge_movies_scope || 'library',
+    merge_series_scope: raw.merge_series_scope || 'library',
   }
 }
 
@@ -1010,6 +1166,12 @@ function taskTypeLabel(tp: string): string {
   if (tp === 'extract_covers') return '提取影片封面'
   if (tp === 'scrape') return 'TMDB 刮削'
   if (tp === 'migrate_emby') return '从旧 Emby 迁移'
+  if (tp === 'export_mediainfo') return '备份媒体信息'
+  if (tp === 'restore_mediainfo') return '恢复媒体信息'
+  if (tp === 'scan_intro') return '扫描片头片尾'
+  if (tp === 'submit_intro_markers') return '共享片头片尾'
+  if (tp === 'refresh_recent_metadata') return '刷新最近入库元数据'
+  if (tp === 'maintain_database') return '一键数据库维护'
   return tp
 }
 
@@ -1045,9 +1207,12 @@ async function loadLibrariesTab() {
 }
 
 async function loadScraperTab() {
-  const [tmdb, q] = await Promise.all([
+  const [tmdb, q, enh, rr, libs] = await Promise.all([
     apiFetch('/api/admin/tmdb'),
     apiFetch('/api/admin/scraper/queue?status=pending'),
+    getScraperEnhanceConfig().catch(() => null),
+    getRecentRefreshConfig().catch(() => null),
+    libraries.value.length ? Promise.resolve({ items: libraries.value }) : apiFetch('/api/admin/libraries'),
   ])
   tmdbStatus.value = tmdb
   tmdbForm.api_base_url = tmdb.api_base_url || 'https://api.themoviedb.org/3'
@@ -1056,6 +1221,53 @@ async function loadScraperTab() {
   tmdbForm.auto_threshold = tmdb.auto_threshold || 75
   tmdbForm.write_nfo = Boolean(tmdb.write_nfo)
   matchQueue.value = q.items || []
+  if (enh) {
+    Object.assign(scraperEnh, enh)
+    if (!Array.isArray(scraperEnh.fallback_languages)) scraperEnh.fallback_languages = ['zh-SG', 'zh-HK', 'zh-TW']
+  }
+  if (rr) {
+    Object.assign(recentRefresh, rr)
+    if (!Array.isArray(recentRefresh.library_ids)) recentRefresh.library_ids = []
+  }
+  if (libs?.items) libraries.value = libs.items
+}
+
+async function saveScraperEnhance() {
+  savingScraperEnh.value = true
+  try {
+    const saved = await updateScraperEnhanceConfig(scraperEnh)
+    Object.assign(scraperEnh, saved)
+    message.success('TMDB 增强与豆瓣配置已保存')
+  } catch (e: any) {
+    message.error(e.message || '保存增强配置失败')
+  } finally {
+    savingScraperEnh.value = false
+  }
+}
+
+async function saveRecentRefresh() {
+  savingRecentRefresh.value = true
+  try {
+    const saved = await updateRecentRefreshConfig(recentRefresh)
+    Object.assign(recentRefresh, saved)
+    message.success('最近入库刷新配置已保存')
+  } catch (e: any) {
+    message.error(e.message || '保存配置失败')
+  } finally {
+    savingRecentRefresh.value = false
+  }
+}
+
+async function triggerRecentRefresh() {
+  runningRecentRefresh.value = true
+  try {
+    await runRecentMetadataRefresh(recentRefresh)
+    message.success('刷新最近入库元数据任务已提交到后台队列')
+  } catch (e: any) {
+    message.error(e.message || '触发刷新失败')
+  } finally {
+    runningRecentRefresh.value = false
+  }
 }
 
 async function loadTasks() {
@@ -1099,6 +1311,9 @@ async function ensureTabLoaded(tabKey: string, force = false) {
       break
     case 'virtual':
       if (!libraries.value.length) await loadLibrariesTab()
+      break
+    case 'enhance':
+      if (force) await enhancePanelRef.value?.load()
       break
     case 'scraper':
       await loadScraperTab()

@@ -92,6 +92,18 @@
                 {{ spec }}
               </span>
               <span
+                v-if="introBadgeText"
+                class="px-2.5 py-1 rounded-xl bg-emerald-500/12 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 font-semibold"
+              >
+                ⏭ {{ introBadgeText }}
+              </span>
+              <span
+                v-if="creditsBadgeText"
+                class="px-2.5 py-1 rounded-xl bg-indigo-500/12 border border-indigo-500/25 text-indigo-700 dark:text-indigo-300 font-semibold"
+              >
+                🏁 {{ creditsBadgeText }}
+              </span>
+              <span
                 v-for="g in item.Genres || []"
                 :key="g"
                 class="px-2.5 py-1 rounded-xl neu-inset text-ink-secondary font-medium"
@@ -155,6 +167,14 @@
               <n-button v-if="auth.isAdmin" secondary type="info" @click="showMetaEditor = true">
                 ✎ 编辑元数据
               </n-button>
+              <n-dropdown
+                v-if="auth.isAdmin"
+                trigger="click"
+                :options="adminMenuOptions"
+                @select="onAdminMenuSelect"
+              >
+                <n-button secondary :loading="adminActionBusy">⚙ 更多管理 ▾</n-button>
+              </n-dropdown>
             </div>
           </div>
         </div>
@@ -244,6 +264,35 @@
                 </n-button>
               </div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Missing Episodes (Phase 3) -->
+      <section v-if="item.Type === 'Series' && missingEpisodes.length > 0" class="space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          <h2 class="text-lg sm:text-xl font-bold text-ink tracking-tight">
+            缺失剧集 <span class="text-sm font-normal text-ink-muted">({{ missingEpisodes.length }} 集未入库)</span>
+          </h2>
+          <n-button size="tiny" secondary @click="showMissingEpisodes = !showMissingEpisodes">
+            {{ showMissingEpisodes ? '收起' : '展开查看' }}
+          </n-button>
+        </div>
+        <div v-if="showMissingEpisodes" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          <div
+            v-for="mep in missingEpisodes"
+            :key="`${mep.ParentIndexNumber}-${mep.IndexNumber}`"
+            class="glass-card rounded-2xl p-3 space-y-1 opacity-85"
+          >
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <span class="font-semibold text-ink truncate">
+                S{{ String(mep.ParentIndexNumber || 1).padStart(2, '0') }}E{{ String(mep.IndexNumber || 0).padStart(2, '0') }} · {{ mep.Name || '未命名' }}
+              </span>
+              <span v-if="mep.PremiereDate" class="text-[11px] text-ink-muted shrink-0">
+                {{ String(mep.PremiereDate).slice(0, 10) }}
+              </span>
+            </div>
+            <div v-if="mep.Overview" class="text-[11px] text-ink-muted line-clamp-2">{{ mep.Overview }}</div>
           </div>
         </div>
       </section>
@@ -348,15 +397,85 @@
         :item-id="item.Id"
         @saved="onMetadataSaved"
       />
+
+      <!-- Admin MediaInfo Diagnostic Modal -->
+      <n-modal v-model:show="showDiagnoseModal" preset="card" title="MediaInfo 诊断信息" class="max-w-2xl">
+        <div v-if="!diagnoseData" class="py-6 text-center text-xs text-ink-muted">加载中...</div>
+        <pre v-else class="rounded-xl neu-inset p-3 text-xs font-mono overflow-auto max-h-[60vh] text-ink-secondary whitespace-pre-wrap break-all">{{ JSON.stringify(diagnoseData, null, 2) }}</pre>
+      </n-modal>
+
+      <!-- Admin Manual Intro/Credits Modal -->
+      <n-modal v-model:show="showIntroEditorModal" preset="card" title="设置片头 / 片尾跳过时间" class="max-w-md">
+        <div class="space-y-3 text-xs">
+          <div class="grid grid-cols-3 gap-2">
+            <div>
+              <div class="text-ink-muted mb-1">片头开始(秒)</div>
+              <n-input-number v-model:value="introEditor.intro_start_secs" size="small" :min="0" class="w-full" />
+            </div>
+            <div>
+              <div class="text-ink-muted mb-1">片头结束(秒)</div>
+              <n-input-number v-model:value="introEditor.intro_end_secs" size="small" :min="0" class="w-full" />
+            </div>
+            <div>
+              <div class="text-ink-muted mb-1">片尾开始(秒)</div>
+              <n-input-number v-model:value="introEditor.credits_start_secs" size="small" :min="0" class="w-full" />
+            </div>
+          </div>
+          <n-checkbox v-if="item?.Type === 'Episode'" v-model:checked="introEditor.apply_season">
+            同时应用到所属整季全部单集
+          </n-checkbox>
+        </div>
+        <template #footer>
+          <div class="flex items-center justify-between gap-2">
+            <n-button size="small" type="error" quaternary :loading="adminActionBusy" @click="confirmClearIntro">清除标记</n-button>
+            <div class="flex gap-2">
+              <n-button size="small" secondary @click="showIntroEditorModal = false">取消</n-button>
+              <n-button size="small" type="primary" :loading="adminActionBusy" @click="confirmSaveIntro">保存标记</n-button>
+            </div>
+          </div>
+        </template>
+      </n-modal>
+
+      <!-- Admin Delete / DeepDelete Confirmation Modal -->
+      <n-modal v-model:show="showDeleteModal" preset="card" title="确认删除条目" class="max-w-md">
+        <div class="space-y-3 text-xs text-ink-secondary">
+          <p>确定要删除 <strong class="text-ink">{{ item?.Name }}</strong> 吗？</p>
+          <n-checkbox v-model:checked="deleteDeepPhysical">
+            同时深度删除磁盘物理文件、伴生文件与空父目录（需在「运维与迁移」中开启 DeepDelete，且严格受白名单目录保护）
+          </n-checkbox>
+        </div>
+        <template #footer>
+          <div class="flex justify-end gap-2">
+            <n-button size="small" secondary @click="showDeleteModal = false">取消</n-button>
+            <n-button size="small" type="error" :loading="adminActionBusy" @click="confirmDeleteItem">
+              {{ deleteDeepPhysical ? '确认深度删除' : '确认移除条目' }}
+            </n-button>
+          </div>
+        </template>
+      </n-modal>
     </template>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NButton, useMessage } from 'naive-ui'
-import { apiFetch, getToken, invalidateApiCache, itemImageUrl } from '../api/client'
+import { NButton, NCheckbox, NDropdown, NInputNumber, NModal, useMessage } from 'naive-ui'
+import {
+  apiFetch,
+  clearItemIntro,
+  deleteAdminItem,
+  deleteItemMediaInfoJSON,
+  diagnoseItemMediaInfo,
+  extractItemMediaInfo,
+  getItemMissingEpisodes,
+  getToken,
+  invalidateApiCache,
+  itemImageUrl,
+  scanIntroSkip,
+  scrapeSeriesEpisodes,
+  setItemIntroManual,
+} from '../api/client'
 import { useAuthStore } from '../stores/auth'
 import MetadataEditorModal from '../components/MetadataEditorModal.vue'
 import PosterCard from '../components/PosterCard.vue'
@@ -377,6 +496,184 @@ const activeSourceId = ref('')
 const externalPlay = ref<any>(null)
 const showMetaEditor = ref(false)
 const showAllPeople = ref(false)
+const introData = ref<any>(null)
+const missingEpisodes = ref<any[]>([])
+const showMissingEpisodes = ref(false)
+
+const adminActionBusy = ref(false)
+const showDiagnoseModal = ref(false)
+const diagnoseData = ref<any>(null)
+const showIntroEditorModal = ref(false)
+const introEditor = reactive({
+  intro_start_secs: 0,
+  intro_end_secs: 90,
+  credits_start_secs: 0,
+  apply_season: false,
+})
+const showDeleteModal = ref(false)
+const deleteDeepPhysical = ref(false)
+
+function formatSecHMS(secs: number): string {
+  const s = Math.max(0, Math.round(secs))
+  const m = Math.floor(s / 60)
+  const r = s % 60
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+}
+
+const introBadgeText = computed(() => {
+  const d = introData.value
+  if (!d) return ''
+  const start = Number(d.intro_start_secs || (d.intro_start_ticks ? d.intro_start_ticks / 1e7 : 0))
+  const end = Number(d.intro_end_secs || (d.intro_end_ticks ? d.intro_end_ticks / 1e7 : 0))
+  if (end <= 0) return ''
+  return `片头 ${formatSecHMS(start)} - ${formatSecHMS(end)}`
+})
+
+const creditsBadgeText = computed(() => {
+  const d = introData.value
+  if (!d) return ''
+  const c = Number(d.credits_start_secs || (d.credits_start_ticks ? d.credits_start_ticks / 1e7 : 0))
+  if (c <= 0) return ''
+  return `片尾 ${formatSecHMS(c)}`
+})
+
+const adminMenuOptions = computed(() => {
+  const opts: any[] = []
+  const t = item.value?.Type
+  if (t === 'Movie' || t === 'Episode') {
+    opts.push(
+      { label: '⚡ 提取并持久化 MediaInfo', key: 'extract_mi' },
+      { label: '🩺 MediaInfo 诊断', key: 'diagnose_mi' },
+      { label: '🗑 删除持久化 JSON', key: 'delete_mi_json' },
+      { type: 'divider', key: 'd1' },
+      { label: '⏱ 手动设置 / 清除片头片尾', key: 'edit_intro' },
+    )
+  }
+  if (t === 'Series' || t === 'Season' || t === 'Episode') {
+    opts.push({ label: '🔎 扫描片头片尾', key: 'scan_intro' })
+  }
+  if (t === 'Series') {
+    opts.push({ label: '📺 刷新剧集组与季集元数据', key: 'scrape_episodes' })
+  }
+  opts.push(
+    { type: 'divider', key: 'd2' },
+    { label: '❌ 删除 / 深度删除条目', key: 'delete_item' },
+  )
+  return opts
+})
+
+async function onAdminMenuSelect(key: string) {
+  if (!item.value) return
+  const id = item.value.Id
+  if (key === 'diagnose_mi') {
+    diagnoseData.value = null
+    showDiagnoseModal.value = true
+    try {
+      diagnoseData.value = await diagnoseItemMediaInfo(id)
+    } catch (e: any) {
+      diagnoseData.value = { error: e.message || '诊断失败' }
+    }
+    return
+  }
+  if (key === 'edit_intro') {
+    const d = introData.value || {}
+    introEditor.intro_start_secs = Math.round(Number(d.intro_start_secs || (d.intro_start_ticks ? d.intro_start_ticks / 1e7 : 0)))
+    introEditor.intro_end_secs = Math.round(Number(d.intro_end_secs || (d.intro_end_ticks ? d.intro_end_ticks / 1e7 : 90)))
+    introEditor.credits_start_secs = Math.round(Number(d.credits_start_secs || (d.credits_start_ticks ? d.credits_start_ticks / 1e7 : 0)))
+    introEditor.apply_season = false
+    showIntroEditorModal.value = true
+    return
+  }
+  if (key === 'delete_item') {
+    deleteDeepPhysical.value = false
+    showDeleteModal.value = true
+    return
+  }
+  adminActionBusy.value = true
+  try {
+    if (key === 'extract_mi') {
+      await extractItemMediaInfo(id, true)
+      message.success('MediaInfo 提取完成')
+      await load()
+    } else if (key === 'delete_mi_json') {
+      await deleteItemMediaInfoJSON(id)
+      message.success('已删除关联的持久化 MediaInfo JSON')
+    } else if (key === 'scan_intro') {
+      const body = item.value.Type === 'Series'
+        ? { series_id: id }
+        : item.value.SeriesId
+          ? { series_id: item.value.SeriesId, season_num: item.value.ParentIndexNumber || 1 }
+          : { item_id: id }
+      await scanIntroSkip(body)
+      message.success('片头片尾扫描任务已加入后台队列')
+    } else if (key === 'scrape_episodes') {
+      await scrapeSeriesEpisodes(id)
+      invalidateApiCache('/emby/')
+      message.success('剧集组与季集元数据刷新完成')
+      await load()
+    }
+  } catch (e: any) {
+    message.error(e.message || '操作失败')
+  } finally {
+    adminActionBusy.value = false
+  }
+}
+
+async function confirmSaveIntro() {
+  if (!item.value) return
+  adminActionBusy.value = true
+  try {
+    await setItemIntroManual(item.value.Id, {
+      intro_start_secs: introEditor.intro_start_secs,
+      intro_end_secs: introEditor.intro_end_secs,
+      credits_start_secs: introEditor.credits_start_secs,
+      apply_season: introEditor.apply_season,
+    })
+    showIntroEditorModal.value = false
+    message.success('片头片尾标记已保存')
+    introData.value = await apiFetch(`/api/web/intro/${item.value.Id}`).catch(() => null)
+  } catch (e: any) {
+    message.error(e.message || '保存失败')
+  } finally {
+    adminActionBusy.value = false
+  }
+}
+
+async function confirmClearIntro() {
+  if (!item.value) return
+  adminActionBusy.value = true
+  try {
+    await clearItemIntro(item.value.Id, introEditor.apply_season)
+    showIntroEditorModal.value = false
+    introData.value = null
+    message.success('片头片尾标记已清除')
+  } catch (e: any) {
+    message.error(e.message || '清除失败')
+  } finally {
+    adminActionBusy.value = false
+  }
+}
+
+async function confirmDeleteItem() {
+  if (!item.value) return
+  adminActionBusy.value = true
+  try {
+    const rep = await deleteAdminItem(item.value.Id, deleteDeepPhysical.value)
+    showDeleteModal.value = false
+    invalidateApiCache('/api/web/home')
+    invalidateApiCache('/emby/')
+    if (deleteDeepPhysical.value) {
+      message.success(`深度删除完成：删除文件 ${rep.deleted_files?.length || 0} 个，空目录 ${rep.deleted_dirs?.length || 0} 个`)
+    } else {
+      message.success('条目已移除')
+    }
+    router.back()
+  } catch (e: any) {
+    message.error(e.message || '删除失败')
+  } finally {
+    adminActionBusy.value = false
+  }
+}
 
 const displayedPeople = computed(() => {
   const people = item.value?.People || []
@@ -577,6 +874,9 @@ async function load() {
   boxsetItems.value = []
   similarItems.value = []
   externalPlay.value = null
+  introData.value = null
+  missingEpisodes.value = []
+  showMissingEpisodes.value = false
   try {
     const [detail, simRes] = await Promise.all([
       apiFetch(`/emby/Users/${uid}/Items/${id}`),
@@ -587,8 +887,12 @@ async function load() {
     similarItems.value = simRes?.Items || []
 
     if (detail?.Type === 'Series') {
-      const sRes = await apiFetch(`/emby/Shows/${id}/Seasons`)
+      const [sRes, missRes] = await Promise.all([
+        apiFetch(`/emby/Shows/${id}/Seasons`),
+        getItemMissingEpisodes(id).catch(() => ({ items: [] })),
+      ])
       seasons.value = sRes?.Items || []
+      missingEpisodes.value = missRes?.items || missRes?.Items || []
       if (seasons.value.length > 0) {
         await selectSeason(seasons.value[0].Id)
       }
@@ -597,7 +901,12 @@ async function load() {
       boxsetItems.value = members?.Items || []
     } else if (detail?.Type === 'Movie' || detail?.Type === 'Episode') {
       const q = activeSourceId.value ? `?media_source_id=${encodeURIComponent(activeSourceId.value)}` : ''
-      externalPlay.value = await apiFetch(`/api/web/external-play/${id}${q}`).catch(() => null)
+      const [ext, intro] = await Promise.all([
+        apiFetch(`/api/web/external-play/${id}${q}`).catch(() => null),
+        apiFetch(`/api/web/intro/${id}`).catch(() => null),
+      ])
+      externalPlay.value = ext
+      introData.value = intro
     }
   } finally {
     loading.value = false

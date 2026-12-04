@@ -72,6 +72,9 @@ type Dispatcher struct {
 	rulesMu sync.RWMutex
 	rules   []compiledRule
 
+	takeOverMu           sync.RWMutex
+	takeOverLibraryNewFn func() bool
+
 	queue   chan deliveryJob
 	stopCh  chan struct{}
 	closeMu sync.Mutex
@@ -112,6 +115,27 @@ func (d *Dispatcher) httpClient() *http.Client {
 	c := d.client
 	d.clientMu.RUnlock()
 	return c
+}
+
+// SetTakeOverLibraryNewFunc installs a predicate controlling whether favorited series updates
+// take over the system library.new event (suppressing generic library.new dispatches).
+func (d *Dispatcher) SetTakeOverLibraryNewFunc(fn func() bool) {
+	if d == nil {
+		return
+	}
+	d.takeOverMu.Lock()
+	d.takeOverLibraryNewFn = fn
+	d.takeOverMu.Unlock()
+}
+
+func (d *Dispatcher) shouldTakeOverLibraryNew() bool {
+	if d == nil {
+		return false
+	}
+	d.takeOverMu.RLock()
+	fn := d.takeOverLibraryNewFn
+	d.takeOverMu.RUnlock()
+	return fn != nil && fn()
 }
 
 // Close flushes queued webhook deliveries and stops background workers.
@@ -427,6 +451,9 @@ func (d *Dispatcher) EmitBackupFailed(format, errMsg string) {
 
 // EmitLibraryAdded dispatches library.new notifications for newly added Movie/Episode item IDs.
 func (d *Dispatcher) EmitLibraryAdded(libraryID string, itemIDs []string) {
+	if d.shouldTakeOverLibraryNew() {
+		return
+	}
 	if !d.hasSubscribers(EventLibraryNew) || len(itemIDs) == 0 {
 		return
 	}
@@ -970,6 +997,119 @@ func (d *Dispatcher) EmitExternalNotification(title, description, level string) 
 	})
 }
 
+// EmitIntroSkipUpdate notifies subscribed webhooks when intro/credits markers are automatically updated.
+func (d *Dispatcher) EmitIntroSkipUpdate(user *model.User, item *model.Item, title, description string) {
+	if !d.hasSubscribers(EventIntroSkipUpdate) || item == nil {
+		return
+	}
+	scope := eventScope{
+		subKey:             EventIntroSkipUpdate,
+		libraryID:          item.LibraryID,
+		isLibraryItemEvent: true,
+	}
+	if user != nil {
+		scope.userID = user.ID
+		scope.isUserEvent = true
+	}
+	d.dispatch(scope, func() Payload {
+		srv := d.serverInfo()
+		p := Payload{
+			Title:       strings.TrimSpace(title),
+			Description: strings.TrimSpace(description),
+			Date:        nowUTC(),
+			Event:       EventIntroSkipUpdate,
+			Server:      srv,
+		}
+		if p.Title == "" {
+			p.Title = fmt.Sprintf("片头片尾打标更新：%s", item.Name)
+		}
+		if user != nil {
+			p.User = &UserInfo{Id: user.ID, Name: user.Username}
+		}
+		return p
+	})
+}
+
+// EmitFavoritesUpdate notifies subscribed webhooks when a user's favorited series receives new episodes.
+// When TakeOverSystemLibraryNew is enabled, it emits using EventLibraryNew; otherwise EventFavoritesUpdate.
+func (d *Dispatcher) EmitFavoritesUpdate(libraryID string, user *model.User, series *model.Item, episodes []model.Item) {
+	if series == nil || len(episodes) == 0 {
+		return
+	}
+	subKey := EventFavoritesUpdate
+	if d.shouldTakeOverLibraryNew() {
+		subKey = EventLibraryNew
+	}
+	if !d.hasSubscribers(subKey) {
+		return
+	}
+	scope := eventScope{
+		subKey:             subKey,
+		libraryID:          libraryID,
+		isLibraryItemEvent: true,
+	}
+	if user != nil {
+		scope.userID = user.ID
+		scope.isUserEvent = true
+	}
+	d.dispatch(scope, func() Payload {
+		srv := d.serverInfo()
+		summary := formatEpisodeBatchSummary(episodes)
+		title := fmt.Sprintf("收藏剧集更新：%s %s", series.Name, summary)
+		desc := fmt.Sprintf("剧集《%s》新增 %d 集（%s）", series.Name, len(episodes), summary)
+		if user != nil {
+			desc = fmt.Sprintf("收藏用户：%s；%s", user.Username, desc)
+		}
+		p := Payload{
+			Title:       title,
+			Description: desc,
+			Date:        nowUTC(),
+			Event:       subKey,
+			Item:        d.buildSingleItemInfo(series, nil),
+			Server:      srv,
+		}
+		if user != nil {
+			p.User = buildUserInfo(user, srv.Id)
+		}
+		return p
+	})
+}
+
+// EmitDeepDelete notifies subscribed webhooks when an administrator runs controlled DeepDelete.
+func (d *Dispatcher) EmitDeepDelete(user *model.User, item *model.Item, deletedFiles, deletedDirs, rejectedPaths int) {
+	if item == nil || !d.hasSubscribers(EventDeepDelete) {
+		return
+	}
+	scope := eventScope{
+		subKey:             EventDeepDelete,
+		libraryID:          item.LibraryID,
+		isLibraryItemEvent: true,
+	}
+	if user != nil {
+		scope.userID = user.ID
+		scope.isUserEvent = true
+	}
+	d.dispatch(scope, func() Payload {
+		srv := d.serverInfo()
+		desc := fmt.Sprintf("已删除文件 %d 个，清理空目录 %d 个", deletedFiles, deletedDirs)
+		if rejectedPaths > 0 {
+			desc += fmt.Sprintf("，安全拦截越界路径 %d 个", rejectedPaths)
+		}
+		p := Payload{
+			Title:       fmt.Sprintf("深度删除：%s", item.Name),
+			Description: desc,
+			Date:        nowUTC(),
+			Event:       EventDeepDelete,
+			Item:        d.buildSingleItemInfo(item, nil),
+			Server:      srv,
+		}
+		if user != nil {
+			p.User = buildUserInfo(user, srv.Id)
+		}
+		return p
+	})
+}
+
 // SamplePayloads builds example Emby 4.8+ payloads for the UI "查看示例 Webhook 负载" modal.
 func (d *Dispatcher) SamplePayloads() []SampleItem {
 	srv := d.serverInfo()
@@ -1345,6 +1485,18 @@ func taskTypeLabel(taskType string) string {
 		return "提取影片封面"
 	case "migrate_emby":
 		return "Emby 数据迁移"
+	case "export_mediainfo":
+		return "备份媒体信息"
+	case "restore_mediainfo":
+		return "恢复媒体信息"
+	case "scan_intro":
+		return "扫描片头片尾"
+	case "submit_intro_markers":
+		return "共享片头片尾"
+	case "refresh_recent_metadata":
+		return "刷新最近入库元数据"
+	case "maintain_database":
+		return "数据库维护"
 	default:
 		return taskType
 	}

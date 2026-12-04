@@ -155,11 +155,29 @@ func idSliceToSet(ids []string) map[string]bool {
 	return m
 }
 
+func (h *Handler) effectiveOrderedViews(userID string, cfg UserConfiguration) []string {
+	if h.enhanceConfig().EnforceLibraryOrder {
+		var admin model.User
+		err := h.db.Read().Where("is_primary_admin = ?", true).Order("created_at ASC").First(&admin).Error
+		if err != nil {
+			err = h.db.Read().Where("is_admin = ?", true).Order("created_at ASC").First(&admin).Error
+		}
+		if err == nil && admin.ID != "" {
+			if admin.ID == userID {
+				return cfg.OrderedViews
+			}
+			return h.loadUserConfig(admin.ID).OrderedViews
+		}
+	}
+	return cfg.OrderedViews
+}
+
 // effectiveUserConfigMap merges user-specific exclusions with library-level global
 // disabled flags so standard Emby clients reading User.Configuration automatically
 // respect global library visibility settings as well.
 func (h *Handler) effectiveUserConfigMap(userID string) map[string]any {
 	cfg := h.loadUserConfig(userID)
+	orderedViews := h.effectiveOrderedViews(userID, cfg)
 
 	var libs []model.Library
 	_ = h.db.Read().Select("id, show_in_my_media, show_in_resume, show_in_next_up, show_in_latest").Find(&libs).Error
@@ -185,7 +203,7 @@ func (h *Handler) effectiveUserConfigMap(userID string) map[string]any {
 		"DisplayMissingEpisodes":     cfg.DisplayMissingEpisodes,
 		"SubtitleMode":               cfg.SubtitleMode,
 		"EnableLocalPassword":        cfg.EnableLocalPassword,
-		"OrderedViews":               cfg.OrderedViews,
+		"OrderedViews":               orderedViews,
 		"LatestItemsExcludes":        unionIDLists(cfg.LatestItemsExcludes, globalLatestExc),
 		"MyMediaExcludes":            unionIDLists(cfg.MyMediaExcludes, globalMyMediaExc),
 		"ResumeExcludes":             unionIDLists(cfg.ResumeExcludes, globalResumeExc),
@@ -437,9 +455,10 @@ func (h *Handler) GetWebHomeSettings(c *gin.Context) {
 		})
 	}
 
-	if len(cfg.OrderedViews) > 0 {
-		rank := make(map[string]int, len(cfg.OrderedViews))
-		for i, id := range cfg.OrderedViews {
+	orderedViews := h.effectiveOrderedViews(targetUser.ID, cfg)
+	if len(orderedViews) > 0 {
+		rank := make(map[string]int, len(orderedViews))
+		for i, id := range orderedViews {
 			if _, exists := rank[id]; !exists {
 				rank[id] = i
 			}
@@ -460,8 +479,8 @@ func (h *Handler) GetWebHomeSettings(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"user_id":               targetUser.ID,
 		"username":              targetUser.Username,
-		"has_custom_order":      len(cfg.OrderedViews) > 0,
-		"ordered_views":         cfg.OrderedViews,
+		"has_custom_order":      len(orderedViews) > 0,
+		"ordered_views":         orderedViews,
 		"hide_played_in_latest": cfg.HidePlayedInLatest,
 		"libraries":             entries,
 	})

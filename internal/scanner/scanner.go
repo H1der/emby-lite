@@ -65,6 +65,10 @@ type LibraryChangeHook func(libraryID string, addedItemIDs []string, removed []R
 // and matching User-Agent prior to bounded Range probing.
 type STRMProbeResolveFunc func(ctx context.Context, src *model.MediaSource) (targetURL, userAgent string, err error)
 
+// MediaInfoRestoreFunc attempts to restore MediaInfo from an existing -mediainfo.json
+// during scanning before invoking local container probing or ffprobe.
+type MediaInfoRestoreFunc func(filePath, itemType, tmdbID string) (*nativeprobe.Result, bool)
+
 type Service struct {
 	db                *database.DB
 	prober            *nativeprobe.Prober
@@ -74,6 +78,7 @@ type Service struct {
 	libraryChange     LibraryChangeHook
 	strmProbeResolver STRMProbeResolveFunc
 	strmProbeConc     func() int
+	mediaInfoRestore  MediaInfoRestoreFunc
 }
 
 func defaultScanConcurrency() int {
@@ -126,6 +131,13 @@ func (s *Service) SetSTRMProbeResolver(fn STRMProbeResolveFunc, concurrencyFn fu
 	s.mu.Lock()
 	s.strmProbeResolver = fn
 	s.strmProbeConc = concurrencyFn
+	s.mu.Unlock()
+}
+
+// SetMediaInfoRestoreFunc attaches a zero-probe -mediainfo.json restoration hook run during scans.
+func (s *Service) SetMediaInfoRestoreFunc(fn MediaInfoRestoreFunc) {
+	s.mu.Lock()
+	s.mediaInfoRestore = fn
 	s.mu.Unlock()
 }
 
@@ -1684,7 +1696,11 @@ func (s *Service) prepareCandidate(ctx context.Context, lib *model.Library, cand
 			p.images = snap.discoverEpisodeThumb(stem)
 		}
 		p.subtitles = snap.findSidecarSubtitles(stem)
-		p.mediaSource = s.prepareMediaSource(ctx, cand.path, "", epNFO)
+		epTMDB := ""
+		if p.providerIDs != nil {
+			epTMDB = p.providerIDs["Tmdb"]
+		}
+		p.mediaSource = s.prepareMediaSource(ctx, cand.path, "", "Episode", epTMDB, epNFO)
 		if p.runtimeTicks == 0 && p.mediaSource.durationSecs > 0 {
 			p.runtimeTicks = int64(p.mediaSource.durationSecs * 1e7)
 		}
@@ -1728,7 +1744,7 @@ func (s *Service) prepareCandidate(ctx context.Context, lib *model.Library, cand
 	p.origTitle = TruncateRunes(p.origTitle, 512)
 	p.tagline = TruncateRunes(p.tagline, 512)
 	if p.sortTitle == "" {
-		p.sortTitle = BuildSortName(p.title)
+		p.sortTitle = s.buildSortNameForConfig(p.title)
 	}
 	p.sortTitle = TruncateRunes(p.sortTitle, 512)
 	p.pinyin = PinyinInitials(p.title + " " + p.origTitle)
@@ -1736,14 +1752,22 @@ func (s *Service) prepareCandidate(ctx context.Context, lib *model.Library, cand
 		p.images = snap.discoverImages(stem)
 	}
 	p.subtitles = snap.findSidecarSubtitles(stem)
-	p.mediaSource = s.prepareMediaSource(ctx, cand.path, parsed.VersionLabel, nfo)
+	itemType := "Movie"
+	if p.isTV {
+		itemType = "Episode"
+	}
+	tmdbID := ""
+	if p.providerIDs != nil {
+		tmdbID = p.providerIDs["Tmdb"]
+	}
+	p.mediaSource = s.prepareMediaSource(ctx, cand.path, parsed.VersionLabel, itemType, tmdbID, nfo)
 	if p.runtimeTicks == 0 && p.mediaSource.durationSecs > 0 {
 		p.runtimeTicks = int64(p.mediaSource.durationSecs * 1e7)
 	}
 	return p
 }
 
-func (s *Service) prepareMediaSource(ctx context.Context, filePath, versionLabel string, nfo *NFO) preparedMediaSource {
+func (s *Service) prepareMediaSource(ctx context.Context, filePath, versionLabel, itemType, tmdbID string, nfo *NFO) preparedMediaSource {
 	ms := preparedMediaSource{
 		sourceType:   "local",
 		versionLabel: versionLabel,
@@ -1754,7 +1778,29 @@ func (s *Service) prepareMediaSource(ctx context.Context, filePath, versionLabel
 	}
 	ms.container = ContainerFromPath(filePath, ms.strmURL)
 
-	// Fast pure-Go container header probe only during scan (never spawns slow external ffprobe).
+	// 1. Prefer instant restoration from existing -mediainfo.json (zero network / zero ffprobe).
+	s.mu.Lock()
+	restoreFn := s.mediaInfoRestore
+	s.mu.Unlock()
+	if restoreFn != nil {
+		if res, ok := restoreFn(filePath, itemType, tmdbID); ok && res != nil && len(res.Streams) > 0 {
+			now := time.Now().UTC()
+			if res.Container != "" {
+				ms.container = res.Container
+			}
+			ms.videoCodec = res.VideoCodec
+			ms.hdrType = res.HDRType
+			ms.width = res.Width
+			ms.height = res.Height
+			ms.durationSecs = res.DurationSecs
+			ms.bitrate = res.Bitrate
+			ms.probeJSON = mustJSON(res.Streams)
+			ms.probedAt = &now
+			return ms
+		}
+	}
+
+	// 2. Fast pure-Go container header probe only during scan (never spawns slow external ffprobe).
 	if ms.sourceType == "local" && s.prober != nil {
 		if res, err := s.prober.ProbeLocalNativeOnly(ctx, filePath); err == nil && res != nil {
 			now := time.Now().UTC()
@@ -1986,7 +2032,7 @@ func (s *Service) ensureSeriesTx(tx *gorm.DB, lib *model.Library, ps *preparedSe
 		IsFolder:        true,
 		Name:            ps.title,
 		OriginalName:    ps.origTitle,
-		SortName:        ps.sortTitle,
+		SortName:        s.seriesSortName(ps),
 		PinyinInitials:  ps.pinyin,
 		Overview:        ps.overview,
 		Tagline:         ps.tagline,
@@ -2624,4 +2670,37 @@ func (s *Service) applyLockedFieldsTx(tx *gorm.DB, next, existing *model.Item) {
 	if locks["official_rating"] {
 		next.OfficialRating = existing.OfficialRating
 	}
+}
+
+func (s *Service) isPinyinSortEnabled() bool {
+	if s == nil || s.db == nil {
+		return false
+	}
+	raw := strings.TrimSpace(s.db.GetSetting("enhance.config", ""))
+	if raw == "" {
+		return false
+	}
+	var cfg struct {
+		EnablePinyinSortName bool `json:"enable_pinyin_sort_name"`
+	}
+	if json.Unmarshal([]byte(raw), &cfg) != nil {
+		return false
+	}
+	return cfg.EnablePinyinSortName
+}
+
+func (s *Service) buildSortNameForConfig(title string) string {
+	if s.isPinyinSortEnabled() {
+		if py := PinyinInitials(title); py != "" {
+			return TruncateRunes(py, 512)
+		}
+	}
+	return BuildSortName(title)
+}
+
+func (s *Service) seriesSortName(ps *preparedSeries) string {
+	if ps.hasNFO && ps.nfo != nil && strings.TrimSpace(ps.nfo.SortTitle) != "" {
+		return ps.sortTitle
+	}
+	return TruncateRunes(s.buildSortNameForConfig(ps.title), 512)
 }

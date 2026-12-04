@@ -40,7 +40,7 @@ ENV TZ=Asia/Shanghai \
     PUID=65532 \
     PGID=65532
 VOLUME ["/data", "/cache", "/backups", "/media"]
-EXPOSE 8096
+EXPOSE 8096 7359/udp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD wget -qO- http://127.0.0.1:${PORT:-8096}/health || exit 1
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

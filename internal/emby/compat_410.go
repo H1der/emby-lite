@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -244,10 +245,20 @@ func (h *Handler) SearchHints(c *gin.Context) {
 		q = q.Where("(items.library_id = ? OR items.parent_id = ? OR items.series_id = ? OR items.season_id = ?)",
 			parentID, parentID, parentID, parentID)
 	}
+	enhCfg := h.enhanceConfig()
 	if len(includeTypes) > 0 {
 		q = q.Where("items.type IN ?", includeTypes)
 	} else {
-		q = q.Where("items.type IN ?", []string{"Movie", "Series", "Episode", "BoxSet"})
+		scopeTypes := make([]string, 0, len(enhCfg.SearchScope))
+		for _, t := range enhCfg.SearchScope {
+			if t != "" && !strings.EqualFold(t, "Person") {
+				scopeTypes = append(scopeTypes, t)
+			}
+		}
+		if len(scopeTypes) == 0 {
+			scopeTypes = []string{"Movie", "Series", "Episode", "BoxSet"}
+		}
+		q = q.Where("items.type IN ?", scopeTypes)
 	}
 	if len(excludeTypes) > 0 {
 		q = q.Where("items.type NOT IN ?", excludeTypes)
@@ -259,10 +270,17 @@ func (h *Handler) SearchHints(c *gin.Context) {
 	lowerTerm := strings.ToLower(term)
 	prefixTerm := escapeSQLLike(lowerTerm) + "%"
 	var rows []model.Item
-	_ = q.Order(gorm.Expr(
-		"CASE WHEN LOWER(items.name) = ? OR LOWER(items.original_name) = ? THEN 0 WHEN LOWER(items.name) LIKE ? ESCAPE '\\' OR LOWER(items.original_name) LIKE ? ESCAPE '\\' OR items.pinyin_initials = ? THEN 1 WHEN items.pinyin_initials LIKE ? ESCAPE '\\' THEN 2 ELSE 3 END ASC, "+sortNameExprFor(h.db.Dialect)+" ASC, items.id ASC",
-		lowerTerm, lowerTerm, prefixTerm, prefixTerm, lowerTerm, prefixTerm,
-	)).Offset(startIndex).Limit(limit).Find(&rows).Error
+	if enhCfg.ExcludeOriginalTitleFromSearch {
+		_ = q.Order(gorm.Expr(
+			"CASE WHEN LOWER(items.name) = ? THEN 0 WHEN LOWER(items.name) LIKE ? ESCAPE '\\' OR items.pinyin_initials = ? THEN 1 WHEN items.pinyin_initials LIKE ? ESCAPE '\\' THEN 2 ELSE 3 END ASC, "+sortNameExprFor(h.db.Dialect)+" ASC, items.id ASC",
+			lowerTerm, prefixTerm, lowerTerm, prefixTerm,
+		)).Offset(startIndex).Limit(limit).Find(&rows).Error
+	} else {
+		_ = q.Order(gorm.Expr(
+			"CASE WHEN LOWER(items.name) = ? OR LOWER(items.original_name) = ? THEN 0 WHEN LOWER(items.name) LIKE ? ESCAPE '\\' OR LOWER(items.original_name) LIKE ? ESCAPE '\\' OR items.pinyin_initials = ? THEN 1 WHEN items.pinyin_initials LIKE ? ESCAPE '\\' THEN 2 ELSE 3 END ASC, "+sortNameExprFor(h.db.Dialect)+" ASC, items.id ASC",
+			lowerTerm, lowerTerm, prefixTerm, prefixTerm, lowerTerm, prefixTerm,
+		)).Offset(startIndex).Limit(limit).Find(&rows).Error
+	}
 	dtos := h.itemsToDTOs(c.Request, p, rows, false)
 	hints := make([]map[string]any, 0, len(dtos))
 	for _, d := range dtos {
@@ -857,4 +875,82 @@ func (f *flexInt64) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	return nil
+}
+
+// GetMissingEpisodes implements Emby GET /Shows/Missing (supporting TMDB + Episode Group mapping).
+func (h *Handler) GetMissingEpisodes(c *gin.Context) {
+	p := getPrincipal(c)
+	if h.scraper == nil {
+		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0})
+		return
+	}
+	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	if len(visibleIDs) == 0 {
+		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0})
+		return
+	}
+
+	parentID := strings.TrimSpace(queryCI(c, "ParentId"))
+	seriesID := strings.TrimSpace(queryCI(c, "SeriesId"))
+	includeUnaired := strings.EqualFold(queryCI(c, "IncludeUnaired"), "true")
+	startIndex := queryIntCI(c, "StartIndex", 0)
+	limit := queryIntCI(c, "Limit", 100)
+	if startIndex < 0 {
+		startIndex = 0
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+
+	q := h.db.Read().Where("type = 'Series' AND soft_deleted_at IS NULL AND library_id IN ?", visibleIDs)
+	if seriesID != "" {
+		q = q.Where("id = ?", seriesID)
+	} else if parentID != "" {
+		q = q.Where("id = ? OR library_id = ?", parentID, parentID)
+	}
+	var seriesList []model.Item
+	_ = q.Order("added_at DESC").Limit(50).Find(&seriesList).Error
+
+	allMissing := make([]map[string]any, 0)
+	for i := range seriesList {
+		ser := &seriesList[i]
+		eps, err := h.scraper.FindMissingEpisodesForSeries(c.Request.Context(), ser, includeUnaired)
+		if err != nil {
+			continue
+		}
+		for _, ep := range eps {
+			dto := map[string]any{
+				"Id":                fmt.Sprintf("missing-%s-s%02de%02d", ep.SeriesID, ep.SeasonNumber, ep.EpisodeNumber),
+				"ServerId":          h.serverID(),
+				"Name":              ep.Name,
+				"Type":              "Episode",
+				"MediaType":         "Video",
+				"LocationType":      "Virtual",
+				"IsVirtualUnaired":  !ep.Aired,
+				"SeriesId":          ep.SeriesID,
+				"SeriesName":        ep.SeriesName,
+				"ParentIndexNumber": ep.SeasonNumber,
+				"IndexNumber":       ep.EpisodeNumber,
+				"Overview":          ep.Overview,
+			}
+			if ep.PremiereDate != "" {
+				dto["PremiereDate"] = ep.PremiereDate + "T00:00:00.0000000Z"
+			}
+			allMissing = append(allMissing, dto)
+		}
+	}
+
+	total := len(allMissing)
+	if startIndex >= total {
+		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": total})
+		return
+	}
+	end := startIndex + limit
+	if end > total {
+		end = total
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"Items":            allMissing[startIndex:end],
+		"TotalRecordCount": total,
+	})
 }

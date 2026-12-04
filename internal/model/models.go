@@ -300,16 +300,18 @@ type PlaybackLease struct {
 }
 
 type IntroMarker struct {
-	ID                string    `gorm:"primaryKey;size:64" json:"id"`
-	SeriesID          string    `gorm:"size:64;index" json:"series_id"`
-	SeasonNum         int       `gorm:"index" json:"season_num"`
-	ItemID            string    `gorm:"size:64;index" json:"item_id"`
-	IntroStartTicks   int64     `json:"intro_start_ticks"`
-	IntroEndTicks     int64     `json:"intro_end_ticks"`
-	CreditsStartTicks int64     `json:"credits_start_ticks"`
-	Source            string    `gorm:"size:32" json:"source"`
-	Confidence        float64   `json:"confidence"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	ID                    string     `gorm:"primaryKey;size:64" json:"id"`
+	SeriesID              string     `gorm:"size:64;index" json:"series_id"`
+	SeasonNum             int        `gorm:"index" json:"season_num"`
+	ItemID                string     `gorm:"size:64;index" json:"item_id"`
+	IntroStartTicks       int64      `json:"intro_start_ticks"`
+	IntroEndTicks         int64      `json:"intro_end_ticks"`
+	CreditsStartTicks     int64      `json:"credits_start_ticks"`
+	Source                string     `gorm:"size:32" json:"source"` // manual | audio_fingerprint | chapter_map | theintrodb | introdb | play_behavior
+	Confidence            float64    `json:"confidence"`
+	SubmittedIntroDBAt    *time.Time `json:"submitted_introdb_at,omitempty"`
+	SubmittedTheIntroDBAt *time.Time `json:"submitted_theintrodb_at,omitempty"`
+	UpdatedAt             time.Time  `json:"updated_at"`
 }
 
 // ItemChapter stores the chapter markers embedded in a media file.
