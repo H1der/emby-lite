@@ -1,5 +1,5 @@
 <template>
-  <div class="space-y-4">
+  <div class="space-y-4 mx-auto w-full max-w-5xl">
     <!-- Notification Enhancement Policy -->
     <n-card size="small" title="通知增强策略（收藏剧集更新 & 接管入库事件）">
       <template #header-extra>
@@ -11,14 +11,18 @@
             <div class="text-sm font-semibold text-ink">启用收藏剧集更新通知</div>
             <div class="text-xs text-ink-muted">当用户收藏的剧集有新集入库时推送 <code>favorites.update</code> 事件</div>
           </div>
-          <n-switch v-model:value="notifPolicy.enable_notification_enhance" />
+          <n-switch v-model:value="notifPolicy.enable_notification_enhance" aria-label="启用收藏剧集更新通知" />
         </div>
         <div class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
           <div>
             <div class="text-sm font-semibold text-ink">接管系统新媒体通知 (library.new)</div>
             <div class="text-xs text-ink-muted">关闭泛化全库 <code>library.new</code>，仅将收藏剧集更新通过 <code>library.new</code> 发出</div>
           </div>
-          <n-switch v-model:value="notifPolicy.take_over_system_library_new" :disabled="!notifPolicy.enable_notification_enhance" />
+          <n-switch
+            v-model:value="notifPolicy.take_over_system_library_new"
+            aria-label="接管系统新媒体通知"
+            :disabled="!notifPolicy.enable_notification_enhance"
+          />
         </div>
       </div>
     </n-card>
@@ -74,6 +78,7 @@
             <n-switch
               :value="wh.enabled"
               size="small"
+              :aria-label="'启用通知 ' + (wh.name || wh.url)"
               :loading="togglingId === wh.id"
               @update:value="(val: boolean) => toggleEnabled(wh, val)"
             />
@@ -97,18 +102,18 @@
       v-model:show="showEditor"
       preset="card"
       :title="editingId ? '编辑通知' : '添加通知'"
-      class="max-w-2xl"
+      class="max-w-2xl max-h-[85vh] overflow-y-auto"
       :segmented="{ content: 'soft', footer: 'soft' }"
     >
       <div class="max-h-[72vh] overflow-y-auto pr-1 space-y-5">
         <n-form label-placement="top" size="small" @submit.prevent="saveWebhook">
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <n-form-item label="名称" class="sm:col-span-2">
-              <n-input v-model:value="form.name" placeholder="例如：MoviePilot" />
+              <n-input v-model:value="form.name" aria-label="通知名称" placeholder="例如：MoviePilot" />
             </n-form-item>
             <n-form-item label="状态">
               <div class="flex items-center gap-2 h-7">
-                <n-switch v-model:value="form.enabled" />
+                <n-switch v-model:value="form.enabled" aria-label="通知状态" />
                 <span class="text-xs text-ink-secondary">{{ form.enabled ? '启用' : '停用' }}</span>
               </div>
             </n-form-item>
@@ -118,6 +123,7 @@
             <div class="w-full space-y-1">
               <n-input
                 v-model:value="form.url"
+                aria-label="Webhook 网址"
                 placeholder="http://192.168.0.186:3000/api/v1/webhook?token=xxx&source=emby"
               />
               <div class="text-xs text-ink-muted">
@@ -127,7 +133,7 @@
           </n-form-item>
 
           <n-form-item label="请求内容类型">
-            <n-select v-model:value="form.content_type" :options="contentTypeOptions" />
+            <n-select v-model:value="form.content_type" aria-label="请求内容类型" :options="contentTypeOptions" />
           </n-form-item>
 
           <div class="space-y-2.5 mb-5">
@@ -141,8 +147,8 @@
               v-if="lastTestResult"
               class="rounded-xl px-3 py-2 text-xs"
               :class="lastTestResult.success
-                ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
-                : 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20'"
+                ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] border border-[var(--border)]'
+                : 'bg-[var(--surface-sunken)] text-[var(--text-secondary)] border border-[var(--border-strong)]'"
             >
               <div class="font-semibold">
                 {{ lastTestResult.success ? '测试通知发送成功' : '测试通知发送失败' }}
@@ -194,12 +200,13 @@
           </div>
 
           <!-- Scope Filters -->
-          <div class="pt-5 space-y-3 border-t border-white/10 mt-5">
+          <div class="pt-5 space-y-3 border-t border-[var(--border)] mt-5">
             <n-form-item label="将用户事件限制为">
               <n-select
                 v-model:value="form.user_ids"
                 multiple
                 clearable
+                aria-label="将用户事件限制为"
                 :options="userOptions"
                 placeholder="全部"
               />
@@ -211,6 +218,7 @@
                   v-model:value="form.library_ids"
                   multiple
                   clearable
+                  aria-label="将媒体库事件限制为"
                   :options="libraryOptions"
                   placeholder="全部"
                 />
@@ -225,6 +233,7 @@
                 v-model:value="form.device_ids"
                 multiple
                 clearable
+                aria-label="将设备事件限制为"
                 :options="deviceOptions"
                 placeholder="全部"
               />
@@ -242,11 +251,17 @@
     </n-modal>
 
     <!-- Sample Webhook Payload Modal -->
-    <n-modal v-model:show="showSampleModal" preset="card" title="示例 Webhook 负载" class="max-w-2xl">
+    <n-modal
+      v-model:show="showSampleModal"
+      preset="card"
+      title="示例 Webhook 负载"
+      class="max-w-2xl max-h-[85vh] overflow-y-auto"
+    >
       <div class="space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <n-select
             v-model:value="selectedSampleKey"
+            aria-label="选择示例负载事件"
             :options="sampleOptions"
             size="small"
             class="flex-1 min-w-[220px]"
@@ -268,6 +283,7 @@ import {
   NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NModal, NSelect, NSwitch, NTag, useMessage,
 } from 'naive-ui'
 import { apiFetch, getEnhanceConfig, updateEnhanceConfig } from '../api/client'
+import { useConfirm } from '../composables/useConfirm'
 
 interface EventMeta {
   key: string
@@ -300,6 +316,7 @@ const props = defineProps<{
 }>()
 
 const message = useMessage()
+const { confirmAction } = useConfirm()
 const loading = ref(false)
 const saving = ref(false)
 const testingModal = ref(false)
@@ -595,7 +612,12 @@ async function toggleEnabled(wh: WebhookItem, enabled: boolean) {
 }
 
 async function removeWebhook(wh: WebhookItem) {
-  if (!window.confirm(`确定删除通知「${wh.name || wh.url}」吗？`)) return
+  const ok = await confirmAction({
+    title: '删除通知',
+    content: `将删除通知「${wh.name || wh.url}」，该通知不再触发。`,
+    positiveText: '删除',
+  })
+  if (!ok) return
   try {
     await apiFetch(`/api/admin/webhooks/${wh.id}`, { method: 'DELETE' })
     message.success('已删除通知')

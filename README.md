@@ -4,7 +4,7 @@
 
 ## 当前实现状态（M1–M5 全部里程碑已完成）
 
-- **静态单二进制（`CGO_ENABLED=0`）**：内置 Vue 3 + Naive UI + Tailwind CSS 前端（`go:embed`），Docker 运行镜像内置 `ffmpeg` / `ffprobe` 用于冷门容器探测与无源数据影片封面提取（宿主机二进制运行未安装 `ffmpeg` 时自动降级跳过截帧）。
+- **静态单二进制（`CGO_ENABLED=0`）**：内置 Vue 3 + Naive UI 原生扁平界面（三态主题：浅色/深色/跟随系统）前端（`go:embed`），Docker 运行镜像内置 `ffmpeg` / `ffprobe` 用于冷门容器探测与无源数据影片封面提取（宿主机二进制运行未安装 `ffmpeg` 时自动降级跳过截帧）。
 - **双数据库 + 可选 Redis**：支持零依赖 SQLite（WAL + FTS5 全文检索，基于无 CGO `glebarez/sqlite`）与 PostgreSQL（`pg_trgm` 模糊检索），可选 Redis 热缓存（未配置时自动降级为进程内 LRU/TTL 缓存）。
 - **增量扫描 v2、自动刷新与原生探测**：零改名接管 Emby 目录、文件指纹移动识别（移目录保留条目 ID 与观看进度/收藏）；对照 Jellyfin 实现递归目录实时监控（`fsnotify` + `FileRefresher` 事件防抖合并 + `IgnorePatterns` 与 `.ignore` 过滤 + 局部增量刷新 `ScanPaths`）、全局计划任务（默认 12 小时）与按库独立定时扫描（`scan_schedule`），以及 `/Library/Media/Updated`、`/Library/Movies|Series/Added|Updated`、`/Library/PhysicalPaths`、`/ScheduledTasks/*` 全套入库通知与计划任务接口；自研纯 Go `nativeprobe` 容器头解析（MP4/MKV/HDR/音轨/字幕 + `.strm` 有界 HTTP Range），检测到 `ffprobe` 时自动兜底。
 - **TMDB 刮削与人工干预**：AES-GCM 加密凭据（只写不回显 + 连接测试 + 镜像/代理支持）、`provider_cache` 持久化缓存（重刮零 API 调用）、自动打分匹配 + 低分人工匹配队列（并列对比候选海报/手工搜 TMDB）、元数据手工编辑 + 字段级锁定（扫描与重刮均不覆盖锁定字段）与可选 NFO 回写。
@@ -32,7 +32,9 @@
 # 1. 构建前端（产物自动嵌入 Go 二进制）
 cd web
 pnpm install
-pnpm run build
+pnpm run build        # vue-tsc 类型检查 + vite 构建
+pnpm run lint         # ESLint（含 Tailwind 颜色类禁用规则）
+# MOCK=1 pnpm dev     # 无后端时用内置夹具预览界面
 
 # 2. 编译静态单二进制
 cd ..

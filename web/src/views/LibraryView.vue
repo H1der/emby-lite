@@ -7,8 +7,9 @@
           <button
             v-if="parentType === 'Folder' && (parentBackId || parentLibraryId)"
             type="button"
-            class="shrink-0 w-7 h-7 rounded-lg glass-pill text-ink-secondary hover:text-sky-600 dark:hover:text-sky-400 transition flex items-center justify-center"
+            class="shrink-0 w-7 h-7 rounded-lg glass-pill text-ink-secondary hover:text-[var(--accent)] transition flex items-center justify-center"
             title="返回上一层"
+            aria-label="返回上一层目录"
             @click="goParent"
           >
             <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
@@ -39,18 +40,22 @@
           />
           <button
             type="button"
-            class="h-7 px-2.5 rounded-lg glass-pill text-xs font-medium text-ink-secondary hover:text-sky-600 dark:hover:text-sky-400 transition"
+            class="h-7 px-2.5 rounded-lg glass-pill text-xs font-medium text-ink-secondary hover:text-[var(--accent)] transition"
             :title="sortOrder === 'Descending' ? '当前降序，点击切换升序' : '当前升序，点击切换降序'"
             @click="toggleSortOrder"
           >
-            {{ sortOrder === 'Descending' ? '↓ 降序' : '↑ 升序' }}
+            <IconArrowDown v-if="sortOrder === 'Descending'" class="w-3.5 h-3.5 inline -mt-0.5" aria-hidden="true" />
+            <IconArrowUp v-else class="w-3.5 h-3.5 inline -mt-0.5" aria-hidden="true" />
+            {{ sortOrder === 'Descending' ? '降序' : '升序' }}
           </button>
           <button
             type="button"
-            class="h-7 px-2.5 rounded-lg glass-pill text-xs font-medium text-ink-secondary hover:text-sky-600 dark:hover:text-sky-400 transition"
+            class="h-7 px-2.5 rounded-lg glass-pill text-xs font-medium text-ink-secondary hover:text-[var(--accent)] transition"
             @click="compactGrid = !compactGrid"
           >
-            {{ compactGrid ? '⊞ 舒适网格' : '⊟ 紧凑网格' }}
+            <IconLayoutGrid v-if="compactGrid" class="w-3.5 h-3.5 inline -mt-0.5" aria-hidden="true" />
+            <IconGrid2x2X v-else class="w-3.5 h-3.5 inline -mt-0.5" aria-hidden="true" />
+            {{ compactGrid ? '舒适网格' : '紧凑网格' }}
           </button>
         </div>
       </div>
@@ -63,10 +68,11 @@
             v-for="opt in typeFilterOptions"
             :key="opt.value"
             type="button"
+            :aria-pressed="typeFilter === opt.value"
             class="px-2.5 py-1 rounded-lg text-xs font-medium transition"
             :class="
               typeFilter === opt.value
-                ? 'bg-white dark:bg-slate-800 text-sky-600 dark:text-sky-400 shadow-sm'
+                ? 'bg-[var(--surface)] text-[var(--accent)] shadow-sm'
                 : 'text-ink-muted hover:text-ink'
             "
             @click="selectType(opt.value)"
@@ -103,24 +109,29 @@
           type="button"
           class="filter-chip"
           :class="{ 'filter-chip-active': favOnly }"
+          :aria-pressed="favOnly"
           @click="toggleFav"
         >
-          {{ favOnly ? '♥ 仅看收藏' : '♡ 仅看收藏' }}
+          <IconHeart class="w-3.5 h-3.5 inline -mt-0.5" :fill="favOnly ? 'currentColor' : 'none'" aria-hidden="true" />
+          仅看收藏
         </button>
 
         <button
           type="button"
           class="filter-chip"
           :class="{ 'filter-chip-active': unplayedOnly }"
+          :aria-pressed="unplayedOnly"
           @click="toggleUnplayed"
         >
-          {{ unplayedOnly ? '● 仅看未看' : '○ 仅看未看' }}
+          <IconCircleDot v-if="unplayedOnly" class="w-3.5 h-3.5 inline -mt-0.5" aria-hidden="true" />
+          <IconCircle v-else class="w-3.5 h-3.5 inline -mt-0.5" aria-hidden="true" />
+          仅看未看
         </button>
 
         <button
           v-if="hasActiveFilters"
           type="button"
-          class="px-2.5 py-1 rounded-xl text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 transition"
+          class="px-2.5 py-1 rounded-xl text-xs font-medium text-[var(--text-secondary)] hover:bg-rose-500/10 transition"
           @click="resetFilters"
         >
           重置筛选
@@ -153,13 +164,23 @@
     <!-- Content Area -->
     <PosterSkeleton v-if="loading && items.length === 0" :count="18" :compact="compactGrid" />
 
-    <div v-else-if="items.length === 0" class="glass-panel rounded-3xl py-16 text-center space-y-2">
-      <div class="text-3xl">🔍</div>
-      <div class="text-sm font-medium text-ink-secondary">没有匹配的影视内容</div>
-      <button v-if="hasActiveFilters" type="button" class="text-xs text-sky-600 dark:text-sky-400 hover:underline" @click="resetFilters">
-        清除当前筛选条件
-      </button>
-    </div>
+    <StateBlock
+      v-else-if="loadError"
+      kind="error"
+      title="媒体库加载失败"
+      :description="loadError"
+    >
+      <n-button type="primary" @click="reload">重试</n-button>
+    </StateBlock>
+
+    <StateBlock
+      v-else-if="items.length === 0"
+      kind="no-result"
+      title="没有匹配的影视内容"
+      :description="hasActiveFilters ? '当前筛选条件下没有结果，试试放宽条件。' : '这个媒体库还没有扫描到内容。'"
+    >
+      <n-button v-if="hasActiveFilters" secondary @click="resetFilters">清除当前筛选条件</n-button>
+    </StateBlock>
 
     <template v-else>
       <div class="poster-grid" :class="{ 'poster-grid-compact': compactGrid }">
@@ -168,18 +189,13 @@
 
       <!-- Infinite Scroll Sentinel & Status -->
       <div ref="sentinelRef" class="py-6 flex flex-col items-center justify-center gap-2">
-        <div v-if="loadingMore" class="flex items-center gap-2 text-xs text-ink-muted glass-pill px-4 py-2 rounded-full">
-          <span class="w-2 h-2 rounded-full bg-sky-500 animate-ping"></span>
-          <span>正在加载更多...</span>
+        <div v-if="loadingMore" class="flex items-center gap-2 text-xs text-ink-muted glass-pill px-4 py-2 rounded-lg" role="status">
+          <span class="w-1.5 h-1.5 rounded-full animate-pulse" style="background: var(--accent)" aria-hidden="true"></span>
+          <span>正在加载更多…</span>
         </div>
-        <button
-          v-else-if="hasMore"
-          type="button"
-          class="px-5 py-2 rounded-2xl glass-pill text-xs font-semibold text-sky-600 dark:text-sky-400 hover:brightness-105 transition"
-          @click="loadMore"
-        >
+        <n-button v-else-if="hasMore" secondary @click="loadMore">
           加载更多（已显示 {{ items.length }} / {{ total }}）
-        </button>
+        </n-button>
         <div v-else class="text-xs text-ink-muted">
           已展示全部 {{ total }} 项内容
         </div>
@@ -192,10 +208,18 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NInput, NSelect } from 'naive-ui'
+import IconArrowDown from '~icons/lucide/arrow-down'
+import IconArrowUp from '~icons/lucide/arrow-up'
+import IconCircle from '~icons/lucide/circle'
+import IconCircleDot from '~icons/lucide/circle-dot'
+import IconGrid2x2X from '~icons/lucide/grid-2x2-x'
+import IconHeart from '~icons/lucide/heart'
+import IconLayoutGrid from '~icons/lucide/layout-grid'
 import { apiFetch, apiFetchCached } from '../api/client'
 import { useAuthStore } from '../stores/auth'
 import PosterCard from '../components/PosterCard.vue'
 import PosterSkeleton from '../components/PosterSkeleton.vue'
+import StateBlock from '../components/StateBlock.vue'
 
 const PAGE_SIZE = 48
 const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('')
@@ -210,6 +234,7 @@ const total = ref(0)
 const hasMore = ref(false)
 const loading = ref(false)
 const loadingMore = ref(false)
+const loadError = ref('')
 
 const search = ref(typeof route.query.q === 'string' ? route.query.q : '')
 const sortBy = ref('DateCreated')
@@ -408,6 +433,7 @@ async function reload() {
   if (!uid) return
   const seq = ++loadSeq
   loading.value = true
+  loadError.value = ''
   try {
     const params = buildQueryParams(0)
     const res = await apiFetch(`/emby/Users/${uid}/Items?${params.toString()}`)
@@ -415,6 +441,13 @@ async function reload() {
     items.value = res?.Items || []
     total.value = res?.TotalRecordCount ?? items.value.length
     hasMore.value = Boolean(res?.HasMore) || items.value.length < total.value
+  } catch (e: any) {
+    if (seq !== loadSeq) return
+    // A failed request must never look like an empty library.
+    items.value = []
+    total.value = 0
+    hasMore.value = false
+    loadError.value = e?.message || '网络请求失败，请检查服务器是否可访问。'
   } finally {
     if (seq === loadSeq) loading.value = false
   }
@@ -535,35 +568,36 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .filter-chip {
-  padding: 0.25rem 0.75rem;
-  border-radius: 0.75rem;
-  font-size: 0.75rem;
+  padding: 0.3rem 0.75rem;
+  border-radius: 0.5rem;
+  font-size: 12px;
   font-weight: 500;
-  background: var(--glass-card);
-  backdrop-filter: blur(14px);
-  border: 1px solid var(--glass-border);
-  box-shadow: var(--shadow-neu-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
   color: var(--text-secondary);
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  min-height: 30px;
 }
 .filter-chip:hover {
-  color: var(--accent);
+  color: var(--text-primary);
   background: var(--surface-hover);
 }
 .filter-chip-active {
   background: var(--accent-soft);
   color: var(--accent);
-  border-color: rgba(14, 165, 233, 0.38);
+  border-color: var(--accent);
 }
 .alpha-pill {
-  padding: 0.125rem 0.5rem;
-  border-radius: 0.5rem;
-  font-size: 11px;
+  padding: 0.2rem 0.55rem;
+  border-radius: 0.375rem;
+  font-size: 12px;
   font-weight: 600;
   color: var(--text-muted);
   flex-shrink: 0;
-  transition: all 0.18s ease;
+  transition: background-color 0.15s ease, color 0.15s ease;
+  min-width: 28px;
+  min-height: 28px;
 }
 .alpha-pill:hover {
   color: var(--text-primary);
@@ -572,6 +606,5 @@ onBeforeUnmount(() => {
 .alpha-pill-active {
   background: var(--accent);
   color: #ffffff;
-  box-shadow: 0 2px 8px rgba(2, 132, 199, 0.28);
 }
 </style>

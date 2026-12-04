@@ -1,35 +1,44 @@
 <template>
-  <div class="space-y-8">
-    <!-- Loading Skeleton State -->
+  <div class="space-y-6 sm:space-y-8">
+    <!-- Loading skeleton -->
     <template v-if="initialLoading">
-      <div class="glass-panel rounded-3xl h-64 sm:h-80 lg:h-[380px] skeleton-shimmer"></div>
+      <div class="rounded-xl border border-[var(--border)] h-56 sm:h-72 lg:h-80 skeleton-shimmer"></div>
       <div class="space-y-3">
-        <div class="h-6 w-36 rounded-lg skeleton-shimmer"></div>
-        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 3xl:grid-cols-6 gap-4">
-          <div v-for="i in 5" :key="i" class="aspect-video rounded-2xl glass-card skeleton-shimmer"></div>
+        <div class="h-5 w-32 rounded skeleton-shimmer"></div>
+        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 3xl:grid-cols-6 gap-3 sm:gap-4">
+          <div v-for="i in 5" :key="i" class="aspect-[16/10] rounded-xl skeleton-shimmer"></div>
         </div>
       </div>
       <div class="space-y-3">
-        <div class="h-6 w-32 rounded-lg skeleton-shimmer"></div>
-        <div class="glass-rail">
-          <div v-for="i in 6" :key="i" class="w-64 sm:w-72 lg:w-80 shrink-0 snap-start">
-            <div class="glass-card rounded-2xl p-1.5">
-              <div class="aspect-video rounded-xl skeleton-shimmer"></div>
-              <div class="px-1.5 pt-2.5 pb-1 space-y-1.5">
-                <div class="h-3.5 w-4/5 rounded-md skeleton-shimmer"></div>
-                <div class="h-2.5 w-1/2 rounded-md skeleton-shimmer"></div>
-              </div>
+        <div class="h-5 w-28 rounded skeleton-shimmer"></div>
+        <div class="flex gap-4 overflow-hidden">
+          <div v-for="i in 5" :key="i" class="w-64 sm:w-72 shrink-0 rounded-xl border border-[var(--border)] p-1.5">
+            <div class="aspect-video rounded-lg skeleton-shimmer"></div>
+            <div class="px-1.5 pt-2 pb-1 space-y-1.5">
+              <div class="h-3 w-4/5 rounded skeleton-shimmer"></div>
+              <div class="h-2.5 w-1/2 rounded skeleton-shimmer"></div>
             </div>
           </div>
         </div>
       </div>
     </template>
 
+    <!-- Hard failure: never disguise a failed request as an empty library -->
+    <StateBlock
+      v-else-if="loadError"
+      kind="error"
+      title="首页数据加载失败"
+      :description="loadError"
+      class="my-16"
+    >
+      <n-button type="primary" :loading="retrying" @click="retryLoad">重试</n-button>
+    </StateBlock>
+
     <template v-else>
-      <!-- Cinematic Frosted Glass Hero Showcase -->
+      <!-- Hero -->
       <section
         v-if="currentHero"
-        class="relative rounded-3xl overflow-hidden glass-panel min-h-[260px] sm:min-h-[320px] lg:min-h-[380px] flex items-end group"
+        class="relative rounded-xl overflow-hidden border border-[var(--border)] min-h-[220px] sm:min-h-[280px] lg:min-h-[340px] flex items-end group"
         @mouseenter="heroPaused = true"
         @mouseleave="heroPaused = false"
       >
@@ -38,202 +47,148 @@
           :key="currentHero.Id"
           :src="heroBackdropUrl"
           :alt="currentHero.Name"
-          class="absolute inset-0 w-full h-full object-cover object-center transition-transform duration-700 group-hover:scale-[1.03]"
+          class="absolute inset-0 w-full h-full object-cover object-center transition-transform duration-700 group-hover:scale-[1.02]"
         />
-        <div
-          v-else
-          class="absolute inset-0 bg-gradient-to-br from-sky-500/30 via-indigo-500/25 to-teal-400/25"
-        ></div>
+        <!-- Fallback is dark on purpose: the text over it is always white. -->
+        <div v-else class="absolute inset-0" style="background: linear-gradient(135deg, #0c4a6e 0%, #1e1b4b 50%, #134e4a 100%)" aria-hidden="true"></div>
 
-        <!-- Soft readable veil (always rich cinematic legibility without feeling heavy) -->
-        <div
-          class="absolute inset-0 bg-gradient-to-r from-slate-950/85 via-slate-900/55 to-slate-900/15"
-        ></div>
-        <div
-          class="absolute inset-0 bg-gradient-to-t from-slate-950/85 via-transparent to-transparent"
-        ></div>
+        <div class="absolute inset-0 bg-gradient-to-r from-black/85 via-black/55 to-black/15" aria-hidden="true"></div>
+        <div class="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" aria-hidden="true"></div>
 
-        <div class="relative z-10 w-full p-5 sm:p-8 lg:p-10 flex flex-col md:flex-row md:items-end justify-between gap-6">
-          <div class="max-w-2xl space-y-3">
+        <div class="relative z-10 w-full p-4 sm:p-6 lg:p-8 flex flex-col md:flex-row md:items-end justify-between gap-5">
+          <div class="max-w-2xl space-y-2.5">
             <div class="flex flex-wrap items-center gap-2">
-              <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-white/20 backdrop-blur-md text-white border border-white/25">
+              <span class="px-2 py-0.5 rounded text-[11px] font-semibold text-white border border-white/30">
                 {{ currentHero.Type === 'Series' ? '精选剧集' : '精选电影' }}
               </span>
               <span
                 v-if="currentHero.CommunityRating"
-                class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-400/90 text-slate-950"
+                class="px-2 py-0.5 rounded text-[11px] font-bold" style="color: #000; background: #fbbf24"
               >
                 ★ {{ Number(currentHero.CommunityRating).toFixed(1) }}
               </span>
-              <span v-if="currentHero.ProductionYear" class="text-xs text-slate-200 font-medium">
+              <span v-if="currentHero.ProductionYear" class="text-xs text-white/80 font-medium">
                 {{ currentHero.ProductionYear }}
               </span>
               <span
                 v-for="g in (currentHero.Genres || []).slice(0, 3)"
                 :key="g"
-                class="px-2 py-0.5 rounded-full text-[11px] bg-white/15 backdrop-blur-sm text-slate-100"
+                class="px-2 py-0.5 rounded text-[11px] text-white/90 border border-white/25"
               >
                 {{ g }}
               </span>
             </div>
 
-            <h1 class="text-2xl sm:text-3xl lg:text-4xl font-bold text-white tracking-tight leading-tight drop-shadow">
+            <h1 class="text-xl sm:text-2xl lg:text-3xl font-bold text-white tracking-tight leading-tight">
               {{ currentHero.Name }}
             </h1>
 
-            <p v-if="currentHero.Overview" class="text-xs sm:text-sm text-slate-200/90 line-clamp-2 sm:line-clamp-3 leading-relaxed">
+            <p v-if="currentHero.Overview" class="text-xs sm:text-sm text-white/85 line-clamp-2 sm:line-clamp-3 leading-relaxed">
               {{ currentHero.Overview }}
             </p>
 
-            <div class="flex flex-wrap items-center gap-2.5 pt-2">
-              <button
-                type="button"
-                class="px-5 py-2.5 rounded-2xl accent-gradient text-white text-sm font-semibold shadow-lg hover:brightness-110 active:scale-[0.98] transition flex items-center gap-2"
-                @click="openHeroPrimary"
-              >
-                <span>▶</span>
-                <span>{{ currentHero.Type === 'Movie' ? '立即播放' : '查看剧集' }}</span>
-              </button>
-              <button
-                type="button"
-                class="px-4 py-2.5 rounded-2xl bg-white/20 hover:bg-white/30 backdrop-blur-md border border-white/30 text-white text-sm font-medium transition"
-                @click="router.push({ name: 'item', params: { id: currentHero.Id } })"
-              >
+            <div class="flex flex-wrap items-center gap-2 pt-1">
+              <n-button type="primary" size="large" @click="openHeroPrimary">
+                <template #icon>
+                  <IconPlay class="w-4 h-4" aria-hidden="true" />
+                </template>
+                {{ currentHero.Type === 'Movie' ? '立即播放' : '查看剧集' }}
+              </n-button>
+              <n-button size="large" ghost @click="router.push({ name: 'item', params: { id: currentHero.Id } })">
                 详情信息
-              </button>
+              </n-button>
             </div>
           </div>
 
-          <!-- Carousel Controls -->
+          <!-- Carousel controls -->
           <div v-if="featured.length > 1" class="flex items-center gap-2 self-end">
-            <button
-              type="button"
-              class="w-8 h-8 rounded-full bg-white/20 hover:bg-white/35 backdrop-blur-md border border-white/25 text-white flex items-center justify-center transition"
-              @click="stepHero(-1)"
-            >
-              ‹
-            </button>
-            <div class="flex items-center gap-1.5 px-2">
+            <n-button circle size="small" quaternary aria-label="上一部精选" @click="stepHero(-1)">
+              <template #icon><IconChevronLeft class="w-4 h-4" aria-hidden="true" /></template>
+            </n-button>
+            <div class="flex items-center gap-1.5" role="tablist" aria-label="精选轮播">
               <button
                 v-for="(item, idx) in featured"
                 :key="item.Id"
                 type="button"
+                role="tab"
+                :aria-selected="idx === heroIndex"
+                :aria-label="`第 ${idx + 1} 部：${item.Name}`"
                 class="h-1.5 rounded-full transition-all duration-300"
                 :class="idx === heroIndex ? 'w-6 bg-white' : 'w-1.5 bg-white/45 hover:bg-white/75'"
                 @click="heroIndex = idx"
               ></button>
             </div>
-            <button
-              type="button"
-              class="w-8 h-8 rounded-full bg-white/20 hover:bg-white/35 backdrop-blur-md border border-white/25 text-white flex items-center justify-center transition"
-              @click="stepHero(1)"
-            >
-              ›
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <!-- Stats Summary Strip + My Libraries Bento -->
-      <section class="space-y-3.5">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-3">
-            <h2 class="text-lg sm:text-xl font-bold text-ink tracking-tight">我的媒体库</h2>
-            <div v-if="counts && (counts.MovieCount || counts.SeriesCount)" class="hidden sm:flex items-center gap-1.5 text-xs text-ink-muted">
-              <span class="px-2 py-0.5 rounded-full glass-pill">{{ counts.MovieCount || 0 }} 部电影</span>
-              <span class="px-2 py-0.5 rounded-full glass-pill">{{ counts.SeriesCount || 0 }} 部剧集</span>
-            </div>
-          </div>
-          <div class="flex items-center gap-3">
-            <button
-              type="button"
-              class="text-xs font-medium px-2.5 py-1 rounded-xl glass-pill text-ink-secondary hover:text-sky-600 dark:hover:text-sky-400 transition"
-              @click="showHomeSettings = true"
-            >
-              ⚙ 主屏幕设置
-            </button>
-            <router-link
-              v-if="auth.isAdmin"
-              to="/admin?tab=libraries"
-              class="text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline"
-            >
-              管理媒体库 →
-            </router-link>
-          </div>
-        </div>
-
-        <div v-if="views.length === 0" class="glass-panel rounded-3xl p-10 text-center space-y-3">
-          <div class="text-3xl">📂</div>
-          <p class="text-sm text-ink-secondary">当前「我的媒体库」暂无展示项，可在主屏幕设置中调整显示或新建媒体库。</p>
-          <div class="flex items-center justify-center gap-2">
-            <n-button secondary @click="showHomeSettings = true">主屏幕设置</n-button>
-            <n-button v-if="auth.isAdmin" type="primary" @click="router.push('/admin?tab=libraries')">
-              前往后台新建媒体库
+            <n-button circle size="small" quaternary aria-label="下一部精选" @click="stepHero(1)">
+              <template #icon><IconChevronRight class="w-4 h-4" aria-hidden="true" /></template>
             </n-button>
           </div>
         </div>
+      </section>
 
-        <div v-else class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 3xl:grid-cols-6 gap-4">
-          <router-link
-            v-for="lib in views"
-            :key="lib.Id"
-            :to="{ name: 'library', params: { id: lib.Id } }"
-            class="glass-card glass-card-interactive group relative rounded-2xl overflow-hidden aspect-[16/10] flex flex-col justify-end p-4"
-          >
-            <img
-              v-if="lib.ImageTags?.Primary"
-              :src="itemImageUrl(lib.Id, 'Primary', lib.ImageTags.Primary, 640)"
-              :alt="lib.Name"
-              loading="lazy"
-              class="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition duration-500"
-            />
-            <div
-              v-else
-              class="absolute inset-0 bg-gradient-to-br from-sky-400/35 via-indigo-400/25 to-teal-400/30"
-            ></div>
-            <div class="absolute inset-0 bg-gradient-to-t from-slate-950/80 via-slate-900/25 to-transparent"></div>
-            <div class="relative z-10 min-w-0">
-              <div class="text-base font-bold text-white truncate drop-shadow-sm">{{ lib.Name }}</div>
+      <!-- Libraries -->
+      <section class="space-y-3">
+        <SectionHeader title="我的媒体库">
+          <template #meta>
+            <div v-if="counts && (counts.MovieCount || counts.SeriesCount)" class="hidden sm:flex items-center gap-1.5 text-xs text-ink-muted">
+              <span class="px-2 py-0.5 rounded glass-pill">{{ counts.MovieCount || 0 }} 部电影</span>
+              <span class="px-2 py-0.5 rounded glass-pill">{{ counts.SeriesCount || 0 }} 部剧集</span>
             </div>
+          </template>
+          <n-button size="small" quaternary @click="showHomeSettings = true">
+            <template #icon><IconSettings class="w-4 h-4" aria-hidden="true" /></template>
+            主屏幕设置
+          </n-button>
+          <router-link v-if="auth.isAdmin" to="/admin?tab=libraries">
+            <n-button size="small" quaternary type="primary">管理媒体库</n-button>
           </router-link>
+        </SectionHeader>
+
+        <StateBlock
+          v-if="views.length === 0"
+          title="暂无展示项"
+          description="当前「我的媒体库」没有可展示的库，可在主屏幕设置中调整显示，或前往后台新建媒体库。"
+        >
+          <n-button secondary @click="showHomeSettings = true">主屏幕设置</n-button>
+          <n-button v-if="auth.isAdmin" type="primary" @click="router.push('/admin?tab=libraries')">
+            前往后台新建媒体库
+          </n-button>
+        </StateBlock>
+
+        <div v-else class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 3xl:grid-cols-6 4xl:grid-cols-8 gap-3 sm:gap-4">
+          <LibraryCard v-for="lib in views" :key="lib.Id" :lib="lib" />
         </div>
       </section>
 
-      <!-- Continue Watching (merged with Next Up) Horizontal Glass Rail -->
+      <!-- Continue watching -->
       <section v-if="mergedResumeItems.length > 0" class="space-y-3">
-        <div class="flex items-center justify-between">
-          <h2 class="text-lg sm:text-xl font-bold text-ink tracking-tight">继续观看</h2>
-          <div class="hidden sm:flex items-center gap-1.5">
-            <button type="button" class="rail-arrow" @click="scrollRail(resumeRailRef, -420)">‹</button>
-            <button type="button" class="rail-arrow" @click="scrollRail(resumeRailRef, 420)">›</button>
-          </div>
-        </div>
+        <SectionHeader title="继续观看">
+          <n-button circle size="small" quaternary aria-label="向左滚动" @click="scrollRail(resumeRailRef, -420)">
+            <template #icon><IconChevronLeft class="w-4 h-4" aria-hidden="true" /></template>
+          </n-button>
+          <n-button circle size="small" quaternary aria-label="向右滚动" @click="scrollRail(resumeRailRef, 420)">
+            <template #icon><IconChevronRight class="w-4 h-4" aria-hidden="true" /></template>
+          </n-button>
+        </SectionHeader>
         <div ref="resumeRailRef" class="glass-rail">
-          <div
-            v-for="item in mergedResumeItems"
-            :key="item.Id"
-            class="w-64 sm:w-72 lg:w-80 shrink-0 snap-start"
-          >
+          <div v-for="item in mergedResumeItems" :key="item.Id" class="w-60 sm:w-72 lg:w-80 shrink-0 snap-start">
             <WideCard :item="item" />
           </div>
         </div>
       </section>
 
-      <!-- Latest Added Adaptive Grid -->
-      <section class="space-y-3.5">
-        <div class="flex items-center justify-between">
-          <h2 class="text-lg sm:text-xl font-bold text-ink tracking-tight">最近添加</h2>
-          <router-link
-            :to="{ name: 'library', params: { id: 'all' } }"
-            class="text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline"
-          >
-            浏览全部 →
+      <!-- Latest -->
+      <section class="space-y-3">
+        <SectionHeader title="最近添加">
+          <router-link :to="{ name: 'library', params: { id: 'all' } }">
+            <n-button size="small" quaternary type="primary">浏览全部</n-button>
           </router-link>
-        </div>
+        </SectionHeader>
 
-        <div v-if="latestItems.length === 0" class="glass-panel rounded-2xl p-8 text-center text-sm text-ink-muted">
-          暂无媒体内容，扫描媒体库后将在此展示。
-        </div>
+        <StateBlock
+          v-if="latestItems.length === 0"
+          title="暂无媒体内容"
+          description="扫描媒体库后，最近入库的影片会显示在这里。"
+        />
         <div v-else class="poster-grid">
           <PosterCard v-for="item in latestItems" :key="item.Id" :item="item" />
         </div>
@@ -248,10 +203,17 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { NButton } from 'naive-ui'
+import IconChevronLeft from '~icons/lucide/chevron-left'
+import IconChevronRight from '~icons/lucide/chevron-right'
+import IconPlay from '~icons/lucide/play'
+import IconSettings from '~icons/lucide/settings'
 import { apiFetchCached, getCachedData, itemImageUrl } from '../api/client'
 import { useAuthStore } from '../stores/auth'
 import PosterCard from '../components/PosterCard.vue'
 import WideCard from '../components/WideCard.vue'
+import LibraryCard from '../components/LibraryCard.vue'
+import SectionHeader from '../components/SectionHeader.vue'
+import StateBlock from '../components/StateBlock.vue'
 import HomeScreenSettingsModal from '../components/HomeScreenSettingsModal.vue'
 
 interface WebHomePayload {
@@ -273,21 +235,22 @@ const latestItems = ref<any[]>([])
 const featured = ref<any[]>([])
 const counts = ref<WebHomePayload['counts'] | null>(null)
 const initialLoading = ref(true)
+const loadError = ref('')
+const retrying = ref(false)
 const showHomeSettings = ref(false)
 
 const heroIndex = ref(0)
 const heroPaused = ref(false)
 let heroTimer: number | undefined
-
 const resumeRailRef = ref<HTMLElement | null>(null)
 
-// Emby folds NextUp episodes into Continue Watching instead of rendering a
-// second rail, and the backend already returns that merged list. Older cached
-// payloads may still only carry `next_up`, so fall back to it when empty.
-const mergedResumeItems = computed(() => {
-  if (resumeItems.value.length > 0) return resumeItems.value
-  return nextUpItems.value
-})
+const prefersReducedMotion = typeof window !== 'undefined' && window.matchMedia
+  ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  : false
+
+const mergedResumeItems = computed(() =>
+  resumeItems.value.length > 0 ? resumeItems.value : nextUpItems.value,
+)
 
 const currentHero = computed(() => featured.value[heroIndex.value] || null)
 
@@ -295,12 +258,8 @@ const heroBackdropUrl = computed(() => {
   const it = currentHero.value
   if (!it) return ''
   const bgs = it.BackdropImageTags
-  if (Array.isArray(bgs) && bgs.length > 0) {
-    return itemImageUrl(it.Id, 'Backdrop', bgs[0], 1440)
-  }
-  if (it.ImageTags?.Primary) {
-    return itemImageUrl(it.Id, 'Primary', it.ImageTags.Primary, 900)
-  }
+  if (Array.isArray(bgs) && bgs.length > 0) return itemImageUrl(it.Id, 'Backdrop', bgs[0], 1440)
+  if (it.ImageTags?.Primary) return itemImageUrl(it.Id, 'Primary', it.ImageTags.Primary, 900)
   return ''
 })
 
@@ -310,17 +269,17 @@ function stepHero(delta: number) {
 }
 
 function openHeroPrimary() {
-  if (!currentHero.value) return
-  if (currentHero.value.Type === 'Movie') {
-    router.push({ name: 'play', params: { id: currentHero.value.Id } })
-  } else {
-    router.push({ name: 'item', params: { id: currentHero.value.Id } })
-  }
+  const hero = currentHero.value
+  if (!hero) return
+  router.push(
+    hero.Type === 'Movie'
+      ? { name: 'play', params: { id: hero.Id } }
+      : { name: 'item', params: { id: hero.Id } },
+  )
 }
 
 function scrollRail(el: HTMLElement | null, delta: number) {
-  if (!el) return
-  el.scrollBy({ left: delta, behavior: 'smooth' })
+  el?.scrollBy({ left: delta, behavior: prefersReducedMotion ? 'auto' : 'smooth' })
 }
 
 function applyHomeData(data: WebHomePayload) {
@@ -330,17 +289,27 @@ function applyHomeData(data: WebHomePayload) {
   latestItems.value = data?.latest || []
   featured.value = data?.featured || []
   counts.value = data?.counts || null
-  if (heroIndex.value >= featured.value.length) {
-    heroIndex.value = 0
-  }
+  if (heroIndex.value >= featured.value.length) heroIndex.value = 0
 }
 
 async function refreshHome() {
   try {
-    const fresh = await apiFetchCached<WebHomePayload>('/api/web/home', { force: true })
-    applyHomeData(fresh)
+    applyHomeData(await apiFetchCached<WebHomePayload>('/api/web/home', { force: true }))
   } catch {
-    // ignore refresh error
+    // silent: the visible data is still valid
+  }
+}
+
+async function retryLoad() {
+  retrying.value = true
+  loadError.value = ''
+  try {
+    applyHomeData(await apiFetchCached<WebHomePayload>('/api/web/home', { force: true }))
+  } catch (e: any) {
+    loadError.value = e?.message || '网络请求失败，请检查服务器是否可访问。'
+  } finally {
+    retrying.value = false
+    initialLoading.value = false
   }
 }
 
@@ -356,16 +325,18 @@ onMounted(async () => {
       onUpdate: (updated) => applyHomeData(updated),
     })
     applyHomeData(fresh)
+  } catch (e: any) {
+    if (!cached) loadError.value = e?.message || '网络请求失败，请检查服务器是否可访问。'
   } finally {
     initialLoading.value = false
   }
 
   window.addEventListener('emby-lite:home-settings-updated', refreshHome)
-  heroTimer = window.setInterval(() => {
-    if (!heroPaused.value && featured.value.length > 1) {
-      stepHero(1)
-    }
-  }, 7000)
+  if (!prefersReducedMotion) {
+    heroTimer = window.setInterval(() => {
+      if (!heroPaused.value && featured.value.length > 1) stepHero(1)
+    }, 7000)
+  }
 })
 
 onBeforeUnmount(() => {
@@ -373,25 +344,3 @@ onBeforeUnmount(() => {
   if (heroTimer) window.clearInterval(heroTimer)
 })
 </script>
-
-<style scoped>
-.rail-arrow {
-  width: 2rem;
-  height: 2rem;
-  border-radius: 0.75rem;
-  background: var(--glass-card);
-  backdrop-filter: blur(14px);
-  border: 1px solid var(--glass-border);
-  box-shadow: var(--shadow-neu-sm);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 1.125rem;
-  color: var(--text-secondary);
-  transition: all 0.2s ease;
-}
-.rail-arrow:hover {
-  color: var(--accent);
-  background: var(--surface-hover);
-}
-</style>

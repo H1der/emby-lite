@@ -1,6 +1,12 @@
 const TOKEN_KEY = 'emby_lite_token'
 const DEVICE_KEY = 'emby_lite_device_id'
 
+declare const __APP_VERSION__: string
+
+/** Single source of truth for the client version sent to the server. */
+export const APP_VERSION: string =
+  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0'
+
 export function getToken(): string {
   return localStorage.getItem(TOKEN_KEY) || ''
 }
@@ -30,7 +36,7 @@ export async function apiFetch<T = any>(path: string, init: RequestInit = {}): P
   }
   headers.set(
     'X-Emby-Authorization',
-    `MediaBrowser Client="Emby-Lite Web", Device="Browser", DeviceId="${getDeviceId()}", Version="0.3.34"`,
+    `MediaBrowser Client="Emby-Lite Web", Device="Browser", DeviceId="${getDeviceId()}", Version="${APP_VERSION}"`,
   )
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')

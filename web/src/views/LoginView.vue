@@ -1,59 +1,69 @@
 <template>
-  <div class="ambient-canvas min-h-screen flex items-center justify-center p-4 relative">
-    <button
-      type="button"
-      class="fixed top-4 right-4 w-10 h-10 rounded-2xl glass-pill flex items-center justify-center text-ink-secondary hover:text-sky-600 dark:hover:text-sky-400 transition"
-      :title="themeStore.isDark ? '切换浅色主题' : '切换深色主题'"
-      @click="themeStore.toggleMode()"
-    >
-      {{ themeStore.isDark ? '☀️' : '🌙' }}
-    </button>
+  <AuthShell width-class="max-w-sm">
+    <template #header>
+      <h1 class="text-2xl font-bold text-ink tracking-tight">{{ auth.serverName }}</h1>
+      <p class="text-xs text-ink-muted">Emby 兼容轻量媒体服务器 · 纯直连 / 302</p>
+    </template>
 
-    <div class="glass-strong w-full max-w-sm rounded-3xl p-7 sm:p-8 space-y-6">
-      <div class="text-center space-y-2">
-        <div class="w-14 h-14 mx-auto rounded-2xl accent-gradient text-white text-2xl font-bold flex items-center justify-center shadow-lg">
-          E
-        </div>
-        <div class="text-2xl font-bold text-ink tracking-tight">{{ auth.serverName }}</div>
-        <div class="text-xs text-ink-muted">Emby 兼容轻量媒体服务器 · 纯直连 / 302</div>
-      </div>
-
-      <n-form @submit.prevent="submit" label-placement="top">
-        <n-form-item label="用户名">
-          <n-input v-model:value="username" placeholder="请输入用户名" size="large" />
-        </n-form-item>
-        <n-form-item label="密码">
-          <n-input v-model:value="password" type="password" show-password-on="click" placeholder="请输入密码" size="large" />
-        </n-form-item>
-        <n-button type="primary" block size="large" :loading="loading" attr-type="submit" class="mt-2">
-          登录进入媒体库
-        </n-button>
-      </n-form>
-    </div>
-  </div>
+    <n-form ref="formRef" :model="model" :rules="rules" @submit.prevent="submit">
+      <n-form-item label="用户名" path="username">
+        <n-input
+          v-model:value="model.username"
+          placeholder="请输入用户名"
+          size="large"
+          autocomplete="username"
+          aria-label="用户名"
+        />
+      </n-form-item>
+      <n-form-item label="密码" path="password">
+        <n-input
+          v-model:value="model.password"
+          type="password"
+          show-password-on="click"
+          placeholder="请输入密码"
+          size="large"
+          autocomplete="current-password"
+          aria-label="密码"
+          @keyup.enter="submit"
+        />
+      </n-form-item>
+      <n-button type="primary" block size="large" :loading="loading" attr-type="submit" class="mt-2">
+        登录进入媒体库
+      </n-button>
+    </n-form>
+  </AuthShell>
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NButton, NForm, NFormItem, NInput, useMessage } from 'naive-ui'
+import { NButton, NForm, NFormItem, NInput, useMessage, type FormInst, type FormRules } from 'naive-ui'
 import { useAuthStore } from '../stores/auth'
-import { useThemeStore } from '../stores/theme'
+import AuthShell from '../components/AuthShell.vue'
 
 const auth = useAuthStore()
-const themeStore = useThemeStore()
 const router = useRouter()
 const route = useRoute()
 const message = useMessage()
 
-const username = ref('')
-const password = ref('')
+const formRef = ref<FormInst | null>(null)
 const loading = ref(false)
+const model = reactive({ username: '', password: '' })
+
+const rules: FormRules = {
+  username: { required: true, message: '请输入用户名', trigger: ['blur', 'input'] },
+  password: { required: true, message: '请输入密码', trigger: ['blur', 'input'] },
+}
 
 async function submit() {
+  try {
+    await formRef.value?.validate()
+  } catch {
+    return
+  }
   loading.value = true
   try {
-    await auth.login(username.value.trim(), password.value)
+    await auth.login(model.username.trim(), model.password)
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
     router.push(redirect)
   } catch (e: any) {

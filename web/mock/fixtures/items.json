@@ -1,0 +1,402 @@
+{
+  "Items": [
+    {
+      "Id": "lb-0",
+      "Name": "片库条目 1",
+      "Type": "Series",
+      "ProductionYear": 2021,
+      "CommunityRating": 9.5,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-0"
+      },
+      "BackdropImageTags": [
+        "bd-lb-0"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "lb-1",
+      "Name": "片库条目 2",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 9.6,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-1"
+      },
+      "BackdropImageTags": [
+        "bd-lb-1"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "lb-2",
+      "Name": "片库条目 3",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.2,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-2"
+      },
+      "BackdropImageTags": [
+        "bd-lb-2"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "lb-3",
+      "Name": "片库条目 4",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.3,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-3"
+      },
+      "BackdropImageTags": [
+        "bd-lb-3"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "lb-4",
+      "Name": "片库条目 5",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.4,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-4"
+      },
+      "BackdropImageTags": [
+        "bd-lb-4"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "lb-5",
+      "Name": "片库条目 6",
+      "Type": "Series",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.5,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-5"
+      },
+      "BackdropImageTags": [
+        "bd-lb-5"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "lb-6",
+      "Name": "片库条目 7",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.6000000000000005,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-6"
+      },
+      "BackdropImageTags": [
+        "bd-lb-6"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "lb-7",
+      "Name": "片库条目 8",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.7,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-7"
+      },
+      "BackdropImageTags": [
+        "bd-lb-7"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "lb-8",
+      "Name": "片库条目 9",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.8,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-8"
+      },
+      "BackdropImageTags": [
+        "bd-lb-8"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "lb-9",
+      "Name": "片库条目 10",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.9,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-9"
+      },
+      "BackdropImageTags": [
+        "bd-lb-9"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "lb-10",
+      "Name": "片库条目 11",
+      "Type": "Series",
+      "ProductionYear": 2022,
+      "CommunityRating": 9.5,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-10"
+      },
+      "BackdropImageTags": [
+        "bd-lb-10"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": false
+      }
+    },
+    {
+      "Id": "lb-11",
+      "Name": "片库条目 12",
+      "Type": "Movie",
+      "ProductionYear": 2022,
+      "CommunityRating": 9.6,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-11"
+      },
+      "BackdropImageTags": [
+        "bd-lb-11"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": false
+      }
+    },
+    {
+      "Id": "lb-12",
+      "Name": "片库条目 13",
+      "Type": "Movie",
+      "ProductionYear": 2022,
+      "CommunityRating": 7.2,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-12"
+      },
+      "BackdropImageTags": [
+        "bd-lb-12"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": false
+      }
+    },
+    {
+      "Id": "lb-13",
+      "Name": "片库条目 14",
+      "Type": "Movie",
+      "ProductionYear": 2022,
+      "CommunityRating": 7.3,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-13"
+      },
+      "BackdropImageTags": [
+        "bd-lb-13"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": false
+      }
+    },
+    {
+      "Id": "lb-14",
+      "Name": "片库条目 15",
+      "Type": "Movie",
+      "ProductionYear": 2022,
+      "CommunityRating": 7.4,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-14"
+      },
+      "BackdropImageTags": [
+        "bd-lb-14"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": false
+      }
+    },
+    {
+      "Id": "lb-15",
+      "Name": "片库条目 16",
+      "Type": "Series",
+      "ProductionYear": 2022,
+      "CommunityRating": 7.5,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-15"
+      },
+      "BackdropImageTags": [
+        "bd-lb-15"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": false
+      }
+    },
+    {
+      "Id": "lb-16",
+      "Name": "片库条目 17",
+      "Type": "Movie",
+      "ProductionYear": 2022,
+      "CommunityRating": 7.6000000000000005,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-16"
+      },
+      "BackdropImageTags": [
+        "bd-lb-16"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": false
+      }
+    },
+    {
+      "Id": "lb-17",
+      "Name": "片库条目 18",
+      "Type": "Movie",
+      "ProductionYear": 2022,
+      "CommunityRating": 7.7,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-lb-17"
+      },
+      "BackdropImageTags": [
+        "bd-lb-17"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": false
+      }
+    }
+  ],
+  "TotalRecordCount": 18,
+  "HasMore": false
+}

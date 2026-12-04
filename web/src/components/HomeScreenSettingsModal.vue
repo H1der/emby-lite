@@ -6,9 +6,9 @@
     class="max-w-3xl"
     @update:show="emit('update:show', $event)"
   >
-    <div class="space-y-4">
+    <div class="space-y-4 max-h-[85vh] overflow-y-auto pr-1">
       <div class="text-xs text-ink-muted leading-relaxed">
-        拖动或点击上下按钮调整媒体库展示顺序，并勾选每个媒体库是否在「我的媒体库」「继续观看」「接下来观看」「最近添加」中显示。设置会同步生效于 Web 端与 Emby 客户端。
+        点击上下按钮调整媒体库展示顺序，并勾选每个媒体库是否在「我的媒体库」「继续观看」「接下来观看」「最近添加」中显示。设置会同步生效于 Web 端与 Emby 客户端。
       </div>
 
       <div v-if="loading" class="py-10 text-center text-sm text-ink-muted">
@@ -21,8 +21,8 @@
 
       <div v-else class="space-y-2.5 max-h-[56vh] overflow-y-auto pr-1">
         <!-- Header Row (Desktop) -->
-        <div class="hidden sm:grid sm:grid-cols-[1fr_repeat(4,76px)_68px] items-center gap-2 px-3 py-1.5 text-[11px] font-semibold text-ink-muted">
-          <span>媒体库（拖拽排序）</span>
+        <div class="hidden sm:grid sm:grid-cols-[1fr_repeat(4,76px)_68px] items-center gap-2 px-3 py-1.5 text-xs font-semibold text-ink-muted">
+          <span>媒体库</span>
           <span class="text-center">我的媒体库</span>
           <span class="text-center">继续观看</span>
           <span class="text-center" title="控制哪些媒体库的剧集可以并入首页「继续观看」的下一集推荐">接下来观看</span>
@@ -33,19 +33,11 @@
         <div
           v-for="(lib, idx) in items"
           :key="lib.id"
-          draggable="true"
-          class="rounded-2xl neu-inset px-3 py-2.5 transition border border-transparent"
-          :class="dragOverIdx === idx ? 'border-sky-400/70 bg-sky-500/10' : ''"
-          @dragstart="onDragStart(idx)"
-          @dragover.prevent="dragOverIdx = idx"
-          @dragleave="onDragLeave(idx)"
-          @drop.prevent="onDrop(idx)"
-          @dragend="onDragEnd"
+          class="rounded-xl neu-inset px-3 py-2.5"
         >
           <div class="grid grid-cols-1 sm:grid-cols-[1fr_repeat(4,76px)_68px] items-center gap-2.5">
-            <!-- Name + Drag Grip -->
-            <div class="flex items-center gap-2 min-w-0 cursor-grab active:cursor-grabbing">
-              <span class="text-ink-muted select-none text-sm leading-none" title="拖动调整顺序">⠿</span>
+            <!-- Name -->
+            <div class="flex items-center gap-2 min-w-0">
               <span class="text-sm font-semibold text-ink truncate">{{ lib.name }}</span>
               <n-tag v-if="lib.is_virtual" size="tiny" type="info">虚拟库</n-tag>
             </div>
@@ -57,8 +49,13 @@
                 <n-checkbox
                   v-model:checked="lib.show_in_my_media"
                   :disabled="!lib.global_show_in_my_media"
+                  :aria-label="`${lib.name} 在「我的媒体库」中显示`"
                 />
-                <span v-if="!lib.global_show_in_my_media" class="text-[10px] text-amber-500">全局关</span>
+                <span
+                  v-if="!lib.global_show_in_my_media"
+                  class="text-xs"
+                  style="color: #d97706"
+                >全局关</span>
               </div>
             </div>
 
@@ -68,8 +65,13 @@
                 <n-checkbox
                   v-model:checked="lib.show_in_resume"
                   :disabled="lib.is_virtual || !lib.global_show_in_resume"
+                  :aria-label="`${lib.name} 在「继续观看」中显示`"
                 />
-                <span v-if="!lib.is_virtual && !lib.global_show_in_resume" class="text-[10px] text-amber-500">全局关</span>
+                <span
+                  v-if="!lib.is_virtual && !lib.global_show_in_resume"
+                  class="text-xs"
+                  style="color: #d97706"
+                >全局关</span>
               </div>
             </div>
 
@@ -79,8 +81,13 @@
                 <n-checkbox
                   v-model:checked="lib.show_in_next_up"
                   :disabled="lib.is_virtual || !lib.global_show_in_next_up"
+                  :aria-label="`${lib.name} 在「接下来观看」中显示`"
                 />
-                <span v-if="!lib.is_virtual && !lib.global_show_in_next_up" class="text-[10px] text-amber-500">全局关</span>
+                <span
+                  v-if="!lib.is_virtual && !lib.global_show_in_next_up"
+                  class="text-xs"
+                  style="color: #d97706"
+                >全局关</span>
               </div>
             </div>
 
@@ -90,17 +97,34 @@
                 <n-checkbox
                   v-model:checked="lib.show_in_latest"
                   :disabled="lib.is_virtual || !lib.global_show_in_latest"
+                  :aria-label="`${lib.name} 在「最近添加」中显示`"
                 />
-                <span v-if="!lib.is_virtual && !lib.global_show_in_latest" class="text-[10px] text-amber-500">全局关</span>
+                <span
+                  v-if="!lib.is_virtual && !lib.global_show_in_latest"
+                  class="text-xs"
+                  style="color: #d97706"
+                >全局关</span>
               </div>
             </div>
 
-            <!-- Up / Down buttons -->
+            <!-- Up / Down buttons (drag-and-drop replaced: keyboard accessible) -->
             <div class="flex items-center justify-end sm:justify-center gap-1">
-              <n-button size="tiny" secondary :disabled="idx === 0" title="上移" @click="moveItem(idx, -1)">
+              <n-button
+                size="tiny"
+                secondary
+                :disabled="idx === 0"
+                :aria-label="`将 ${lib.name} 上移`"
+                @click="moveItem(idx, -1)"
+              >
                 ↑
               </n-button>
-              <n-button size="tiny" secondary :disabled="idx === items.length - 1" title="下移" @click="moveItem(idx, 1)">
+              <n-button
+                size="tiny"
+                secondary
+                :disabled="idx === items.length - 1"
+                :aria-label="`将 ${lib.name} 下移`"
+                @click="moveItem(idx, 1)"
+              >
                 ↓
               </n-button>
             </div>
@@ -108,7 +132,7 @@
         </div>
       </div>
 
-      <div class="pt-2 border-t border-slate-200/70 dark:border-white/10 flex flex-wrap items-center justify-between gap-3">
+      <div class="pt-2 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
         <n-checkbox v-model:checked="hidePlayedInLatest">
           在「最近添加」中隐藏已观看内容
         </n-checkbox>
@@ -169,8 +193,6 @@ const items = ref<HomeLibrarySetting[]>([])
 const hidePlayedInLatest = ref(false)
 const hasCustomOrder = ref(false)
 const orderDirty = ref(false)
-const dragIdx = ref(-1)
-const dragOverIdx = ref(-1)
 
 const modalTitle = computed(() =>
   props.username ? `主屏幕设置 — ${props.username}` : '主屏幕与媒体库排序设置',
@@ -212,34 +234,6 @@ function moveItem(index: number, delta: number) {
   arr.splice(target, 0, moved)
   items.value = arr
   orderDirty.value = true
-}
-
-function onDragStart(idx: number) {
-  dragIdx.value = idx
-}
-
-function onDragLeave(idx: number) {
-  if (dragOverIdx.value === idx) {
-    dragOverIdx.value = -1
-  }
-}
-
-function onDrop(targetIdx: number) {
-  if (dragIdx.value < 0 || dragIdx.value === targetIdx) {
-    onDragEnd()
-    return
-  }
-  const arr = [...items.value]
-  const [moved] = arr.splice(dragIdx.value, 1)
-  arr.splice(targetIdx, 0, moved)
-  items.value = arr
-  orderDirty.value = true
-  onDragEnd()
-}
-
-function onDragEnd() {
-  dragIdx.value = -1
-  dragOverIdx.value = -1
 }
 
 async function resetOrder() {

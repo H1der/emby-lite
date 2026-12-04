@@ -1,0 +1,32 @@
+{
+  "Items": [
+    {
+      "Id": "lib-movies",
+      "Name": "电影",
+      "Type": "CollectionFolder",
+      "CollectionType": "movies",
+      "ImageTags": {}
+    },
+    {
+      "Id": "lib-tv",
+      "Name": "剧集",
+      "Type": "CollectionFolder",
+      "CollectionType": "tvshows",
+      "ImageTags": {}
+    },
+    {
+      "Id": "vlib-mixed",
+      "Name": "精选合集",
+      "Type": "CollectionFolder",
+      "CollectionType": "boxsets",
+      "ImageTags": {}
+    },
+    {
+      "Id": "lib-folder",
+      "Name": "番剧文件夹",
+      "Type": "CollectionFolder",
+      "ImageTags": {}
+    }
+  ],
+  "TotalRecordCount": 4
+}

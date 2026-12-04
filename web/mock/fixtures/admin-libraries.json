@@ -1,0 +1,24 @@
+{
+  "items": [
+    {
+      "id": "lib-movies",
+      "name": "电影",
+      "type": "movies",
+      "paths": [
+        "/media/movies"
+      ],
+      "enabled": true,
+      "item_count": 1284
+    },
+    {
+      "id": "lib-tv",
+      "name": "剧集",
+      "type": "tvshows",
+      "paths": [
+        "/media/tv"
+      ],
+      "enabled": true,
+      "item_count": 6420
+    }
+  ]
+}

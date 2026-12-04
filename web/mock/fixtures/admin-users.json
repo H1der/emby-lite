@@ -1,0 +1,18 @@
+{
+  "items": [
+    {
+      "id": "mock-user-1",
+      "name": "hider",
+      "is_primary_admin": true,
+      "is_admin": true,
+      "enabled": true
+    },
+    {
+      "id": "mock-user-2",
+      "name": "family",
+      "is_primary_admin": false,
+      "is_admin": false,
+      "enabled": true
+    }
+  ]
+}

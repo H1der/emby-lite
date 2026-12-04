@@ -1,0 +1,485 @@
+{
+  "views": [
+    {
+      "Id": "lib-movies",
+      "Name": "电影",
+      "Type": "CollectionFolder",
+      "CollectionType": "movies",
+      "ImageTags": {
+        "Primary": "t1"
+      }
+    },
+    {
+      "Id": "lib-tv",
+      "Name": "剧集",
+      "Type": "CollectionFolder",
+      "CollectionType": "tvshows",
+      "ImageTags": {
+        "Primary": "t2"
+      }
+    },
+    {
+      "Id": "vlib-mixed",
+      "Name": "精选合集",
+      "Type": "CollectionFolder",
+      "CollectionType": "boxsets",
+      "ImageTags": {}
+    },
+    {
+      "Id": "lib-folder",
+      "Name": "番剧文件夹",
+      "Type": "CollectionFolder",
+      "ImageTags": {}
+    },
+    {
+      "Id": "lib-doc",
+      "Name": "纪录片",
+      "Type": "CollectionFolder",
+      "CollectionType": "movies",
+      "ImageTags": {}
+    },
+    {
+      "Id": "lib-anime",
+      "Name": "动画",
+      "Type": "CollectionFolder",
+      "CollectionType": "tvshows",
+      "ImageTags": {}
+    }
+  ],
+  "resume": [
+    {
+      "Id": "ep-1",
+      "Name": "第 3 集 · 迷雾",
+      "Type": "Episode",
+      "ProductionYear": 2021,
+      "CommunityRating": 9.6,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-ep-1"
+      },
+      "BackdropImageTags": [
+        "bd-ep-1"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      },
+      "SeriesName": "漫长的季节",
+      "ParentIndexNumber": 1,
+      "IndexNumber": 3
+    },
+    {
+      "Id": "ep-2",
+      "Name": "第 4 集 · 归途",
+      "Type": "Episode",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.2,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-ep-2"
+      },
+      "BackdropImageTags": [
+        "bd-ep-2"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      },
+      "SeriesName": "漫长的季节",
+      "ParentIndexNumber": 1,
+      "IndexNumber": 4
+    }
+  ],
+  "next_up": [],
+  "latest": [
+    {
+      "Id": "it-0",
+      "Name": "沙丘 (2024)",
+      "Type": "Series",
+      "ProductionYear": 2021,
+      "CommunityRating": 9.5,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-it-0"
+      },
+      "BackdropImageTags": [
+        "bd-it-0"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "it-1",
+      "Name": "星际穿越",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 9.6,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-it-1"
+      },
+      "BackdropImageTags": [
+        "bd-it-1"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "it-2",
+      "Name": "银翼杀手",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.2,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-it-2"
+      },
+      "BackdropImageTags": [
+        "bd-it-2"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "it-3",
+      "Name": "降临 (2024)",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.3,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-it-3"
+      },
+      "BackdropImageTags": [
+        "bd-it-3"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "it-4",
+      "Name": "盗梦空间",
+      "Type": "Series",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.4,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-it-4"
+      },
+      "BackdropImageTags": [
+        "bd-it-4"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "it-5",
+      "Name": "敦刻尔克",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.5,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-it-5"
+      },
+      "BackdropImageTags": [
+        "bd-it-5"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "it-6",
+      "Name": "信条 (2024)",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.6000000000000005,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-it-6"
+      },
+      "BackdropImageTags": [
+        "bd-it-6"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "it-7",
+      "Name": "奥本海默",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.7,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-it-7"
+      },
+      "BackdropImageTags": [
+        "bd-it-7"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "it-8",
+      "Name": "热辣滚烫",
+      "Type": "Series",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.8,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-it-8"
+      },
+      "BackdropImageTags": [
+        "bd-it-8"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "it-9",
+      "Name": "流浪地球 (2024)",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.9,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-it-9"
+      },
+      "BackdropImageTags": [
+        "bd-it-9"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "it-10",
+      "Name": "三体",
+      "Type": "Movie",
+      "ProductionYear": 2022,
+      "CommunityRating": 9.5,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-it-10"
+      },
+      "BackdropImageTags": [
+        "bd-it-10"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": false
+      }
+    },
+    {
+      "Id": "it-11",
+      "Name": "繁花",
+      "Type": "Movie",
+      "ProductionYear": 2022,
+      "CommunityRating": 9.6,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-it-11"
+      },
+      "BackdropImageTags": [
+        "bd-it-11"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": false
+      }
+    },
+    {
+      "Id": "it-12",
+      "Name": "漫长的季节 (2024)",
+      "Type": "Series",
+      "ProductionYear": 2022,
+      "CommunityRating": 7.2,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-it-12"
+      },
+      "BackdropImageTags": [
+        "bd-it-12"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": false
+      }
+    },
+    {
+      "Id": "it-13",
+      "Name": "狂飙",
+      "Type": "Movie",
+      "ProductionYear": 2022,
+      "CommunityRating": 7.3,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-it-13"
+      },
+      "BackdropImageTags": [
+        "bd-it-13"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": false
+      }
+    }
+  ],
+  "featured": [
+    {
+      "Id": "mv-1",
+      "Name": "星际迷航：边境",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 9.6,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-mv-1"
+      },
+      "BackdropImageTags": [
+        "bd-mv-1"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "sr-1",
+      "Name": "漫长的季节",
+      "Type": "Series",
+      "ProductionYear": 2021,
+      "CommunityRating": 9.6,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-sr-1"
+      },
+      "BackdropImageTags": [
+        "bd-sr-1"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    },
+    {
+      "Id": "mv-2",
+      "Name": "沙丘：第二部",
+      "Type": "Movie",
+      "ProductionYear": 2021,
+      "CommunityRating": 7.2,
+      "Overview": "这是一段用于界面验证的示例简介文本，用来检查多行截断、行高与暗色主题下的可读性表现是否正常。",
+      "Genres": [
+        "剧情",
+        "科幻"
+      ],
+      "ImageTags": {
+        "Primary": "tag-mv-2"
+      },
+      "BackdropImageTags": [
+        "bd-mv-2"
+      ],
+      "UserData": {
+        "PlayedPercentage": 0,
+        "IsFavorite": true
+      }
+    }
+  ],
+  "counts": {
+    "MovieCount": 1284,
+    "SeriesCount": 216,
+    "EpisodeCount": 6420
+  }
+}

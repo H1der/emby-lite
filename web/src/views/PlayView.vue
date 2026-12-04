@@ -1,10 +1,10 @@
 <template>
   <div class="space-y-4">
     <!-- Glass Player Control Header -->
-    <div class="glass-panel rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+    <div class="glass-panel rounded-xl px-3 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-3 min-w-0">
         <n-button size="small" secondary @click="router.back()">← 返回</n-button>
-        <h1 class="text-base sm:text-lg font-bold text-ink truncate">{{ itemName }}</h1>
+        <h1 class="text-sm sm:text-base font-semibold text-ink truncate">{{ itemName }}</h1>
       </div>
       <div class="flex flex-wrap items-center gap-1.5">
         <template v-if="mediaSources.length > 1">
@@ -12,12 +12,14 @@
             v-for="(src, idx) in mediaSources"
             :key="src.Id"
             type="button"
-            class="px-2.5 py-1 rounded-xl text-xs font-semibold transition"
+            class="px-2.5 py-1 rounded-md text-xs font-semibold transition"
             :class="
               mediaSourceId === src.Id
-                ? 'accent-gradient text-white shadow'
-                : 'glass-pill text-ink-secondary hover:text-sky-600 dark:hover:text-sky-400'
+                ? 'accent-gradient text-white'
+                : 'glass-pill text-ink-secondary hover:text-[var(--accent)]'
             "
+            :aria-pressed="mediaSourceId === src.Id"
+            :aria-label="'切换到版本 ' + sourceShortLabel(src, idx)"
             @click="switchSource(src)"
           >
             {{ sourceShortLabel(src, idx) }}
@@ -34,14 +36,20 @@
     </div>
 
     <!-- Cinema Dark Theater Container (always dark for true video contrast) -->
-    <div class="rounded-3xl overflow-hidden bg-slate-950 border border-white/20 shadow-2xl aspect-video relative max-h-[80vh] mx-auto w-full">
+    <!-- Theater container: always dark regardless of theme (video contrast). -->
+    <div
+      class="rounded-xl overflow-hidden relative aspect-video mx-auto w-full max-h-[calc(100svh-13rem)] md:max-h-[calc(100svh-9rem)]"
+      style="background: #000"
+    >
       <video
         v-if="streamUrl"
         ref="videoRef"
         :src="streamUrl"
         controls
         autoplay
-        class="w-full h-full bg-black"
+        playsinline
+        :aria-label="'正在播放 ' + itemName"
+        class="w-full h-full"
         @loadedmetadata="onLoadedMetadata"
         @timeupdate="onTimeUpdate"
         @play="report('start')"
@@ -49,7 +57,7 @@
         @ended="report('stop')"
         @error="onVideoError"
       />
-      <div v-else class="w-full h-full flex items-center justify-center text-slate-400 text-sm">
+      <div v-else class="w-full h-full flex items-center justify-center text-sm" style="color: rgba(255, 255, 255, 0.6)">
         正在准备直连播放流...
       </div>
 
@@ -57,24 +65,25 @@
       <div v-if="showSkipIntro" class="absolute right-6 bottom-16 z-20">
         <button
           type="button"
-          class="px-5 py-2.5 rounded-2xl bg-white/90 hover:bg-white text-slate-900 font-semibold text-sm shadow-2xl backdrop-blur-md transition"
+          class="px-4 py-2 rounded-lg text-sm font-semibold text-black transition"
+          style="background: rgba(255, 255, 255, 0.92)"
           @click="skipIntro"
         >
-          跳过片头 →
+          跳过片头
         </button>
       </div>
       <div v-if="inCredits" class="absolute right-6 bottom-16 z-20">
-        <span class="px-3.5 py-2 rounded-xl bg-black/70 backdrop-blur-md border border-white/20 text-xs text-slate-100">
+        <span class="px-3 py-1.5 rounded-lg text-xs text-white" style="background: rgba(0, 0, 0, 0.7)">
           片尾已开始
         </span>
       </div>
 
       <!-- Direct-play decode fallback notice -->
-      <div v-if="playbackError" class="absolute inset-0 bg-slate-950/90 backdrop-blur-md flex flex-col items-center justify-center p-6 text-center">
-        <p class="text-amber-400 font-semibold text-base mb-2">
+      <div v-if="playbackError" class="absolute inset-0 flex flex-col items-center justify-center p-6 text-center" style="background: rgba(0, 0, 0, 0.9)">
+        <p class="font-semibold text-base mb-2" style="color: #fbbf24">
           浏览器无法直接解码当前视频编码（本服务为纯直连 / 302 模式，不转码）
         </p>
-        <p class="text-xs text-slate-300 mb-5 max-w-md">
+        <p class="text-xs mb-5 max-w-md" style="color: rgba(255, 255, 255, 0.75)">
           建议使用上方外部原生播放器（IINA / PotPlayer / Infuse / VLC）或复制直链获得无损硬解播放体验。
         </p>
         <n-button v-if="extPlay" type="primary" @click="copyUrl">复制直连播放地址</n-button>

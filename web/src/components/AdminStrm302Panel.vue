@@ -1,5 +1,5 @@
 <template>
-  <div class="space-y-5">
+  <div class="space-y-5 mx-auto w-full max-w-5xl">
     <!-- Global Settings Card -->
     <n-card size="small" title="STRM 302 解析管线">
       <template #header-extra>
@@ -28,7 +28,7 @@
               <div class="text-sm font-semibold text-ink">启用 STRM 302</div>
               <div class="text-xs text-ink-muted">总开关（按规则顺序匹配）</div>
             </div>
-            <n-switch v-model:value="cfg.enabled" />
+            <n-switch v-model:value="cfg.enabled" aria-label="启用 STRM 302" />
           </div>
 
           <div class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
@@ -36,13 +36,14 @@
               <div class="text-sm font-semibold text-ink">播放时实时读盘</div>
               <div class="text-xs text-ink-muted">回读 .strm 防外部静默改写</div>
             </div>
-            <n-switch v-model:value="cfg.read_disk_on_play" />
+            <n-switch v-model:value="cfg.read_disk_on_play" aria-label="播放时实时读盘" />
           </div>
 
           <div class="rounded-2xl neu-inset p-3.5 space-y-1">
             <div class="text-xs font-medium text-ink-secondary">默认缓存 TTL（秒）</div>
             <n-input-number
               v-model:value="cfg.default_ttl_seconds"
+              aria-label="默认缓存 TTL（秒）"
               size="small"
               :min="0"
               :max="86400"
@@ -55,6 +56,7 @@
             <div class="text-xs font-medium text-ink-secondary">STRM 异步探测并发上限</div>
             <n-input-number
               v-model:value="cfg.probe_concurrency"
+              aria-label="STRM 异步探测并发上限"
               size="small"
               :min="1"
               :max="8"
@@ -68,6 +70,7 @@
           <n-input
             v-model:value="globalBlacklistText"
             size="small"
+            aria-label="全局 302 客户端黑名单"
             placeholder="逗号分隔客户端或 UA 关键词，例如：Infuse, Fileball, SenPlayer"
           />
         </div>
@@ -154,15 +157,23 @@
             <n-switch
               :value="rule.enabled"
               size="small"
+              :aria-label="'启用规则 ' + (rule.name || idx + 1)"
               @update:value="(v: boolean) => toggleRule(idx, v)"
             />
-            <n-button size="tiny" secondary :disabled="idx === 0" @click="moveRule(idx, -1)">
+            <n-button
+              size="tiny"
+              secondary
+              :disabled="idx === 0"
+              aria-label="上移该规则"
+              @click="moveRule(idx, -1)"
+            >
               ↑
             </n-button>
             <n-button
               size="tiny"
               secondary
               :disabled="idx === cfg.rules.length - 1"
+              aria-label="下移该规则"
               @click="moveRule(idx, 1)"
             >
               ↓
@@ -183,6 +194,7 @@
             <n-input
               v-model:value="testForm.url"
               size="small"
+              aria-label="STRM 目标 URL"
               placeholder="例如：http://127.0.0.1:5244/d/115/电影/沙丘 (2021).mkv"
             />
           </div>
@@ -191,6 +203,7 @@
             <n-input
               v-model:value="testForm.user_agent"
               size="small"
+              aria-label="模拟播放器 User-Agent"
               placeholder="留空则使用当前浏览器 UA"
             />
           </div>
@@ -213,7 +226,8 @@
             v-for="preset in uaPresets"
             :key="preset.label"
             type="button"
-            class="px-2 py-0.5 rounded-lg glass-pill text-ink-secondary hover:text-sky-600 dark:hover:text-sky-400 transition"
+            class="px-2 py-0.5 rounded-lg glass-pill text-ink-secondary hover:text-[var(--accent)] transition"
+            :aria-label="'使用 ' + preset.label + ' 作为测试 User-Agent'"
             @click="testForm.user_agent = preset.value"
           >
             {{ preset.label }}
@@ -245,13 +259,13 @@
             </span>
           </div>
 
-          <div v-if="testResult.error" class="text-rose-500 font-mono break-all">
+          <div v-if="testResult.error" class="text-[var(--text-secondary)] font-mono break-all">
             错误：{{ testResult.error }}
           </div>
 
           <div v-if="testResult.resolution?.target_url" class="space-y-1">
             <div class="text-ink-muted">最终目标 URL：</div>
-            <div class="font-mono text-emerald-600 dark:text-emerald-400 break-all">
+            <div class="font-mono text-[var(--text-primary)] break-all">
               {{ testResult.resolution.target_url }}
             </div>
           </div>
@@ -261,7 +275,7 @@
             <div
               v-for="hop in testResult.resolution.hops"
               :key="hop.hop"
-              class="rounded-xl bg-black/5 dark:bg-white/5 p-2.5 font-mono space-y-1"
+              class="rounded-xl bg-[var(--surface-sunken)] p-2.5 font-mono space-y-1"
             >
               <div class="flex items-center justify-between gap-2">
                 <span>
@@ -271,7 +285,7 @@
                 <span class="text-ink-muted">{{ hop.duration_ms }} ms</span>
               </div>
               <div class="text-ink-secondary break-all">Req: {{ hop.request_url }}</div>
-              <div v-if="hop.location" class="text-sky-600 dark:text-sky-400 break-all">
+              <div v-if="hop.location" class="text-[var(--accent)] break-all">
                 Loc: {{ hop.location }}
               </div>
               <div v-if="hop.note" class="text-ink-muted font-sans">{{ hop.note }}</div>
@@ -286,18 +300,18 @@
       v-model:show="showEditor"
       preset="card"
       :title="editingIndex >= 0 ? '编辑 STRM 302 规则' : '新增 STRM 302 规则'"
-      class="max-w-2xl"
+      class="max-w-2xl max-h-[85vh] overflow-y-auto"
       :segmented="{ content: 'soft', footer: 'soft' }"
     >
       <div class="max-h-[72vh] overflow-y-auto pr-1">
         <n-form label-placement="top" size="small">
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <n-form-item label="规则名称" class="sm:col-span-2">
-              <n-input v-model:value="form.name" placeholder="例如：OpenList 115 直链跟随" />
+              <n-input v-model:value="form.name" aria-label="规则名称" placeholder="例如：OpenList 115 直链跟随" />
             </n-form-item>
             <n-form-item label="状态">
               <div class="flex items-center gap-2 h-7">
-                <n-switch v-model:value="form.enabled" />
+                <n-switch v-model:value="form.enabled" aria-label="规则状态" />
                 <span class="text-xs text-ink-secondary">{{ form.enabled ? '启用' : '停用' }}</span>
               </div>
             </n-form-item>
@@ -305,11 +319,12 @@
 
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <n-form-item label="匹配方式">
-              <n-select v-model:value="form.match_type" :options="matchTypeOptions" />
+              <n-select v-model:value="form.match_type" aria-label="匹配方式" :options="matchTypeOptions" />
             </n-form-item>
             <n-form-item label="匹配模式（命中此规则的 STRM URL）" class="sm:col-span-2">
               <n-input
                 v-model:value="form.match_pattern"
+                aria-label="匹配模式"
                 placeholder="例如：http://127.0.0.1:5244/d/ 或 ^http://openlist:5244/"
               />
             </n-form-item>
@@ -319,28 +334,36 @@
             <n-form-item label="URL 重写：源前缀/正则（可选）">
               <n-input
                 v-model:value="form.rewrite_from"
+                aria-label="URL 重写源前缀 / 正则"
                 placeholder="例如：http://192.168.1.10:5244"
               />
             </n-form-item>
             <n-form-item label="URL 重写：替换为（可选）">
               <n-input
                 v-model:value="form.rewrite_to"
+                aria-label="URL 重写替换为"
                 placeholder="例如：http://127.0.0.1:5244"
               />
             </n-form-item>
           </div>
 
           <n-form-item label="解析模式">
-            <n-select v-model:value="form.mode" :options="modeOptions" />
+            <n-select v-model:value="form.mode" aria-label="解析模式" :options="modeOptions" />
           </n-form-item>
 
           <!-- HTTP Follow Options -->
           <div v-if="form.mode === 'http_follow'" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <n-form-item label="最大跟随跳数 (1-10)">
-              <n-input-number v-model:value="form.max_hops" :min="1" :max="10" class="w-full" />
+              <n-input-number v-model:value="form.max_hops" aria-label="最大跟随跳数" :min="1" :max="10" class="w-full" />
             </n-form-item>
             <n-form-item label="单跳超时（秒）">
-              <n-input-number v-model:value="form.timeout_seconds" :min="2" :max="60" class="w-full" />
+              <n-input-number
+                v-model:value="form.timeout_seconds"
+                aria-label="单跳超时（秒）"
+                :min="2"
+                :max="60"
+                class="w-full"
+              />
             </n-form-item>
           </div>
 
@@ -351,12 +374,14 @@
               <n-form-item label="OpenList 服务地址">
                 <n-input
                   v-model:value="form.openlist_base_url"
+                  aria-label="OpenList 服务地址"
                   placeholder="例如：http://127.0.0.1:5244"
                 />
               </n-form-item>
               <n-form-item label="逻辑路径前缀（可选）">
                 <n-input
                   v-model:value="form.openlist_path_prefix"
+                  aria-label="逻辑路径前缀"
                   placeholder="例如：/115（自动补齐在提取路径前）"
                 />
               </n-form-item>
@@ -367,6 +392,7 @@
                   v-model:value="form.openlist_token"
                   type="password"
                   show-password-on="click"
+                  aria-label="OpenList API Token"
                   :placeholder="form.has_openlist_token ? '已保存（留空保持不变）' : '留空则匿名调用'"
                 />
                 <div v-if="form.has_openlist_token" class="mt-1">
@@ -380,6 +406,7 @@
                   v-model:value="form.openlist_password"
                   type="password"
                   show-password-on="click"
+                  aria-label="OpenList 目录密码"
                   :placeholder="form.has_openlist_password ? '已保存（留空保持不变）' : '无密码留空'"
                 />
                 <div v-if="form.has_openlist_password" class="mt-1">
@@ -390,7 +417,13 @@
               </n-form-item>
             </div>
             <n-form-item label="请求超时（秒）">
-              <n-input-number v-model:value="form.timeout_seconds" :min="2" :max="60" class="w-full" />
+              <n-input-number
+                v-model:value="form.timeout_seconds"
+                aria-label="请求超时（秒）"
+                :min="2"
+                :max="60"
+                class="w-full"
+              />
             </n-form-item>
           </div>
 
@@ -398,6 +431,7 @@
             <n-form-item label="缓存 TTL（0=继承默认，-1=禁用）">
               <n-input-number
                 v-model:value="form.cache_ttl_seconds"
+                aria-label="缓存 TTL（秒）"
                 :min="-1"
                 :max="86400"
                 :step="60"
@@ -406,13 +440,13 @@
             </n-form-item>
             <n-form-item label="透传客户端 User-Agent">
               <div class="flex items-center gap-2 h-7">
-                <n-switch v-model:value="form.forward_user_agent" />
+                <n-switch v-model:value="form.forward_user_agent" aria-label="透传客户端 User-Agent" />
                 <span class="text-xs text-ink-muted">115 等必开</span>
               </div>
             </n-form-item>
             <n-form-item label="允许服务端反代兜底">
               <div class="flex items-center gap-2 h-7">
-                <n-switch v-model:value="form.allow_proxy_fallback" />
+                <n-switch v-model:value="form.allow_proxy_fallback" aria-label="允许服务端反代兜底" />
                 <span class="text-xs text-ink-muted">仅上游直出 200 时</span>
               </div>
             </n-form-item>
@@ -421,6 +455,7 @@
           <n-form-item label="规则级客户端黑名单（可选，逗号分隔）">
             <n-input
               v-model:value="ruleBlacklistText"
+              aria-label="规则级客户端黑名单"
               placeholder="命中此黑名单的客户端将跳过本规则，例如：Infuse, VidHub"
             />
           </n-form-item>
@@ -454,6 +489,7 @@ import {
   useMessage,
 } from 'naive-ui'
 import { apiFetch } from '../api/client'
+import { useConfirm } from '../composables/useConfirm'
 
 interface Strm302Rule {
   id: string
@@ -490,6 +526,7 @@ interface Strm302Config {
 }
 
 const message = useMessage()
+const { confirmAction } = useConfirm()
 const loading = ref(false)
 const saving = ref(false)
 const clearingCache = ref(false)
@@ -706,11 +743,24 @@ async function moveRule(idx: number, delta: number) {
 }
 
 async function removeRule(idx: number) {
+  const rule = cfg.rules[idx]
+  const ok = await confirmAction({
+    title: '删除解析规则',
+    content: `将删除规则「${rule?.name || '#' + (idx + 1)}」，删除后命中该规则的 .strm 会回到默认直出 302。`,
+    positiveText: '删除',
+  })
+  if (!ok) return
   cfg.rules.splice(idx, 1)
   await saveConfig()
 }
 
 async function clearCache() {
+  const ok = await confirmAction({
+    title: '清空解析缓存',
+    content: '将清空全部 STRM 302 解析结果缓存，后续播放会重新向上游解析，可能短暂变慢。',
+    positiveText: '清空',
+  })
+  if (!ok) return
   clearingCache.value = true
   try {
     await apiFetch('/api/admin/strm302/cache', { method: 'DELETE' })

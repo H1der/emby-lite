@@ -1,0 +1,12 @@
+{
+  "Id": "mock-user-1",
+  "Name": "hider",
+  "ServerId": "mock-server",
+  "Policy": {
+    "IsAdministrator": true,
+    "EnableContentDownloading": true
+  },
+  "Configuration": {
+    "GroupedFolders": []
+  }
+}

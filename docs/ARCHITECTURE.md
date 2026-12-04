@@ -38,7 +38,7 @@
 | 图片流水线与封面提取 | 标准库 `image` + `golang.org/x/image` + 纯 Go WebP 解码 + 磁盘内容寻址缓存 + `ffmpeg` 封面提取（`internal/image/video_extractor.go` + `internal/cover`） | 支持按需缩放、ETag/304、媒体库拼贴封面；对照 Jellyfin 支持按媒体库配置元数据/图片获取源及优先级（默认关闭内嵌提取与截帧，开启后仅对无封面本地视频按顺序提取） |
 | 鉴权与加密 | `golang.org/x/crypto/argon2`（口令哈希）、HMAC-SHA256（图片签名 Tag / 游标签名）、AES-GCM（敏感设置加密存库） | 密钥与 API Token 只写不回显 |
 | 配置与日志 | `log/slog`（结构化日志 + 文件滚动）、YAML/TOML 配置 + 环境变量覆盖 | 优先级：内置默认 < 配置文件 < 环境变量 < 管理后台动态设置 |
-| 前端 | Vue 3 + TypeScript + Vite + Pinia + Vue Router + Tailwind CSS + Naive UI | 浅色拟态毛玻璃（Glacial Glass + Soft Neumorphism）为主、支持浅色/深色一键切换与多分辨率三态自适应布局（手机底栏/平板图标栏/桌面可折叠侧边栏/2K-4K 宽屏多列网格），含 Ctrl+K 实时搜索、无限滚动多维筛选、`/api/web/home` 聚合与前端 SWR 缓存；产物通过 `go:embed` 内嵌二进制 |
+| 前端 | Vue 3 + TypeScript + Vite + Pinia + Vue Router + Tailwind CSS + Naive UI 2.45 | **Naive UI 原生扁平视觉体系**（2026-12-04 重构，取代原「Glacial Glass 拟态毛玻璃」）：Naive 为颜色权威源，`GlobalThemeOverrides` 统一主色与圆角，`style.css` 只保留页面画布与少量自绘卡片的语义 CSS 变量；三态主题（浅色/深色/跟随系统，默认跟随系统）带首帧内联脚本防闪烁；统一断点阶梯 640/768/1024/1280/1536/1920/2560，媒体墙宽至 2560px 而表单内容收窄；Tailwind 仅用于布局类（颜色类由 ESLint `vue/no-restricted-syntax` 强制禁止）；完整 a11y 底线（`:focus-visible` 焦点环、`aria-label`、命令面板 `aria-modal`+焦点陷阱、`prefers-reduced-motion` 降级）；`unplugin-auto-import` + `unplugin-vue-components` 按需引入、`unplugin-icons`（lucide）统一图标；含 Ctrl+K 实时搜索、无限滚动多维筛选、`/api/web/home` 聚合与前端 SWR 缓存；产物通过 `go:embed` 内嵌二进制 |
 
 ---
 

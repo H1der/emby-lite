@@ -6,10 +6,11 @@
     class="max-w-2xl w-full"
     @update:show="emit('update:show', $event)"
   >
+    <div class="max-h-[85vh] overflow-y-auto pr-1">
     <div v-if="loading" class="py-10 text-center text-ink-muted">正在加载元数据...</div>
     <n-form v-else label-placement="top" size="small" @submit.prevent="save">
       <div class="text-xs text-ink-muted mb-4">
-        勾选字段右侧的 <strong>🔒 锁定</strong> 后，后续重新扫描 NFO 或 TMDB 刮削将不会覆盖该字段。
+        勾选字段右侧的 <strong>锁定</strong> 后，后续重新扫描 NFO 或 TMDB 刮削将不会覆盖该字段。
       </div>
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-x-4">
@@ -17,7 +18,14 @@
           <template #label>
             <div class="flex items-center justify-between w-full">
               <span>标题</span>
-              <n-checkbox :checked="isLocked('name')" @update:checked="toggleLock('name', $event)">🔒 锁定</n-checkbox>
+              <n-checkbox
+                :checked="isLocked('name')"
+                :aria-label="`锁定标题`"
+                @update:checked="toggleLock('name', $event)"
+              >
+          <IconLock class="w-3.5 h-3.5 inline -mt-0.5" aria-hidden="true" />
+          锁定
+        </n-checkbox>
             </div>
           </template>
           <n-input v-model:value="form.name" />
@@ -27,7 +35,14 @@
           <template #label>
             <div class="flex items-center justify-between w-full">
               <span>原标题</span>
-              <n-checkbox :checked="isLocked('original_name')" @update:checked="toggleLock('original_name', $event)">🔒 锁定</n-checkbox>
+              <n-checkbox
+                :checked="isLocked('original_name')"
+                :aria-label="`锁定原标题`"
+                @update:checked="toggleLock('original_name', $event)"
+              >
+          <IconLock class="w-3.5 h-3.5 inline -mt-0.5" aria-hidden="true" />
+          锁定
+        </n-checkbox>
             </div>
           </template>
           <n-input v-model:value="form.original_name" />
@@ -37,7 +52,14 @@
           <template #label>
             <div class="flex items-center justify-between w-full">
               <span>年份</span>
-              <n-checkbox :checked="isLocked('year')" @update:checked="toggleLock('year', $event)">🔒 锁定</n-checkbox>
+              <n-checkbox
+                :checked="isLocked('year')"
+                :aria-label="`锁定年份`"
+                @update:checked="toggleLock('year', $event)"
+              >
+          <IconLock class="w-3.5 h-3.5 inline -mt-0.5" aria-hidden="true" />
+          锁定
+        </n-checkbox>
             </div>
           </template>
           <n-input-number v-model:value="form.year" :min="0" :max="2100" class="w-full" />
@@ -47,7 +69,14 @@
           <template #label>
             <div class="flex items-center justify-between w-full">
               <span>首映日期 (YYYY-MM-DD)</span>
-              <n-checkbox :checked="isLocked('premiere_date')" @update:checked="toggleLock('premiere_date', $event)">🔒 锁定</n-checkbox>
+              <n-checkbox
+                :checked="isLocked('premiere_date')"
+                :aria-label="`锁定首映日期`"
+                @update:checked="toggleLock('premiere_date', $event)"
+              >
+          <IconLock class="w-3.5 h-3.5 inline -mt-0.5" aria-hidden="true" />
+          锁定
+        </n-checkbox>
             </div>
           </template>
           <n-input v-model:value="form.premiere_date" placeholder="2024-05-01" />
@@ -57,7 +86,14 @@
           <template #label>
             <div class="flex items-center justify-between w-full">
               <span>评分</span>
-              <n-checkbox :checked="isLocked('community_rating')" @update:checked="toggleLock('community_rating', $event)">🔒 锁定</n-checkbox>
+              <n-checkbox
+                :checked="isLocked('community_rating')"
+                :aria-label="`锁定评分`"
+                @update:checked="toggleLock('community_rating', $event)"
+              >
+          <IconLock class="w-3.5 h-3.5 inline -mt-0.5" aria-hidden="true" />
+          锁定
+        </n-checkbox>
             </div>
           </template>
           <n-input-number v-model:value="form.community_rating" :min="0" :max="10" :step="0.1" class="w-full" />
@@ -67,7 +103,14 @@
           <template #label>
             <div class="flex items-center justify-between w-full">
               <span>内容分级 (MPAA)</span>
-              <n-checkbox :checked="isLocked('official_rating')" @update:checked="toggleLock('official_rating', $event)">🔒 锁定</n-checkbox>
+              <n-checkbox
+                :checked="isLocked('official_rating')"
+                :aria-label="`锁定内容分级`"
+                @update:checked="toggleLock('official_rating', $event)"
+              >
+          <IconLock class="w-3.5 h-3.5 inline -mt-0.5" aria-hidden="true" />
+          锁定
+        </n-checkbox>
             </div>
           </template>
           <n-input v-model:value="form.official_rating" placeholder="PG-13 / TV-MA" />
@@ -78,7 +121,14 @@
         <template #label>
           <div class="flex items-center justify-between w-full">
             <span>类型（逗号分隔）</span>
-            <n-checkbox :checked="isLocked('genres')" @update:checked="toggleLock('genres', $event)">🔒 锁定</n-checkbox>
+            <n-checkbox
+                :checked="isLocked('genres')"
+                :aria-label="`锁定类型`"
+                @update:checked="toggleLock('genres', $event)"
+              >
+          <IconLock class="w-3.5 h-3.5 inline -mt-0.5" aria-hidden="true" />
+          锁定
+        </n-checkbox>
           </div>
         </template>
         <n-input v-model:value="form.genresText" placeholder="科幻, 冒险, 剧情" />
@@ -88,7 +138,7 @@
         <n-input v-model:value="form.tagsText" placeholder="高分, 4K, 收藏" />
       </n-form-item>
 
-      <div class="rounded-2xl neu-inset p-3 mb-4 space-y-2">
+      <div class="rounded-xl neu-inset p-3 mb-4 space-y-2">
         <div class="text-xs font-semibold text-ink">外部 Provider IDs（TMDB / IMDb / 剧集组 / 豆瓣）</div>
         <div class="grid grid-cols-2 sm:grid-cols-5 gap-2">
           <n-form-item label="TMDB" :show-feedback="false">
@@ -113,7 +163,14 @@
         <template #label>
           <div class="flex items-center justify-between w-full">
             <span>简介</span>
-            <n-checkbox :checked="isLocked('overview')" @update:checked="toggleLock('overview', $event)">🔒 锁定</n-checkbox>
+            <n-checkbox
+                :checked="isLocked('overview')"
+                :aria-label="`锁定简介`"
+                @update:checked="toggleLock('overview', $event)"
+              >
+          <IconLock class="w-3.5 h-3.5 inline -mt-0.5" aria-hidden="true" />
+          锁定
+        </n-checkbox>
           </div>
         </template>
         <n-input v-model:value="form.overview" type="textarea" :rows="4" />
@@ -127,12 +184,14 @@
         </div>
       </div>
     </n-form>
+    </div>
   </n-modal>
 </template>
 
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue'
 import { NButton, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, useMessage } from 'naive-ui'
+import IconLock from '~icons/lucide/lock'
 import { apiFetch } from '../api/client'
 
 const props = defineProps<{

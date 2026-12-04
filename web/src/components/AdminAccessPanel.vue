@@ -1,5 +1,5 @@
 <template>
-  <div class="space-y-6 mt-2">
+  <div class="space-y-6 mt-2 mx-auto w-full max-w-5xl">
     <!-- Permission Groups -->
     <n-card size="small" title="权限组模板">
       <template #header-extra>
@@ -51,7 +51,7 @@
                 {{ d.username || d.user_id }} · {{ d.client }} ({{ d.device_name }})
                 <n-tag v-if="d.blocked" size="tiny" type="error" class="ml-1">已封禁</n-tag>
               </div>
-              <div class="text-[11px] text-ink-muted">
+              <div class="text-xs text-ink-muted">
                 IP: {{ d.ip }} · 最近活跃：{{ formatTime(d.last_seen_at) }}
               </div>
             </div>
@@ -77,7 +77,7 @@
               <div class="text-xs font-semibold text-ink truncate">
                 {{ s.username }} 正在观看：{{ s.item_name || s.item_id }}
               </div>
-              <div class="text-[11px] text-ink-muted">
+              <div class="text-xs text-ink-muted">
                 {{ s.client }} ({{ s.device_name }}) · {{ s.is_paused ? '已暂停' : '播放中' }}
               </div>
             </div>
@@ -88,24 +88,39 @@
     </div>
 
     <!-- Permission Group Modal -->
-    <n-modal v-model:show="showGroupModal" preset="card" :title="editingGroupId ? '编辑权限组' : '新建权限组'" class="max-w-lg">
+    <n-modal
+      v-model:show="showGroupModal"
+      preset="card"
+      :title="editingGroupId ? '编辑权限组' : '新建权限组'"
+      class="max-w-lg max-h-[85vh] overflow-y-auto"
+    >
       <n-form label-placement="top" size="small" @submit.prevent="saveGroup">
         <n-form-item label="权限组名称">
-          <n-input v-model:value="groupForm.name" />
+          <n-input v-model:value="groupForm.name" aria-label="权限组名称" />
         </n-form-item>
         <n-form-item label="描述">
-          <n-input v-model:value="groupForm.description" />
+          <n-input v-model:value="groupForm.description" aria-label="权限组描述" />
         </n-form-item>
         <div class="grid grid-cols-2 gap-3">
           <n-form-item label="最大设备数（0 表示不限）">
-            <n-input-number v-model:value="groupForm.max_devices" :min="0" class="w-full" />
+            <n-input-number v-model:value="groupForm.max_devices" aria-label="最大设备数" :min="0" class="w-full" />
           </n-form-item>
           <n-form-item label="同时播放流上限（0 不限）">
-            <n-input-number v-model:value="groupForm.max_concurrent_streams" :min="0" class="w-full" />
+            <n-input-number
+              v-model:value="groupForm.max_concurrent_streams"
+              aria-label="同时播放流上限"
+              :min="0"
+              class="w-full"
+            />
           </n-form-item>
         </div>
         <n-form-item label="组级可见媒体库白名单（留空默认全部非隐藏库）">
-          <n-select v-model:value="groupForm.library_ids" multiple :options="libraryOptions" />
+          <n-select
+            v-model:value="groupForm.library_ids"
+            multiple
+            aria-label="组级可见媒体库白名单"
+            :options="libraryOptions"
+          />
         </n-form-item>
         <div class="flex flex-wrap gap-4 mb-4">
           <n-checkbox v-model:checked="groupForm.allow_playback">允许播放</n-checkbox>
@@ -124,10 +139,12 @@ import {
   NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NTag, useMessage,
 } from 'naive-ui'
 import { apiFetch } from '../api/client'
+import { useConfirm } from '../composables/useConfirm'
 
 const props = defineProps<{ libraries: any[] }>()
 const emit = defineEmits<{ (e: 'changed'): void }>()
 const message = useMessage()
+const { confirmAction } = useConfirm()
 
 const groups = ref<any[]>([])
 const devices = ref<any[]>([])
@@ -207,6 +224,13 @@ async function saveGroup() {
 }
 
 async function deleteGroup(id: string) {
+  const g = groups.value.find((x: any) => x.id === id)
+  const ok = await confirmAction({
+    title: '删除权限组',
+    content: `将删除权限组「${g?.name || id}」，组内用户会回退到默认权限。`,
+    positiveText: '删除',
+  })
+  if (!ok) return
   await apiFetch(`/api/admin/permission-groups/${id}`, { method: 'DELETE' })
   message.success('权限组已删除')
   await load()
@@ -223,12 +247,24 @@ async function toggleBlock(d: any) {
 }
 
 async function removeDevice(d: any) {
+  const ok = await confirmAction({
+    title: '移除设备',
+    content: `将把设备「${d.device_name || d.device_id}」踢下线并删除其记录，该设备需要重新登录。`,
+    positiveText: '踢下线',
+  })
+  if (!ok) return
   await apiFetch(`/api/admin/devices/${d.user_id}/${encodeURIComponent(d.device_id)}`, { method: 'DELETE' })
   message.success('已踢下线并移除设备记录')
   await load()
 }
 
 async function killSession(sid: string) {
+  const ok = await confirmAction({
+    title: '终止播放会话',
+    content: '正在播放的客户端会被立即中断。',
+    positiveText: '终止',
+  })
+  if (!ok) return
   await apiFetch(`/api/admin/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' })
   message.success('播放会话已终止')
   await load()

@@ -1,5 +1,5 @@
 <template>
-  <div class="space-y-6 mt-2">
+  <div class="space-y-6 mt-2 mx-auto w-full max-w-5xl">
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <!-- Backups & Restore -->
       <n-card size="small" title="数据库备份与跨库可移植恢复">
@@ -23,7 +23,7 @@
           >
             <div class="min-w-0">
               <div class="text-xs font-mono font-medium text-ink truncate">{{ b.filename }}</div>
-              <div class="text-[11px] text-ink-muted">{{ b.format }} · {{ (b.size / 1024).toFixed(1) }} KB</div>
+              <div class="text-xs text-ink-muted">{{ b.format }} · {{ (b.size / 1024).toFixed(1) }} KB</div>
             </div>
             <div class="flex items-center gap-1 shrink-0">
               <n-button size="tiny" secondary @click="downloadBackup(b.filename)">下载</n-button>
@@ -46,9 +46,10 @@
             <div class="flex gap-2 w-full">
               <n-input
                 v-model:value="migForm.emby_config_dir"
+                aria-label="原 Emby 配置根目录"
                 placeholder="例如：/emby-config 或 D:\emby\programdata"
               />
-              <n-button secondary @click="openPicker('config')">📁 选择目录</n-button>
+              <n-button secondary @click="openPicker('config')">选择目录</n-button>
             </div>
           </n-form-item>
 
@@ -70,10 +71,10 @@
                 :key="idx"
                 class="flex items-center gap-1.5"
               >
-                <n-input v-model:value="m.from" size="small" placeholder="旧路径前缀，如 /mnt/old" />
-                <span class="text-slate-400 text-xs shrink-0">→</span>
-                <n-input v-model:value="m.to" size="small" placeholder="新路径前缀，如 /media" />
-                <n-button size="tiny" secondary @click="openPicker('mapping', idx)" title="选择新路径目录">📁</n-button>
+                <n-input v-model:value="m.from" size="small" aria-label="旧路径前缀" placeholder="旧路径前缀，如 /mnt/old" />
+                <span class="text-ink-muted text-xs shrink-0">→</span>
+                <n-input v-model:value="m.to" size="small" aria-label="新路径前缀" placeholder="新路径前缀，如 /media" />
+                <n-button size="tiny" secondary :aria-label="'为第 ' + (idx + 1) + ' 条路径映射选择新路径目录'" @click="openPicker('mapping', idx)" title="选择新路径目录">选择</n-button>
                 <n-button size="tiny" type="error" quaternary @click="removePathMapping(idx)">删</n-button>
               </div>
               <n-button size="tiny" dashed @click="addPathMapping">+ 添加路径映射</n-button>
@@ -85,6 +86,7 @@
               v-model:value="migForm.default_password"
               type="password"
               show-password-on="click"
+              aria-label="新导入用户的默认密码"
               placeholder="留空则默认使用 EmbyMigrate123!"
             />
           </n-form-item>
@@ -93,7 +95,7 @@
           <div class="mb-3">
             <button
               type="button"
-              class="text-xs text-sky-600 dark:text-sky-400 font-medium hover:underline"
+              class="text-xs text-[var(--accent)] font-medium hover:underline"
               @click="showAdvancedMig = !showAdvancedMig"
             >
               {{ showAdvancedMig ? '▾ 收起手动指定路径与高级选项' : '▸ 高级选项（手动指定 db / root 路径、覆盖策略）' }}
@@ -101,20 +103,20 @@
             <div v-if="showAdvancedMig" class="mt-2 p-3 rounded-xl neu-inset space-y-2">
               <n-form-item label="root/default 目录（可选覆盖）" :show-feedback="false">
                 <div class="flex gap-2 w-full">
-                  <n-input v-model:value="migForm.root_default_dir" placeholder="例如：/emby-config/root/default" />
-                  <n-button size="small" secondary @click="openPicker('root')">📁</n-button>
+                  <n-input v-model:value="migForm.root_default_dir" aria-label="root/default 目录" placeholder="例如：/emby-config/root/default" />
+                  <n-button size="small" secondary aria-label="选择 root/default 目录" @click="openPicker('root')">选择</n-button>
                 </div>
               </n-form-item>
               <n-form-item label="users.db 文件路径（可选覆盖）" :show-feedback="false">
-                <n-input v-model:value="migForm.users_db_path" placeholder="例如：/emby-config/data/users.db" />
+                <n-input v-model:value="migForm.users_db_path" aria-label="users.db 文件路径" placeholder="例如：/emby-config/data/users.db" />
               </n-form-item>
               <n-form-item label="library.db 文件路径（可选覆盖）" :show-feedback="false">
-				<n-input v-model:value="migForm.library_db_path" placeholder="例如：/emby-config/data/library.db" />
+				<n-input v-model:value="migForm.library_db_path" aria-label="library.db 文件路径" placeholder="例如：/emby-config/data/library.db" />
 			</n-form-item>
 			<n-form-item label="旧库原始快照目录（可选，整库克隆时保存 library.db / users.db）" :show-feedback="false">
 				<div class="flex gap-2 w-full">
-					<n-input v-model:value="migForm.snapshot_dir" placeholder="例如：/app/data/emby-snapshots，留空则不保存原始库" />
-					<n-button size="small" secondary @click="openPicker('snapshot')">📁</n-button>
+					<n-input v-model:value="migForm.snapshot_dir" aria-label="旧库原始快照目录" placeholder="例如：/app/data/emby-snapshots，留空则不保存原始库" />
+					<n-button size="small" secondary aria-label="选择旧库原始快照保存目录" @click="openPicker('snapshot')">选择</n-button>
 				</div>
 			</n-form-item>
               <n-checkbox v-model:checked="migForm.overwrite" class="pt-1">
@@ -127,7 +129,7 @@
             <n-button secondary :loading="migLoading" @click="previewMigration">1. 预检迁移内容</n-button>
             <n-button type="primary" :loading="migLoading" @click="runMigration">2. 确认执行迁移</n-button>
           </div>
-          <div class="text-[11px] text-ink-muted pt-1">
+          <div class="text-xs text-ink-muted pt-1">
             迁移在服务端后台任务中执行，提交后可以关闭页面；进度可在本页或「后台任务」页随时查看。
           </div>
         </n-form>
@@ -136,9 +138,9 @@
         <div v-if="migTask" class="mt-3 p-3.5 rounded-2xl neu-inset text-xs text-ink-secondary space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
-              <span class="font-semibold text-sky-600 dark:text-sky-400">迁移任务</span>
+              <span class="font-semibold text-[var(--accent)]">迁移任务</span>
               <n-tag size="tiny" :type="migTaskTagType">{{ migTaskTagLabel }}</n-tag>
-              <span class="text-[11px] text-ink-muted font-mono">{{ migTask.id.slice(0, 8) }}</span>
+              <span class="text-xs text-ink-muted font-mono">{{ migTask.id.slice(0, 8) }}</span>
             </div>
             <div class="flex items-center gap-1.5">
               <n-button v-if="migTaskRunning" size="tiny" secondary @click="resumeMigrationTask(migTask.id)">
@@ -156,12 +158,12 @@
             :status="migTask.status === 'failed' ? 'error' : migTask.status === 'completed' ? 'success' : 'default'"
             :height="8"
           />
-          <div class="text-[11px]">
+          <div class="text-xs">
             {{ migTask.message || '等待执行…' }}
             <span v-if="migTask.total > 0" class="text-ink-muted">（{{ migTask.progress }} / {{ migTask.total }}）</span>
           </div>
-          <div v-if="migTask.error" class="text-rose-500 break-all">错误：{{ migTask.error }}</div>
-          <div v-if="migTask.status === 'completed'" class="text-[11px] text-emerald-600 dark:text-emerald-400">
+          <div v-if="migTask.error" class="text-[var(--text-secondary)] break-all">错误：{{ migTask.error }}</div>
+          <div v-if="migTask.status === 'completed'" class="text-xs text-[var(--text-primary)]">
             迁移完成，可返回「后台任务」查看完整记录。
           </div>
         </div>
@@ -171,8 +173,8 @@
           v-if="migPreview"
           class="mt-3 p-3.5 rounded-2xl neu-inset text-xs text-ink-secondary space-y-2"
         >
-          <div class="font-semibold text-sky-600 dark:text-sky-400">预检报告</div>
-          <div v-if="migPreview.resolved" class="text-[11px] text-ink-muted space-y-0.5 font-mono break-all">
+          <div class="font-semibold text-[var(--accent)]">预检报告</div>
+          <div v-if="migPreview.resolved" class="text-xs text-ink-muted space-y-0.5 font-mono break-all">
             <div v-if="migPreview.resolved.root_default_dir">root/default: {{ migPreview.resolved.root_default_dir }}</div>
             <div v-if="migPreview.resolved.library_db_path">library.db: {{ migPreview.resolved.library_db_path }}</div>
             <div v-if="migPreview.resolved.users_db_path">users.db: {{ migPreview.resolved.users_db_path }}</div>
@@ -184,7 +186,7 @@
             </div>
             <div class="rounded-xl glass-card px-2.5 py-1.5">
               影视条目：<strong>{{ migPreview.items_found }}</strong>
-              <span class="text-[11px] text-ink-muted ml-1">
+              <span class="text-xs text-ink-muted ml-1">
                 (电影 {{ migPreview.movies_found }} / 剧集 {{ migPreview.series_found }} / 季 {{ migPreview.seasons_found }} / 集 {{ migPreview.episodes_found }})
               </span>
             </div>
@@ -200,7 +202,7 @@
           </div>
 
           <div v-if="migPreview.libraries && migPreview.libraries.length > 0" class="space-y-1 pt-1">
-            <div class="text-[11px] text-ink-muted">识别到的媒体库（路径已应用前缀映射）：</div>
+            <div class="text-xs text-ink-muted">识别到的媒体库（路径已应用前缀映射）：</div>
             <div class="max-h-36 overflow-y-auto space-y-1">
               <div
                 v-for="lib in migPreview.libraries"
@@ -210,23 +212,23 @@
                 <div class="flex items-center justify-between gap-2">
                   <span class="font-semibold text-ink">{{ lib.name }}</span>
                   <div class="flex items-center gap-1.5">
-                    <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-ink-secondary">{{ lib.kind }}</span>
+                    <span class="text-xs px-1.5 py-0.5 rounded bg-[var(--surface-sunken)] text-ink-secondary">{{ lib.kind }}</span>
                     <span
-                      class="text-[10px] px-1.5 py-0.5 rounded font-medium"
-                      :class="lib.exists ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'"
+                      class="text-xs px-1.5 py-0.5 rounded font-medium"
+                      :class="lib.exists ? 'bg-[var(--surface-sunken)] text-[var(--text-secondary)]' : 'bg-[var(--accent-soft)] text-[var(--text-primary)]'"
                     >
                       {{ lib.exists ? '已存在（合并路径）' : '将新建' }}
                     </span>
                   </div>
                 </div>
-                <div class="text-[11px] font-mono text-ink-muted break-all">
+                <div class="text-xs font-mono text-ink-muted break-all">
                   {{ (lib.paths || []).join(' ; ') || '（无目录路径）' }}
                 </div>
               </div>
             </div>
           </div>
 
-          <div v-if="migPreview.warnings && migPreview.warnings.length > 0" class="pt-1 space-y-0.5 text-amber-600 dark:text-amber-300">
+          <div v-if="migPreview.warnings && migPreview.warnings.length > 0" class="pt-1 space-y-0.5 text-[var(--text-secondary)]">
             <div class="font-medium">注意事项：</div>
             <div v-for="(w, i) in migPreview.warnings" :key="i">• {{ w }}</div>
           </div>
@@ -238,11 +240,11 @@
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <n-card size="small" title="API Key 管理（供外部脚本/工具调用标准接口）">
         <div class="flex gap-2 mb-3">
-          <n-input v-model:value="newKeyName" size="small" placeholder="输入密钥备注名（如 MoviePilot）" />
+          <n-input v-model:value="newKeyName" size="small" aria-label="新 API Key 备注名" placeholder="输入密钥备注名（如 MoviePilot）" />
           <n-button size="small" type="primary" @click="createKey">生成 Key</n-button>
         </div>
-        <div v-if="createdPlainKey" class="mb-3 p-3 rounded-xl bg-emerald-500/12 border border-emerald-500/35 text-xs space-y-1">
-          <div class="text-emerald-700 dark:text-emerald-300 font-semibold">新 API Key（仅展示一次，请立即复制保存）：</div>
+        <div v-if="createdPlainKey" class="mb-3 p-3 rounded-xl bg-[var(--accent-soft)] border border-[var(--border)] text-xs space-y-1">
+          <div class="text-[var(--text-primary)] font-semibold">新 API Key（仅展示一次，请立即复制保存）：</div>
           <div class="font-mono text-ink break-all">{{ createdPlainKey }}</div>
         </div>
         <div v-if="apiKeys.length === 0" class="py-4 text-center text-xs text-ink-muted">暂无 API Key</div>
@@ -254,7 +256,7 @@
           >
             <div>
               <div class="text-xs font-semibold text-ink">{{ k.name }}</div>
-              <div class="text-[11px] text-ink-muted">创建于 {{ formatTime(k.created_at) }}</div>
+              <div class="text-xs text-ink-muted">创建于 {{ formatTime(k.created_at) }}</div>
             </div>
             <n-button size="tiny" type="error" quaternary @click="deleteKey(k.id)">吊销</n-button>
           </div>
@@ -273,11 +275,11 @@
             class="rounded-xl neu-inset px-3 py-2 text-xs flex items-center justify-between gap-2"
           >
             <div class="min-w-0 truncate">
-              <span class="text-sky-600 dark:text-sky-400 font-mono font-medium">{{ log.action }}</span>
+              <span class="text-[var(--accent)] font-mono font-medium">{{ log.action }}</span>
               <span class="text-ink-secondary ml-1.5">{{ log.username || 'admin' }}</span>
               <span class="text-ink-muted ml-1.5">{{ log.target_id }}</span>
             </div>
-            <span class="text-[10px] text-ink-muted shrink-0">{{ formatTime(log.created_at) }}</span>
+            <span class="text-xs text-ink-muted shrink-0">{{ formatTime(log.created_at) }}</span>
           </div>
         </div>
       </n-card>
@@ -296,16 +298,28 @@
         <n-form label-placement="top" size="small" class="space-y-1">
           <n-form-item label="MediaInfo JSON 根路径 / 模板（支持 {Path} / {Library} / {TMDB}；只读目录自动回退 DATA_DIR/mediainfo/fallback）">
             <div class="flex gap-2 w-full">
-              <n-input v-model:value="miCfg.mediainfo_json_root_folder" placeholder="留空表示默认 <DATA_DIR>/mediainfo" />
-              <n-button secondary @click="openPicker('mediainfo')">📁</n-button>
+              <n-input v-model:value="miCfg.mediainfo_json_root_folder" aria-label="MediaInfo JSON 根路径 / 模板" placeholder="留空表示默认 <DATA_DIR>/mediainfo" />
+              <n-button secondary aria-label="选择 MediaInfo JSON 存储根目录" @click="openPicker('mediainfo')">选择</n-button>
             </div>
           </n-form-item>
           <div class="grid grid-cols-2 gap-3">
             <n-form-item label="异步提取并发数">
-              <n-input-number v-model:value="miCfg.max_concurrent_count" :min="1" :max="20" class="w-full" />
+              <n-input-number
+                v-model:value="miCfg.max_concurrent_count"
+                aria-label="异步提取并发数"
+                :min="1"
+                :max="20"
+                class="w-full"
+              />
             </n-form-item>
             <n-form-item label="失败重试次数">
-              <n-input-number v-model:value="miCfg.extract_mediainfo_attempt_count" :min="1" :max="10" class="w-full" />
+              <n-input-number
+                v-model:value="miCfg.extract_mediainfo_attempt_count"
+                aria-label="失败重试次数"
+                :min="1"
+                :max="10"
+                class="w-full"
+              />
             </n-form-item>
           </div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
@@ -334,14 +348,15 @@
               v-model:value="proxyCfg.proxy_server_url"
               type="password"
               show-password-on="click"
+              aria-label="代理服务器地址"
               placeholder="http://127.0.0.1:7890 或 socks5://user:pass@host:1080（留空保持不变）"
             />
           </n-form-item>
           <n-form-item label="分流代理域名列表（逗号分隔，仅命中域名走代理）">
-            <n-input v-model:value="proxyCfg.proxy_domains" type="textarea" :rows="2" />
+            <n-input v-model:value="proxyCfg.proxy_domains" type="textarea" :rows="2" aria-label="分流代理域名列表" />
           </n-form-item>
           <n-form-item label="自定义局域网发现地址（UDP 7359 与 /System/Info/Public；填 BLOCKED 可禁用）">
-            <n-input v-model:value="proxyCfg.custom_local_discovery_address" placeholder="例如：http://192.168.1.10:8096 或 BLOCKED（留空自动探测 LAN IP）" />
+            <n-input v-model:value="proxyCfg.custom_local_discovery_address" aria-label="自定义局域网发现地址" placeholder="例如：http://192.168.1.10:8096 或 BLOCKED（留空自动探测 LAN IP）" />
           </n-form-item>
           <div class="flex flex-wrap items-center gap-4">
             <n-checkbox v-model:checked="proxyCfg.ignore_certificate_validation">忽略上游 HTTPS 证书校验</n-checkbox>
@@ -352,7 +367,7 @@
             <n-tag size="tiny" :type="proxyTestRes.ok ? 'success' : 'error'">{{ proxyTestRes.ok ? '连通成功' : '连通失败' }}</n-tag>
             <span class="ml-2 text-ink-secondary">
               HTTP {{ proxyTestRes.status_code || '-' }} · {{ proxyTestRes.latency_ms ?? 0 }} ms
-              <span v-if="proxyTestRes.error" class="text-rose-500 ml-1">{{ proxyTestRes.error }}</span>
+              <span v-if="proxyTestRes.error" class="text-[var(--text-secondary)] ml-1">{{ proxyTestRes.error }}</span>
             </span>
           </div>
         </n-form>
@@ -374,14 +389,14 @@
                   默认关闭。开启后仅允许删除位于「媒体库根目录 ∪ 下方额外白名单」内的媒体文件、伴生文件与空父目录，严格禁止符号链接越界与根目录删除。
                 </div>
               </div>
-              <n-switch v-model:value="ddCfg.enable_deep_delete" />
+              <n-switch v-model:value="ddCfg.enable_deep_delete" aria-label="允许管理员执行深度物理删除" />
             </div>
-            <div class="space-y-1.5 pt-1 border-t border-black/5 dark:border-white/10">
+            <div class="space-y-1.5 pt-1 border-t border-[var(--border)]">
               <div class="flex items-center justify-between">
                 <span class="text-xs font-medium text-ink-secondary">额外允许删除的白名单目录</span>
                 <n-button size="tiny" dashed @click="openPicker('deepdelete')">+ 添加目录</n-button>
               </div>
-              <div v-if="ddCfg.deep_delete_allowed_paths.length === 0" class="text-[11px] text-ink-muted">
+              <div v-if="ddCfg.deep_delete_allowed_paths.length === 0" class="text-xs text-ink-muted">
                 未添加额外白名单（默认仅覆盖各媒体库配置的物理根目录）
               </div>
               <div
@@ -422,16 +437,17 @@
           <n-input
             v-model:value="logCfg.system_log_name_blacklist"
             size="small"
+            aria-label="日志来源黑名单"
             placeholder="日志来源黑名单（分号分隔，- 结尾按前缀过滤），例如：HttpClient;TheMovieDb;SessionsService-"
           />
-          <div class="rounded-xl neu-inset p-2.5 font-mono text-[11px] max-h-60 overflow-y-auto space-y-1 text-ink-secondary">
+          <div class="rounded-xl neu-inset p-2.5 font-mono text-xs max-h-60 overflow-y-auto space-y-1 text-ink-secondary">
             <div v-if="logEntries.length === 0" class="text-center py-6 text-ink-muted font-sans">暂无已捕获日志</div>
             <div v-for="(e, idx) in logEntries" :key="idx" class="break-all leading-snug">
               <span class="text-ink-muted">{{ e.timestamp }}</span>
-              <span class="ml-1.5 font-semibold" :class="e.level === 'ERROR' ? 'text-rose-500' : e.level === 'WARN' ? 'text-amber-500' : 'text-sky-600 dark:text-sky-400'">
+              <span class="ml-1.5 font-semibold" :class="e.level === 'ERROR' ? 'text-[var(--text-secondary)]' : e.level === 'WARN' ? 'text-[var(--text-muted)]' : 'text-[var(--accent)]'">
                 [{{ e.level }}]
               </span>
-              <span v-if="e.source" class="ml-1 text-indigo-500">{{ e.source }}:</span>
+              <span v-if="e.source" class="ml-1 text-[var(--accent)]">{{ e.source }}:</span>
               <span class="ml-1 text-ink">{{ e.message }}</span>
             </div>
           </div>
@@ -439,7 +455,12 @@
       </n-card>
     </div>
 
-    <n-modal v-model:show="showMaintConfirm" preset="card" title="确认执行一键数据库维护？" class="max-w-md">
+    <n-modal
+      v-model:show="showMaintConfirm"
+      preset="card"
+      title="确认执行一键数据库维护？"
+      class="max-w-md max-h-[85vh] overflow-y-auto"
+    >
       <div class="text-xs text-ink-secondary leading-relaxed space-y-2">
         <p>即将向后台任务队列提交「一键数据库维护」任务，执行以下无损优化：</p>
         <ul class="list-disc pl-5 space-y-1">
@@ -468,6 +489,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { useConfirm } from '../composables/useConfirm'
 import { NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, NProgress, NSwitch, NTag, useMessage } from 'naive-ui'
 import {
   apiFetch,
@@ -489,6 +511,7 @@ import {
 import DirectoryPicker from './DirectoryPicker.vue'
 
 const message = useMessage()
+const { confirmAction, confirmCatastrophic } = useConfirm()
 const backups = ref<any[]>([])
 const backupDir = ref('')
 const backupDialect = ref('sqlite')
@@ -850,7 +873,12 @@ function downloadBackup(filename: string) {
 }
 
 async function restoreBackup(filename: string) {
-  if (!window.confirm(`确认从 ${filename} 恢复数据到当前数据库？`)) return
+  const ok = await confirmCatastrophic({
+    title: '从备份恢复数据库',
+    content: `将用备份「${filename}」覆盖当前数据库中的用户、条目、观看进度与设置。当前数据会被替换且无法找回，建议先创建一份新备份。`,
+    positiveText: '确认覆盖数据库',
+  })
+  if (!ok) return
   try {
     const res = await apiFetch(`/api/admin/backups/${encodeURIComponent(filename)}/restore`, {
       method: 'POST',
@@ -864,6 +892,12 @@ async function restoreBackup(filename: string) {
 }
 
 async function deleteBackup(filename: string) {
+  const ok = await confirmAction({
+    title: '删除备份',
+    content: `将永久删除备份文件「${filename}」。`,
+    positiveText: '删除',
+  })
+  if (!ok) return
   await apiFetch(`/api/admin/backups/${encodeURIComponent(filename)}`, { method: 'DELETE' })
   message.success('备份已删除')
   await load()
@@ -1002,6 +1036,12 @@ async function createKey() {
 }
 
 async function deleteKey(id: string) {
+  const ok = await confirmAction({
+    title: '吊销 API Key',
+    content: '吊销后使用该 Key 的客户端会立即失去访问权限，且无法恢复。',
+    positiveText: '吊销',
+  })
+  if (!ok) return
   await apiFetch(`/api/admin/keys/${id}`, { method: 'DELETE' })
   message.success('API Key 已吊销')
   await load()
@@ -1010,12 +1050,14 @@ async function deleteKey(id: string) {
 onMounted(async () => {
   await Promise.all([load(), loadOpsExtras()])
   // Reattach to a migration started before this page load, so a refresh never hides progress.
-  let saved = ''
-  try {
-    saved = localStorage.getItem(MIG_TASK_STORAGE_KEY) || ''
-  } catch {
-    saved = ''
-  }
+  const saved = (() => {
+    try {
+      return localStorage.getItem(MIG_TASK_STORAGE_KEY) || ''
+    } catch {
+      // storage can be unavailable; treat it as "nothing to resume"
+      return ''
+    }
+  })()
   if (saved) await resumeMigrationTask(saved)
 })
 

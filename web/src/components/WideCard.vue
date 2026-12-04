@@ -1,10 +1,10 @@
 <template>
   <router-link
     :to="{ name: 'item', params: { id: item.Id } }"
-    class="glass-card glass-card-interactive group block rounded-2xl overflow-hidden p-1.5 select-none"
+    class="glass-card glass-card-interactive group block rounded-xl overflow-hidden p-1.5 select-none"
     :class="compact ? 'p-1' : 'p-1.5'"
   >
-    <div class="relative aspect-video rounded-xl overflow-hidden bg-slate-200/70 dark:bg-slate-800/80">
+    <div class="relative aspect-video rounded-lg overflow-hidden bg-[var(--surface-sunken)]">
       <img
         v-if="imageUrl"
         :src="imageUrl"
@@ -15,23 +15,32 @@
       />
       <div
         v-else
-        class="w-full h-full flex flex-col items-center justify-center text-ink-muted text-xs px-3 text-center gap-2 bg-gradient-to-br from-sky-100/70 via-indigo-50/70 to-teal-100/60 dark:from-slate-800 dark:via-slate-900 dark:to-slate-800"
+        class="w-full h-full flex flex-col items-center justify-center text-ink-muted text-xs px-3 text-center gap-2 bg-[var(--surface-sunken)]"
       >
-        <span class="text-2xl opacity-55">🎬</span>
+        <span class="text-2xl opacity-55" aria-hidden="true">🎬</span>
         <span class="line-clamp-3 font-medium">{{ title }}</span>
       </div>
 
       <!-- Bottom vignette for text & progress readability -->
-      <div class="absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/70 via-black/20 to-transparent pointer-events-none"></div>
-
-      <!-- Hover frosted play orb -->
       <div
-        class="absolute inset-0 bg-slate-900/15 dark:bg-black/30 opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex items-center justify-center pointer-events-none"
+        class="absolute inset-x-0 bottom-0 h-16 pointer-events-none"
+        style="background: linear-gradient(to top, rgba(0, 0, 0, 0.7), rgba(0, 0, 0, 0.2) 55%, transparent)"
+      ></div>
+
+      <!-- Hover play orb -->
+      <div
+        class="absolute inset-0 bg-[var(--overlay-strong)] opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex items-center justify-center pointer-events-none"
       >
         <div
-          class="w-11 h-11 rounded-full bg-white/85 dark:bg-slate-900/80 backdrop-blur-md shadow-lg border border-white/80 dark:border-white/15 flex items-center justify-center text-sky-600 dark:text-sky-400 scale-90 group-hover:scale-100 transition-transform duration-300"
+          class="w-11 h-11 rounded-full bg-[var(--surface)] border border-[var(--border)] flex items-center justify-center text-[var(--accent)] scale-90 group-hover:scale-100 transition-transform duration-300"
         >
-          <svg class="w-5 h-5 translate-x-0.5" viewBox="0 0 24 24" fill="currentColor">
+          <svg
+            class="w-5 h-5 translate-x-0.5"
+            viewBox="0 0 24 24"
+            fill="currentColor"
+            aria-hidden="true"
+            focusable="false"
+          >
             <path d="M8 5.14v14l11-7-11-7z" />
           </svg>
         </div>
@@ -41,23 +50,26 @@
       <div class="absolute top-2 left-2 flex items-center gap-1">
         <span
           v-if="item.UserData?.Played"
-          class="px-1.5 py-0.5 rounded-lg bg-emerald-500/90 text-white text-[10px] font-semibold shadow-sm backdrop-blur-sm"
+          class="px-1.5 py-0.5 rounded-lg text-xs font-semibold"
+          style="background: #059669; color: #fff"
         >
           已看
         </span>
         <span
           v-if="item.UserData?.IsFavorite"
-          class="w-5 h-5 rounded-lg bg-rose-500/90 text-white text-[10px] flex items-center justify-center shadow-sm backdrop-blur-sm"
-          title="已收藏"
+          class="w-5 h-5 rounded-lg text-xs flex items-center justify-center"
+          style="background: #e11d48; color: #fff"
+          role="img"
+          aria-label="已收藏"
         >
-          ♥
+          <IconHeart class="w-3 h-3" fill="currentColor" aria-hidden="true" />
         </span>
       </div>
 
       <!-- Rating pill -->
       <div
         v-if="item.CommunityRating"
-        class="absolute top-2 right-2 px-1.5 py-0.5 rounded-lg bg-white/82 dark:bg-slate-900/80 backdrop-blur-md border border-white/70 dark:border-white/15 text-amber-600 dark:text-amber-400 text-[11px] font-bold shadow-sm"
+        class="absolute top-2 right-2 px-1.5 py-0.5 rounded-lg bg-[var(--surface)] border border-[var(--border)] text-[var(--text-secondary)] text-[11px] font-bold"
       >
         ★ {{ Number(item.CommunityRating).toFixed(1) }}
       </div>
@@ -65,31 +77,36 @@
       <!-- Episode pill -->
       <div
         v-if="episodeLabel"
-        class="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-md bg-black/60 backdrop-blur-sm text-white text-[10px] font-medium"
+        class="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-md text-[11px] font-medium"
+        style="background: rgba(0, 0, 0, 0.62); color: #fff"
       >
         {{ episodeLabel }}
       </div>
 
       <!-- Playback progress bar -->
-      <div v-if="progressPct > 0 && !item.UserData?.Played" class="absolute bottom-0 inset-x-0 h-1.5 bg-black/35 backdrop-blur-sm">
+      <div
+        v-if="progressPct > 0 && !item.UserData?.Played"
+        class="absolute bottom-0 inset-x-0 h-1.5"
+        style="background: rgba(0, 0, 0, 0.35)"
+      >
         <div
-          class="h-full rounded-r-full bg-gradient-to-r from-sky-400 via-cyan-400 to-indigo-500"
-          :style="{ width: `${progressPct}%` }"
+          class="h-full rounded-r-full"
+          :style="{ width: `${progressPct}%`, background: 'linear-gradient(90deg, #0ea5e9, #6366f1)' }"
         ></div>
       </div>
     </div>
 
     <div class="px-1.5 pt-2 pb-1">
-      <div class="text-[13px] sm:text-sm font-semibold truncate text-ink leading-snug" :title="title">
+      <div class="text-sm font-semibold truncate text-ink leading-snug" :title="title">
         {{ title }}
       </div>
-      <div class="text-[11px] text-ink-muted mt-0.5 flex items-center justify-between gap-1.5">
+      <div class="text-xs text-ink-muted mt-0.5 flex items-center justify-between gap-1.5">
         <span class="truncate">
           {{ subtitleLeft }}
         </span>
         <span
           v-if="typeBadge"
-          class="shrink-0 px-1.5 py-0.2 rounded-md text-[10px] font-medium bg-sky-500/10 text-sky-700 dark:text-sky-300"
+          class="shrink-0 px-1.5 py-0.5 rounded-md text-xs font-medium bg-[var(--accent-soft)] text-[var(--accent)]"
         >
           {{ typeBadge }}
         </span>
@@ -100,6 +117,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import IconHeart from '~icons/lucide/heart'
 import { itemImageUrl } from '../api/client'
 
 const props = withDefaults(defineProps<{ item: any; compact?: boolean }>(), {

@@ -6,7 +6,7 @@
     class="max-w-2xl w-full"
     @update:show="emit('update:show', $event)"
   >
-    <div class="space-y-3">
+    <div class="space-y-3 max-h-[85vh] overflow-y-auto pr-1">
       <!-- Quick Roots (Drives / Allowed Media Roots) -->
       <div v-if="roots.length > 0" class="flex flex-wrap items-center gap-1.5">
         <span class="text-xs text-ink-muted mr-1">根目录：</span>
@@ -28,7 +28,7 @@
           ↑ 上级目录
         </n-button>
         <div
-          class="flex-1 px-3 py-1.5 rounded-xl neu-inset text-xs text-ink font-mono truncate"
+          class="flex-1 px-3 py-1.5 rounded-lg neu-inset text-xs text-ink font-mono truncate"
           :title="current || '根目录'"
         >
           {{ current || '请选择磁盘或根目录' }}
@@ -47,11 +47,11 @@
       </div>
 
       <!-- Directory Listing -->
-      <div class="neu-inset rounded-2xl h-72 overflow-y-auto divide-y divide-slate-200/60 dark:divide-white/10">
+      <div class="neu-inset rounded-xl h-72 overflow-y-auto divide-y divide-[var(--border)]">
         <div v-if="loading" class="h-full flex items-center justify-center text-sm text-ink-muted">
           正在读取目录...
         </div>
-        <div v-else-if="errorMsg" class="h-full flex items-center justify-center text-sm text-rose-500 px-4 text-center">
+        <div v-else-if="errorMsg" class="h-full flex items-center justify-center text-sm text-[var(--text-secondary)] px-4 text-center">
           {{ errorMsg }}
         </div>
         <div v-else-if="filteredEntries.length === 0" class="h-full flex items-center justify-center text-sm text-ink-muted">
@@ -61,11 +61,11 @@
           v-else
           v-for="entry in filteredEntries"
           :key="entry.path"
-          class="flex items-center justify-between gap-2 px-3.5 py-2.5 hover:bg-white/60 dark:hover:bg-white/5 transition cursor-pointer"
+          class="flex items-center justify-between gap-2 px-3.5 py-2.5 hover:bg-[var(--surface-hover)] transition cursor-pointer"
           @click="browse(entry.path)"
         >
           <div class="flex items-center gap-2 min-w-0">
-            <span class="text-amber-500 shrink-0">📁</span>
+            <IconFolder class="w-4 h-4 text-[var(--accent)] shrink-0" aria-hidden="true" />
             <span class="text-sm text-ink truncate">{{ entry.name }}</span>
           </div>
           <div class="flex items-center gap-1.5 shrink-0" @click.stop>
@@ -73,6 +73,7 @@
               size="tiny"
               :type="isSelected(entry.path) ? 'success' : 'primary'"
               secondary
+              :aria-label="isSelected(entry.path) ? `已选目录 ${entry.name}` : `添加目录 ${entry.name}`"
               @click="selectPath(entry.path)"
             >
               {{ isSelected(entry.path) ? '已选 ✓' : '添加' }}
@@ -97,6 +98,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { NButton, NCheckbox, NInput, NModal } from 'naive-ui'
+import IconFolder from '~icons/lucide/folder'
 import { apiFetch } from '../api/client'
 
 interface DirEntry {

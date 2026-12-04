@@ -15,3 +15,8 @@ Thumbs.db
 web/node_modules/
 web/dist/*
 !web/dist/.gitkeep
+# NOTE: web/src/auto-imports.d.ts and web/src/components.d.ts are intentionally
+# committed. `vue-tsc --noEmit` runs before vite generates them, so ignoring them
+# would break the type check in a fresh clone and inside deploy/Dockerfile.
+# Verification screenshots produced by web/scripts/shoot.mjs
+web/shots/

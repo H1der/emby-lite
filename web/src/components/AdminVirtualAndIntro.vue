@@ -1,5 +1,5 @@
 <template>
-  <div class="space-y-6 mt-2">
+  <div class="space-y-6 mt-2 mx-auto w-full max-w-5xl">
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
     <!-- Virtual Libraries -->
     <n-card size="small" title="虚拟库 / 组合库">
@@ -75,10 +75,11 @@
             size="tiny"
             clearable
             :options="libraryOptions"
+            aria-label="扫描范围剧集库"
             placeholder="全部剧集库"
             style="width: 150px"
           />
-          <n-button size="tiny" secondary :loading="scanningIntro" @click="triggerIntroScan">▶ 扫描片头片尾</n-button>
+          <n-button size="tiny" secondary :loading="scanningIntro" @click="triggerIntroScan">扫描片头片尾</n-button>
           <n-button size="tiny" secondary :loading="submittingIntro" @click="triggerIntroSubmit">⬆ 共享最近标记</n-button>
           <n-button size="tiny" type="primary" :loading="savingIntroCfg" @click="saveIntroSkipCfg">保存引擎配置</n-button>
         </div>
@@ -90,9 +91,14 @@
           <div class="text-sm font-semibold text-ink">在线片头库 (IntroDB / TheIntroDB)</div>
           <div class="flex items-center justify-between">
             <span>启用 IntroDB 查询与共享</span>
-            <n-switch v-model:value="introCfg.enable_introdb" size="small" />
+            <n-switch v-model:value="introCfg.enable_introdb" size="small" aria-label="启用 IntroDB 查询与共享" />
           </div>
-          <n-input v-model:value="introCfg.introdb_base_url" size="small" placeholder="https://api.introdb.app" />
+          <n-input
+            v-model:value="introCfg.introdb_base_url"
+            size="small"
+            aria-label="IntroDB 服务地址"
+            placeholder="https://api.introdb.app"
+          />
           <div class="space-y-1">
             <div class="flex items-center gap-1.5 text-ink-muted">
               <span>IntroDB API Key（只写不回显）</span>
@@ -102,15 +108,21 @@
               v-model:value="introCfg.introdb_api_key"
               size="small"
               type="password"
+              aria-label="IntroDB API Key"
               show-password-on="click"
               placeholder="留空保持不变"
             />
           </div>
-          <div class="flex items-center justify-between pt-2 border-t border-black/5 dark:border-white/10">
+          <div class="flex items-center justify-between pt-2 border-t border-[var(--border)]">
             <span>启用 TheIntroDB 查询与共享</span>
-            <n-switch v-model:value="introCfg.enable_theintrodb" size="small" />
+            <n-switch v-model:value="introCfg.enable_theintrodb" size="small" aria-label="启用 TheIntroDB 查询与共享" />
           </div>
-          <n-input v-model:value="introCfg.theintrodb_base_url" size="small" placeholder="https://api.theintrodb.org/v4" />
+          <n-input
+            v-model:value="introCfg.theintrodb_base_url"
+            size="small"
+            aria-label="TheIntroDB 服务地址"
+            placeholder="https://api.theintrodb.org/v4"
+          />
           <div class="space-y-1">
             <div class="flex items-center gap-1.5 text-ink-muted">
               <span>TheIntroDB API Key（只写不回显）</span>
@@ -120,13 +132,21 @@
               v-model:value="introCfg.theintrodb_api_key"
               size="small"
               type="password"
+              aria-label="TheIntroDB API Key"
               show-password-on="click"
               placeholder="留空保持不变"
             />
           </div>
           <div class="flex items-center justify-between pt-1">
             <span class="text-ink-muted">共享回溯天数</span>
-            <n-input-number v-model:value="introCfg.submit_window_days" size="small" :min="1" :max="90" style="width: 110px" />
+            <n-input-number
+              v-model:value="introCfg.submit_window_days"
+              size="small"
+              aria-label="共享回溯天数"
+              :min="1"
+              :max="90"
+              style="width: 110px"
+            />
           </div>
         </div>
 
@@ -135,27 +155,48 @@
           <div class="text-sm font-semibold text-ink">音频指纹与内嵌章节识别</div>
           <div class="flex items-center justify-between">
             <span>过滤普通章节 (Chapter 01/02)</span>
-            <n-switch v-model:value="introCfg.filter_plain_chapters" size="small" />
+            <n-switch v-model:value="introCfg.filter_plain_chapters" size="small" aria-label="过滤普通章节" />
           </div>
           <div class="flex items-center justify-between">
             <span>收藏剧集 / 新集入库自动扫描片头</span>
-            <n-switch v-model:value="introCfg.scan_intro_on_favorite" size="small" />
+            <n-switch v-model:value="introCfg.scan_intro_on_favorite" size="small" aria-label="收藏剧集 / 新集入库自动扫描片头" />
           </div>
           <div class="grid grid-cols-2 gap-2 pt-1">
             <div>
               <div class="text-ink-muted mb-1">片头指纹窗口(分)</div>
-              <n-input-number v-model:value="introCfg.intro_detection_fingerprint_minutes" size="small" :min="2" :max="20" class="w-full" />
+              <n-input-number
+                v-model:value="introCfg.intro_detection_fingerprint_minutes"
+                size="small"
+                aria-label="片头指纹窗口（分钟）"
+                :min="2"
+                :max="20"
+                class="w-full"
+              />
             </div>
             <div>
               <div class="text-ink-muted mb-1">FFmpeg 指纹并发</div>
-              <n-input-number v-model:value="introCfg.intro_detection_max_concurrent_count" size="small" :min="1" :max="8" class="w-full" />
+              <n-input-number
+                v-model:value="introCfg.intro_detection_max_concurrent_count"
+                size="small"
+                aria-label="FFmpeg 指纹并发"
+                :min="1"
+                :max="8"
+                class="w-full"
+              />
             </div>
           </div>
           <div class="pt-1">
             <div class="text-ink-muted mb-1">限定生效媒体库（留空为全部）</div>
-            <n-select v-model:value="introCfg.library_scope" size="small" multiple clearable :options="libraryOptions" />
+            <n-select
+              v-model:value="introCfg.library_scope"
+              size="small"
+              multiple
+              clearable
+              aria-label="限定生效媒体库"
+              :options="libraryOptions"
+            />
           </div>
-          <div class="text-[11px] text-ink-muted leading-relaxed">
+          <div class="text-xs text-ink-muted leading-relaxed">
             优先级：手动标记 &gt; 同季音频指纹 &gt; 内嵌章节 OP/ED 关键字 &gt; TheIntroDB / IntroDB &gt; 播放快进行为打标。
           </div>
         </div>
@@ -165,32 +206,63 @@
           <div class="text-sm font-semibold text-ink">播放快进行为自动打标</div>
           <div class="flex items-center justify-between">
             <span>启用片头快进自动打标</span>
-            <n-switch v-model:value="introCfg.enable_intro_marker" size="small" />
+            <n-switch v-model:value="introCfg.enable_intro_marker" size="small" aria-label="启用片头快进自动打标" />
           </div>
           <div>
             <div class="text-ink-muted mb-1">片头同季传播模式</div>
-            <n-select v-model:value="introCfg.intro_marker_mode" size="small" :options="markerModeOptions" />
+            <n-select
+              v-model:value="introCfg.intro_marker_mode"
+              size="small"
+              aria-label="片头同季传播模式"
+              :options="markerModeOptions"
+            />
           </div>
           <div class="flex items-center justify-between pt-1">
             <span>启用片尾跳过自动打标</span>
-            <n-switch v-model:value="introCfg.enable_credits_marker" size="small" />
+            <n-switch v-model:value="introCfg.enable_credits_marker" size="small" aria-label="启用片尾跳过自动打标" />
           </div>
           <div>
             <div class="text-ink-muted mb-1">片尾同季传播模式</div>
-            <n-select v-model:value="introCfg.credits_marker_mode" size="small" :options="markerModeOptions" />
+            <n-select
+              v-model:value="introCfg.credits_marker_mode"
+              size="small"
+              aria-label="片尾同季传播模式"
+              :options="markerModeOptions"
+            />
           </div>
           <div class="grid grid-cols-3 gap-2 pt-1">
             <div>
-              <div class="text-[11px] text-ink-muted mb-1">开场剧情(s)</div>
-              <n-input-number v-model:value="introCfg.min_opening_plot_duration_seconds" size="small" :min="0" :max="600" class="w-full" />
+              <div class="text-xs text-ink-muted mb-1">开场剧情(s)</div>
+              <n-input-number
+                v-model:value="introCfg.min_opening_plot_duration_seconds"
+                size="small"
+                aria-label="开场剧情时长（秒）"
+                :min="0"
+                :max="600"
+                class="w-full"
+              />
             </div>
             <div>
-              <div class="text-[11px] text-ink-muted mb-1">最大片头(s)</div>
-              <n-input-number v-model:value="introCfg.max_intro_duration_seconds" size="small" :min="30" :max="900" class="w-full" />
+              <div class="text-xs text-ink-muted mb-1">最大片头(s)</div>
+              <n-input-number
+                v-model:value="introCfg.max_intro_duration_seconds"
+                size="small"
+                aria-label="最大片头时长（秒）"
+                :min="30"
+                :max="900"
+                class="w-full"
+              />
             </div>
             <div>
-              <div class="text-[11px] text-ink-muted mb-1">最大片尾(s)</div>
-              <n-input-number v-model:value="introCfg.max_credits_duration_seconds" size="small" :min="30" :max="900" class="w-full" />
+              <div class="text-xs text-ink-muted mb-1">最大片尾(s)</div>
+              <n-input-number
+                v-model:value="introCfg.max_credits_duration_seconds"
+                size="small"
+                aria-label="最大片尾时长（秒）"
+                :min="30"
+                :max="900"
+                class="w-full"
+              />
             </div>
           </div>
         </div>
@@ -198,32 +270,44 @@
     </n-card>
 
     <!-- Virtual Library Modal -->
-    <n-modal v-model:show="showVLibModal" preset="card" :title="editingVLibId ? '编辑虚拟库' : '新建虚拟库'" class="max-w-lg">
+    <n-modal
+      v-model:show="showVLibModal"
+      preset="card"
+      :title="editingVLibId ? '编辑虚拟库' : '新建虚拟库'"
+      class="max-w-lg max-h-[85vh] overflow-y-auto"
+    >
       <n-form label-placement="top" size="small" @submit.prevent="saveVLib">
         <n-form-item label="虚拟库名称">
-          <n-input v-model:value="vlibForm.name" placeholder="例如：高分科幻 / 豆瓣精选" />
+          <n-input v-model:value="vlibForm.name" aria-label="虚拟库名称" placeholder="例如：高分科幻 / 豆瓣精选" />
         </n-form-item>
         <n-form-item label="来源物理库（不选表示全部可见库）">
-          <n-select v-model:value="vlibForm.library_ids" multiple :options="libraryOptions" />
+          <n-select v-model:value="vlibForm.library_ids" multiple aria-label="来源物理库" :options="libraryOptions" />
         </n-form-item>
         <div class="grid grid-cols-2 gap-3">
           <n-form-item label="条目类型">
-            <n-select v-model:value="vlibForm.item_types" multiple :options="typeOptions" />
+            <n-select v-model:value="vlibForm.item_types" multiple aria-label="条目类型" :options="typeOptions" />
           </n-form-item>
           <n-form-item label="类型筛选（逗号分隔）">
-            <n-input v-model:value="vlibForm.genresText" placeholder="科幻, 悬疑" />
+            <n-input v-model:value="vlibForm.genresText" aria-label="类型筛选（逗号分隔）" placeholder="科幻, 悬疑" />
           </n-form-item>
           <n-form-item label="最低评分">
-            <n-input-number v-model:value="vlibForm.min_rating" :min="0" :max="10" :step="0.5" class="w-full" />
+            <n-input-number
+              v-model:value="vlibForm.min_rating"
+              aria-label="最低评分"
+              :min="0"
+              :max="10"
+              :step="0.5"
+              class="w-full"
+            />
           </n-form-item>
           <n-form-item label="默认排序">
-            <n-select v-model:value="vlibForm.sort_by" :options="sortOptions" />
+            <n-select v-model:value="vlibForm.sort_by" aria-label="默认排序" :options="sortOptions" />
           </n-form-item>
           <n-form-item label="起始年份">
-            <n-input-number v-model:value="vlibForm.min_year" :min="0" :max="2100" class="w-full" />
+            <n-input-number v-model:value="vlibForm.min_year" aria-label="起始年份" :min="0" :max="2100" class="w-full" />
           </n-form-item>
           <n-form-item label="截止年份">
-            <n-input-number v-model:value="vlibForm.max_year" :min="0" :max="2100" class="w-full" />
+            <n-input-number v-model:value="vlibForm.max_year" aria-label="截止年份" :min="0" :max="2100" class="w-full" />
           </n-form-item>
         </div>
         <n-form-item>
@@ -234,26 +318,36 @@
     </n-modal>
 
     <!-- Intro Marker Modal -->
-    <n-modal v-model:show="showIntroModal" preset="card" title="新增片头 / 片尾跳过标记" class="max-w-md">
+    <n-modal
+      v-model:show="showIntroModal"
+      preset="card"
+      title="新增片头 / 片尾跳过标记"
+      class="max-w-md max-h-[85vh] overflow-y-auto"
+    >
       <n-form label-placement="top" size="small" @submit.prevent="saveIntro">
         <n-form-item label="剧集 ID（按整季生效，与单集 ID 二选一）">
-          <n-input v-model:value="introForm.series_id" placeholder="可在剧集详情页 URL 获取" />
+          <n-input v-model:value="introForm.series_id" aria-label="剧集 ID" placeholder="可在剧集详情页 URL 获取" />
         </n-form-item>
         <n-form-item label="季号（按剧集生效时填写）">
-          <n-input-number v-model:value="introForm.season_num" :min="0" :max="99" class="w-full" />
+          <n-input-number v-model:value="introForm.season_num" aria-label="季号" :min="0" :max="99" class="w-full" />
         </n-form-item>
         <n-form-item label="或指定单集 / 电影 ID（优先于整季规则）">
-          <n-input v-model:value="introForm.item_id" placeholder="留空表示按剧集+季生效" />
+          <n-input v-model:value="introForm.item_id" aria-label="单集 / 电影 ID" placeholder="留空表示按剧集+季生效" />
         </n-form-item>
         <div class="grid grid-cols-3 gap-2">
           <n-form-item label="片头开始(秒)">
-            <n-input-number v-model:value="introForm.intro_start_secs" :min="0" class="w-full" />
+            <n-input-number v-model:value="introForm.intro_start_secs" aria-label="片头开始（秒）" :min="0" class="w-full" />
           </n-form-item>
           <n-form-item label="片头结束(秒)">
-            <n-input-number v-model:value="introForm.intro_end_secs" :min="0" class="w-full" />
+            <n-input-number v-model:value="introForm.intro_end_secs" aria-label="片头结束（秒）" :min="0" class="w-full" />
           </n-form-item>
           <n-form-item label="片尾开始(秒)">
-            <n-input-number v-model:value="introForm.credits_start_secs" :min="0" class="w-full" />
+            <n-input-number
+              v-model:value="introForm.credits_start_secs"
+              aria-label="片尾开始（秒）"
+              :min="0"
+              class="w-full"
+            />
           </n-form-item>
         </div>
         <n-button type="primary" block attr-type="submit">保存跳过标记</n-button>
@@ -270,9 +364,11 @@ import {
 import {
   apiFetch, getIntroSkipConfig, scanIntroSkip, submitIntroSkipMarkers, updateIntroSkipConfig,
 } from '../api/client'
+import { useConfirm } from '../composables/useConfirm'
 
 const props = defineProps<{ libraries: any[] }>()
 const message = useMessage()
+const { confirmAction } = useConfirm()
 
 const vlibs = ref<any[]>([])
 const markers = ref<any[]>([])
@@ -457,6 +553,13 @@ async function saveVLib() {
 }
 
 async function deleteVLib(id: string) {
+  const vl = vlibs.value.find((x: any) => x.id === id)
+  const ok = await confirmAction({
+    title: '删除虚拟库',
+    content: `将删除虚拟库「${vl?.name || id}」。仅移除聚合视图，源媒体库与文件不受影响。`,
+    positiveText: '删除',
+  })
+  if (!ok) return
   await apiFetch(`/api/admin/virtual-libraries/${id}`, { method: 'DELETE' })
   message.success('虚拟库已删除')
   await load()
@@ -494,6 +597,12 @@ async function saveIntro() {
 }
 
 async function deleteMarker(id: string) {
+  const ok = await confirmAction({
+    title: '删除片头片尾标记',
+    content: '删除后该集将不再提供跳过片头/片尾按钮，可重新扫描生成。',
+    positiveText: '删除',
+  })
+  if (!ok) return
   await apiFetch(`/api/admin/intro-markers/${id}`, { method: 'DELETE' })
   message.success('标记已删除')
   await load()

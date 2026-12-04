@@ -1,5 +1,5 @@
 <template>
-  <div class="space-y-5">
+  <div class="space-y-5 mx-auto w-full max-w-5xl">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="text-xs text-ink-muted">
         客户端与 Web 端浏览体验、播放源展示美化、演职人员过滤、搜索策略与跨库多版本虚拟聚合。
@@ -19,7 +19,7 @@
               <div class="text-sm font-semibold text-ink">美化多版本播放源名称</div>
               <div class="text-xs text-ink-muted">自动格式化为如 <code>4K DV P7 - 82 Mbps</code>、<code>1080p - 12 Mbps</code></div>
             </div>
-            <n-switch v-model:value="cfg.enable_playback_mediasource_name" />
+            <n-switch v-model:value="cfg.enable_playback_mediasource_name" aria-label="美化多版本播放源名称" />
           </div>
 
           <div class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
@@ -27,7 +27,7 @@
               <div class="text-sm font-semibold text-ink">详情页展示片头 / 片尾流卡片</div>
               <div class="text-xs text-ink-muted">非播放态 PlaybackInfo 自动追加只读片头与片尾起止时间卡片</div>
             </div>
-            <n-switch v-model:value="cfg.enable_intro_marker_cards" />
+            <n-switch v-model:value="cfg.enable_intro_marker_cards" aria-label="详情页展示片头 / 片尾流卡片" />
           </div>
 
           <div class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
@@ -35,7 +35,7 @@
               <div class="text-sm font-semibold text-ink">单集缺图回退剧集背景图</div>
               <div class="text-xs text-ink-muted">当单集缺少缩略图时优先使用所属剧集的 16:9 背景图替代竖版海报</div>
             </div>
-            <n-switch v-model:value="cfg.enable_episode_backdrop_fallback" />
+            <n-switch v-model:value="cfg.enable_episode_backdrop_fallback" aria-label="单集缺图回退剧集背景图" />
           </div>
 
           <div class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
@@ -43,7 +43,7 @@
               <div class="text-sm font-semibold text-ink">优化单集封面为 16:9 宽高比</div>
               <div class="text-xs text-ink-muted">避免客户端把无比例信息或竖图单集渲染成错位卡片</div>
             </div>
-            <n-switch v-model:value="cfg.enable_episode_image_aspect_ratio_optimize" />
+            <n-switch v-model:value="cfg.enable_episode_image_aspect_ratio_optimize" aria-label="优化单集封面为 16:9 宽高比" />
           </div>
 
           <div class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
@@ -51,7 +51,7 @@
               <div class="text-sm font-semibold text-ink">剧集 / 季角标显示总集数</div>
               <div class="text-xs text-ink-muted">开启后 <code>UnplayedItemCount</code> 始终展示总集数而非仅未看集数</div>
             </div>
-            <n-switch v-model:value="cfg.enable_series_total_episode_count" />
+            <n-switch v-model:value="cfg.enable_series_total_episode_count" aria-label="剧集 / 季角标显示总集数" />
           </div>
 
           <div class="rounded-2xl neu-inset p-3.5 space-y-2.5">
@@ -60,9 +60,9 @@
                 <div class="text-sm font-semibold text-ink">隐藏演职人员过滤</div>
                 <div class="text-xs text-ink-muted">精简详情页演职员列表，减少缺图或幕后人员占位</div>
               </div>
-              <n-switch v-model:value="cfg.hide_person_no_image" />
+              <n-switch v-model:value="cfg.hide_person_no_image" aria-label="隐藏演职人员过滤" />
             </div>
-            <div v-if="cfg.hide_person_no_image" class="flex flex-wrap gap-4 pt-1 border-t border-black/5 dark:border-white/10">
+            <div v-if="cfg.hide_person_no_image" class="flex flex-wrap gap-4 pt-1 border-t border-[var(--border)]">
               <n-checkbox
                 :checked="cfg.hide_person_preference.includes('no_image')"
                 @update:checked="(v: boolean) => togglePref('no_image', v)"
@@ -90,7 +90,7 @@
                 扫描新条目按拼音生成排序名；切换后可到「运维与迁移」执行一键数据库维护立即重算存量条目
               </div>
             </div>
-            <n-switch v-model:value="cfg.enable_pinyin_sort_name" />
+            <n-switch v-model:value="cfg.enable_pinyin_sort_name" aria-label="中文标题拼音首字母排序" />
           </div>
 
           <div class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
@@ -98,7 +98,7 @@
               <div class="text-sm font-semibold text-ink">强制统一媒体库排序</div>
               <div class="text-xs text-ink-muted">所有用户视图顺序自动继承主管理员的「主屏幕排序」（仍严格受用户可见库权限限制）</div>
             </div>
-            <n-switch v-model:value="cfg.enforce_library_order" />
+            <n-switch v-model:value="cfg.enforce_library_order" aria-label="强制统一媒体库排序" />
           </div>
 
           <div class="rounded-2xl neu-inset p-3.5 space-y-2.5">
@@ -107,9 +107,9 @@
                 <div class="text-sm font-semibold text-ink">搜索排除原标题 (OriginalTitle)</div>
                 <div class="text-xs text-ink-muted">仅按中文主标题与拼音首字母检索，减少英文原标题干扰</div>
               </div>
-              <n-switch v-model:value="cfg.exclude_original_title_from_search" />
+              <n-switch v-model:value="cfg.exclude_original_title_from_search" aria-label="搜索排除原标题" />
             </div>
-            <div class="pt-1 border-t border-black/5 dark:border-white/10">
+            <div class="pt-1 border-t border-[var(--border)]">
               <div class="text-xs font-medium text-ink-secondary mb-1.5">默认搜索范围（客户端未显式指定类型时生效）</div>
               <n-checkbox-group v-model:value="cfg.search_scope">
                 <div class="flex flex-wrap gap-3">
@@ -132,16 +132,16 @@
                   选择 <code>global</code> 时在播放查询态动态聚合其他可见库的同 TMDB/IMDb 版本，不破坏物理归属且严格隔离无权限库
                 </div>
               </div>
-              <n-switch v-model:value="cfg.merge_multi_version" />
+              <n-switch v-model:value="cfg.merge_multi_version" aria-label="多版本合并与跨库虚拟聚合" />
             </div>
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-black/5 dark:border-white/10">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-[var(--border)]">
               <div>
                 <div class="text-xs text-ink-secondary mb-1">电影默认合并范围</div>
-                <n-select v-model:value="cfg.merge_movies_scope" size="small" :options="movieScopeOptions" />
+                <n-select v-model:value="cfg.merge_movies_scope" size="small" aria-label="电影默认合并范围" :options="movieScopeOptions" />
               </div>
               <div>
                 <div class="text-xs text-ink-secondary mb-1">剧集默认合并范围</div>
-                <n-select v-model:value="cfg.merge_series_scope" size="small" :options="seriesScopeOptions" />
+                <n-select v-model:value="cfg.merge_series_scope" size="small" aria-label="剧集默认合并范围" :options="seriesScopeOptions" />
               </div>
             </div>
           </div>
