@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"emby-lite/internal/mediainfo"
 	"emby-lite/internal/model"
+	"emby-lite/internal/nativeprobe"
 )
 
 func doEmbyReq(t *testing.T, h http.Handler, method, path, token string, headers map[string]string) *httptest.ResponseRecorder {
@@ -374,5 +377,252 @@ func TestResumeEpisodeSeriesNameArtworkAndClientCompat(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &yambyFilterRes)
 	if rec.Code != http.StatusOK || yambyFilterRes.TotalRecordCount != 4 || !strings.Contains(rec.Body.String(), `"SeriesName":"绝命毒师"`) {
 		t.Fatalf("Yamby IsResumable query failed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestStrmPlaybackCompletionAndMergedResumeFiltering(t *testing.T) {
+	srv, tmp := setupTestServer(t)
+	h := srv.Handler
+
+	rec := doJSON(t, h, http.MethodPost, "/api/web/setup", "", map[string]any{
+		"username":    "admin",
+		"password":    "SecretPass123!",
+		"server_name": "EmbyLite STRM Completion",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("setup failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, h, http.MethodPost, "/emby/Users/AuthenticateByName", "", map[string]any{
+		"Username": "admin",
+		"Pw":       "SecretPass123!",
+	})
+	var login struct {
+		AccessToken string `json:"AccessToken"`
+		User        struct {
+			ID string `json:"Id"`
+		} `json:"User"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &login)
+	tok := login.AccessToken
+	uid := login.User.ID
+
+	rec = doJSON(t, h, http.MethodPost, "/api/admin/libraries", tok, map[string]any{
+		"name":  "剧集",
+		"kind":  "tvshows",
+		"paths": []string{filepath.Join(tmp, "tv")},
+	})
+	var tvLib struct{ ID string `json:"id"` }
+	_ = json.Unmarshal(rec.Body.Bytes(), &tvLib)
+
+	rec = doJSON(t, h, http.MethodPost, "/api/admin/libraries", tok, map[string]any{
+		"name":  "电影",
+		"kind":  "movies",
+		"paths": []string{filepath.Join(tmp, "movies")},
+	})
+	var movLib struct{ ID string `json:"id"` }
+	_ = json.Unmarshal(rec.Body.Bytes(), &movLib)
+
+	now := time.Now().UTC()
+
+	// Scenario 1: 45-min STRM episode with RuntimeTicks=0 probed on PlaybackInfo(IsPlayback=true) / Playing,
+	// then stopped at 43 min (95.6% >= 90%) without client sending RunTimeTicks -> marks ep1 Played and advances Resume to ep2.
+	serStrm := model.Item{
+		ID: "ser-strm", LibraryID: tvLib.ID, ParentID: tvLib.ID, Type: "Series",
+		Name: "STRM测试剧", SortName: "strm-tv", IsFolder: true,
+		ScanKey: "ser-strm", RandomKey: "r1", AddedAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+	ep1Path := filepath.Join(tmp, "tv", "STRM测试剧", "S01E01.strm")
+	epStrm1 := model.Item{
+		ID: "ep-strm-1", LibraryID: tvLib.ID, ParentID: serStrm.ID, SeriesID: serStrm.ID, Type: "Episode",
+		Name: "第 1 集", SortName: "001-0001", SeasonNum: 1, EpisodeNum: 1, RuntimeTicks: 0,
+		ScanKey: "ep-strm-1", RandomKey: "r2", AddedAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+	epStrm2 := model.Item{
+		ID: "ep-strm-2", LibraryID: tvLib.ID, ParentID: serStrm.ID, SeriesID: serStrm.ID, Type: "Episode",
+		Name: "第 2 集", SortName: "001-0002", SeasonNum: 1, EpisodeNum: 2, RuntimeTicks: 2700 * 1e7,
+		ScanKey: "ep-strm-2", RandomKey: "r3", AddedAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+	srcStrm1 := model.MediaSource{
+		ID: "ms-ep-strm-1", ItemID: epStrm1.ID, SourceType: "strm", Path: ep1Path,
+		StrmURL: "http://127.0.0.1:1/S01E01.mkv", Container: "mkv",
+	}
+
+	// Scenario 2: 45-min STRM movie where items.runtime_ticks=0 but media_sources.duration_secs=2700.
+	movDurFallback := model.Item{
+		ID: "mov-dur-fb", LibraryID: movLib.ID, ParentID: movLib.ID, Type: "Movie",
+		Name: "时长兜底电影", SortName: "mov-dur-fb", RuntimeTicks: 0,
+		ScanKey: "mov-dur-fb", RandomKey: "r4", AddedAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+	srcMovDurFallback := model.MediaSource{
+		ID: "ms-mov-dur-fb", ItemID: movDurFallback.ID, SourceType: "strm",
+		Path: filepath.Join(tmp, "movies", "dur.strm"), DurationSecs: 2700,
+		ProbeJSON: `[{"Type":"Video","Index":0,"Codec":"hevc","Width":1920,"Height":1080}]`,
+	}
+
+	// Scenario 3: Finished final episode with Played=true AND residual PositionTicks>0 (e.g. migrated from Emby).
+	serDone := model.Item{
+		ID: "ser-done", LibraryID: tvLib.ID, ParentID: tvLib.ID, Type: "Series",
+		Name: "已完结剧集", SortName: "ser-done", IsFolder: true,
+		ScanKey: "ser-done", RandomKey: "r5", AddedAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+	epDoneFinal := model.Item{
+		ID: "ep-done-final", LibraryID: tvLib.ID, ParentID: serDone.ID, SeriesID: serDone.ID, Type: "Episode",
+		Name: "大结局", SortName: "001-0001", SeasonNum: 1, EpisodeNum: 1, RuntimeTicks: 2700 * 1e7,
+		ScanKey: "ep-done-final", RandomKey: "r6", AddedAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+
+	// Scenario 4: Legacy unplayed final episode already at 43/45 min (95.6% >= 90%) in DB.
+	serLegacyPct := model.Item{
+		ID: "ser-legacy-pct", LibraryID: tvLib.ID, ParentID: tvLib.ID, Type: "Series",
+		Name: "旧95进度剧", SortName: "ser-legacy-pct", IsFolder: true,
+		ScanKey: "ser-legacy-pct", RandomKey: "r7", AddedAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+	epLegacyFinal := model.Item{
+		ID: "ep-legacy-final", LibraryID: tvLib.ID, ParentID: serLegacyPct.ID, SeriesID: serLegacyPct.ID, Type: "Episode",
+		Name: "最终集", SortName: "001-0001", SeasonNum: 1, EpisodeNum: 1, RuntimeTicks: 2700 * 1e7,
+		ScanKey: "ep-legacy-final", RandomKey: "r8", AddedAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+
+	// Scenario 5: Movie for Jellyfin Failed=true and omitted-PositionTicks stop semantics.
+	movStopSem := model.Item{
+		ID: "mov-stop-sem", LibraryID: movLib.ID, ParentID: movLib.ID, Type: "Movie",
+		Name: "停止语义电影", SortName: "mov-stop-sem", RuntimeTicks: 6000 * 1e7,
+		ScanKey: "mov-stop-sem", RandomKey: "r9", AddedAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+
+	for _, it := range []model.Item{
+		serStrm, epStrm1, epStrm2,
+		movDurFallback,
+		serDone, epDoneFinal,
+		serLegacyPct, epLegacyFinal,
+		movStopSem,
+	} {
+		if err := srv.DB.Gorm.Create(&it).Error; err != nil {
+			t.Fatalf("create item %s: %v", it.ID, err)
+		}
+	}
+	for _, src := range []model.MediaSource{srcStrm1, srcMovDurFallback} {
+		if err := srv.DB.Gorm.Create(&src).Error; err != nil {
+			t.Fatalf("create source %s: %v", src.ID, err)
+		}
+	}
+
+	// Stage -mediainfo.json for epStrm1 (45 min = 2700s) so playback-time probe restores it offline.
+	ep1Doc := mediainfo.FromProbeResult(&srcStrm1, &nativeprobe.Result{
+		Container:    "mkv",
+		DurationSecs: 2700,
+		Bitrate:      5000000,
+		Streams:      []nativeprobe.StreamInfo{{Type: "Video", Codec: "hevc", Width: 1920, Height: 1080}},
+	})
+	if _, _, err := mediainfo.WriteDocument(
+		mediainfo.PathInput{MediaPath: ep1Path, ItemType: "Episode"},
+		ep1Doc,
+		srv.MediaInfo.GetConfig().MediaInfoJsonRootFolder,
+		srv.Cfg.Storage.DataDir,
+	); err != nil {
+		t.Fatalf("write ep1 mediainfo json: %v", err)
+	}
+
+	// Seed scenarios 3 & 4 UserData.
+	for _, ud := range []model.UserData{
+		{UserID: uid, ItemID: epDoneFinal.ID, Played: true, PositionTicks: 2600 * 1e7, PlayCount: 1, LastPlayedAt: &now, UpdatedAt: now},
+		{UserID: uid, ItemID: epLegacyFinal.ID, Played: false, PositionTicks: 43 * 60 * 1e7, LastPlayedAt: &now, UpdatedAt: now},
+	} {
+		if err := srv.DB.Gorm.Create(&ud).Error; err != nil {
+			t.Fatalf("seed user_data %s: %v", ud.ItemID, err)
+		}
+	}
+
+	// Trigger PlaybackInfo(IsPlayback=true) & Playing on epStrm1 and wait for async probe to populate runtime_ticks.
+	rec = doJSON(t, h, http.MethodPost, "/emby/Items/"+epStrm1.ID+"/PlaybackInfo?IsPlayback=true", tok, map[string]any{"IsPlayback": true})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PlaybackInfo status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, h, http.MethodPost, "/emby/Sessions/Playing", tok, map[string]any{
+		"ItemId":        epStrm1.ID,
+		"MediaSourceId": srcStrm1.ID,
+		"PositionTicks": 0,
+	})
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("Playing status=%d", rec.Code)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	var probedEp model.Item
+	for time.Now().Before(deadline) {
+		_ = srv.DB.Read().Where("id = ?", epStrm1.ID).First(&probedEp).Error
+		if probedEp.RuntimeTicks == 2700*1e7 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if probedEp.RuntimeTicks != 2700*1e7 {
+		t.Fatalf("expected epStrm1 runtime_ticks=2700s after playback start probe, got %d", probedEp.RuntimeTicks)
+	}
+
+	// Stop epStrm1 at 43 min (2580s / 2700s = 95.6%) without RunTimeTicks -> must mark Played=true, PositionTicks=0.
+	rec = doJSON(t, h, http.MethodPost, "/emby/Sessions/Playing/Stopped", tok, map[string]any{
+		"ItemId":        epStrm1.ID,
+		"MediaSourceId": srcStrm1.ID,
+		"PositionTicks": 43 * 60 * 1e7,
+	})
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("Stopped epStrm1 status=%d", rec.Code)
+	}
+	var ep1UD model.UserData
+	_ = srv.DB.Read().Where("user_id = ? AND item_id = ?", uid, epStrm1.ID).First(&ep1UD).Error
+	if !ep1UD.Played || ep1UD.PositionTicks != 0 {
+		t.Fatalf("expected epStrm1 Played=true PositionTicks=0 after 43/45m stop, got %+v", ep1UD)
+	}
+
+	// Stop movDurFallback (items.runtime_ticks=0, media_sources.duration_secs=2700) at 43 min without RunTimeTicks.
+	rec = doJSON(t, h, http.MethodPost, "/emby/Sessions/Playing/Stopped", tok, map[string]any{
+		"ItemId":        movDurFallback.ID,
+		"MediaSourceId": srcMovDurFallback.ID,
+		"PositionTicks": 43 * 60 * 1e7,
+	})
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("Stopped movDurFallback status=%d", rec.Code)
+	}
+	var movUD model.UserData
+	_ = srv.DB.Read().Where("user_id = ? AND item_id = ?", uid, movDurFallback.ID).First(&movUD).Error
+	if !movUD.Played || movUD.PositionTicks != 0 {
+		t.Fatalf("expected movDurFallback Played=true PositionTicks=0 via duration_secs fallback, got %+v", movUD)
+	}
+
+	// Scenario 5: Progress 30m -> Failed stop preserves progress -> Clean stop with omitted PositionTicks marks Played.
+	_ = doJSON(t, h, http.MethodPost, "/emby/Sessions/Playing/Progress", tok, map[string]any{
+		"ItemId":        movStopSem.ID,
+		"PositionTicks": 1800 * 1e7,
+	})
+	_ = doJSON(t, h, http.MethodPost, "/emby/Sessions/Playing/Stopped", tok, map[string]any{
+		"ItemId": movStopSem.ID,
+		"Failed": true,
+	})
+	var stopSemUD model.UserData
+	_ = srv.DB.Read().Where("user_id = ? AND item_id = ?", uid, movStopSem.ID).First(&stopSemUD).Error
+	if stopSemUD.Played || stopSemUD.PositionTicks != 1800*1e7 {
+		t.Fatalf("Failed stop should preserve existing progress, got %+v", stopSemUD)
+	}
+	_ = doJSON(t, h, http.MethodPost, "/emby/Sessions/Playing/Stopped", tok, map[string]any{
+		"ItemId": movStopSem.ID,
+	})
+	_ = srv.DB.Read().Where("user_id = ? AND item_id = ?", uid, movStopSem.ID).First(&stopSemUD).Error
+	if !stopSemUD.Played || stopSemUD.PositionTicks != 0 {
+		t.Fatalf("Clean stop without PositionTicks should mark Played=true PositionTicks=0, got %+v", stopSemUD)
+	}
+
+	// Verify /Items/Resume contains ONLY epStrm2 (Next Up after completed epStrm1);
+	// epStrm1, movDurFallback, epDoneFinal, epLegacyFinal, and movStopSem must all be absent!
+	rec = doJSON(t, h, http.MethodGet, "/emby/Users/"+uid+"/Items/Resume?MediaTypes=Video&Limit=20", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("Resume status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resumeResp struct {
+		TotalRecordCount int              `json:"TotalRecordCount"`
+		Items            []map[string]any `json:"Items"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resumeResp)
+	if resumeResp.TotalRecordCount != 1 || len(resumeResp.Items) != 1 || resumeResp.Items[0]["Id"] != epStrm2.ID {
+		t.Fatalf("expected only next-up epStrm2 in Resume, got total=%d body=%s", resumeResp.TotalRecordCount, rec.Body.String())
 	}
 }

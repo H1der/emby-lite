@@ -3110,6 +3110,10 @@ func (h *Handler) PlaybackInfo(c *gin.Context) {
 		}
 	}
 
+	if isPlayback && h.mediainfo != nil {
+		h.mediainfo.EnsurePlaybackMediaInfo(item, "playback_info")
+	}
+
 	enhCfg := h.enhanceConfig()
 	resp := h.playback.BuildPlaybackInfoWithSource(c.Request, p, item, "")
 	sources, _ := resp["MediaSources"].([]map[string]any)
@@ -3217,7 +3221,47 @@ type playbackEventBody struct {
 	PositionTicks *flexInt64 `json:"PositionTicks"`
 	RunTimeTicks  *flexInt64 `json:"RunTimeTicks"`
 	IsPaused      bool       `json:"IsPaused"`
+	Failed        bool       `json:"Failed"`
 	EventName     string     `json:"EventName"`
+}
+
+func (h *Handler) resolvePlaybackRuntimeTicks(item *model.Item, body playbackEventBody) int64 {
+	if body.RunTimeTicks != nil && int64(*body.RunTimeTicks) > 0 {
+		rt := int64(*body.RunTimeTicks)
+		if item != nil && item.RuntimeTicks <= 0 {
+			item.RuntimeTicks = rt
+			_ = h.db.Gorm.Model(&model.Item{}).Where("id = ? AND runtime_ticks = 0", item.ID).Update("runtime_ticks", rt).Error
+		}
+		return rt
+	}
+	if item == nil {
+		return 0
+	}
+	if item.RuntimeTicks > 0 {
+		return item.RuntimeTicks
+	}
+	// Fallback to probed media_sources.duration_secs (matching playback.BuildMediaSourcesBatch)
+	// and backfill items.runtime_ticks so future completion checks have the duration immediately.
+	var durSecs float64
+	if msID := strings.TrimSpace(body.MediaSourceID); msID != "" {
+		var src model.MediaSource
+		if h.db.Read().Select("duration_secs").Where("id = ? AND item_id = ?", msID, item.ID).First(&src).Error == nil && src.DurationSecs > 0 {
+			durSecs = src.DurationSecs
+		}
+	}
+	if durSecs <= 0 {
+		var src model.MediaSource
+		if h.db.Read().Select("duration_secs").Where("item_id = ? AND duration_secs > 0", item.ID).Order("duration_secs DESC").First(&src).Error == nil && src.DurationSecs > 0 {
+			durSecs = src.DurationSecs
+		}
+	}
+	if durSecs > 0 {
+		rt := int64(durSecs * 1e7)
+		item.RuntimeTicks = rt
+		_ = h.db.Gorm.Model(&model.Item{}).Where("id = ? AND runtime_ticks = 0", item.ID).Update("runtime_ticks", rt).Error
+		return rt
+	}
+	return 0
 }
 
 func (h *Handler) ReportPlaying(c *gin.Context) {
@@ -3316,12 +3360,14 @@ func (h *Handler) handlePlaybackEvent(c *gin.Context, kind string) {
 		return loadedItem
 	}
 
-	if hasPos && pos > 0 {
-		var runtime int64
-		if body.RunTimeTicks != nil && int64(*body.RunTimeTicks) > 0 {
-			runtime = int64(*body.RunTimeTicks)
-		} else if item := getItem(); item != nil {
-			runtime = item.RuntimeTicks
+	if kind == "stop" && body.Failed {
+		// Align with Jellyfin SessionManager.OnPlaybackStopped: ignore failed playback so
+		// it neither marks the item completed nor overwrites existing resume progress.
+	} else if hasPos && pos > 0 {
+		item := getItem()
+		runtime := h.resolvePlaybackRuntimeTicks(item, body)
+		if runtime <= 0 && h.mediainfo != nil && item != nil {
+			h.mediainfo.EnsurePlaybackMediaInfo(item, "playback_"+kind)
 		}
 		decision := classifyPlaybackPosition(pos, runtime, h.resumeThresholds())
 		switch decision {
@@ -3355,6 +3401,16 @@ func (h *Handler) handlePlaybackEvent(c *gin.Context, kind string) {
 				shouldPersist = true
 			}
 		}
+	} else if kind == "stop" && body.PositionTicks == nil {
+		// Align with Jellyfin SessionManager.OnPlaybackStopped: when a client stops
+		// playback cleanly without reporting PositionTicks, assume playback completed.
+		playedToCompletion = true
+		ud.Played = true
+		ud.PositionTicks = 0
+		ud.PlayCount++
+		ud.LastPlayedAt = &now
+		ud.UpdatedAt = now
+		shouldPersist = true
 	} else if hasPos && pos == 0 && kind != "start" && !isNewRecord && ud.PositionTicks > 0 {
 		ud.PositionTicks = 0
 		ud.UpdatedAt = now

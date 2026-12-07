@@ -20,7 +20,10 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const nextEpisodePrefetchDelay = 5 * time.Second
+const (
+	nextEpisodePrefetchDelay = 5 * time.Second
+	playbackProbeCooldown    = 10 * time.Minute
+)
 
 // STRMResolveFunc resolves a STRM media source into an HTTP(S) direct target URL + UA.
 type STRMResolveFunc func(ctx context.Context, src *model.MediaSource) (targetURL, userAgent string, err error)
@@ -105,12 +108,13 @@ type Service struct {
 	onChaptersApplied func(item *model.Item, chapters []nativeprobe.ChapterInfo)
 
 	// Extraction worker queue
-	ctx           context.Context
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
-	queueMu       sync.Mutex
-	inFlight      map[string]struct{}
-	queue         []extractJob
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
+	queueMu          sync.Mutex
+	inFlight         map[string]struct{}
+	playbackProbedAt map[string]time.Time
+	queue            []extractJob
 	queueCond     *sync.Cond
 	runningCount  atomic.Int32
 	waitingCount  atomic.Int32
@@ -135,6 +139,7 @@ func NewService(db *database.DB, prober *nativeprobe.Prober, dataDir string) *Se
 		ctx:              ctx,
 		cancel:           cancel,
 		inFlight:         make(map[string]struct{}),
+		playbackProbedAt: make(map[string]time.Time),
 		prefetchSessions: make(map[string]context.CancelFunc),
 		prefetchDelay:    nextEpisodePrefetchDelay,
 		workerStopCh:     make(chan struct{}),
@@ -383,9 +388,63 @@ func (s *Service) OnItemDetailViewed(item *model.Item) {
 	s.EnqueueExtractItem(item.ID, "item_detail", false)
 }
 
-// OnPlaybackStarted schedules a 5-second debounced prefetch of the next episode's MediaInfo.
+// EnsurePlaybackMediaInfo mirrors Jellyfin's MediaSourceManager.GetPlaybackMediaSources
+// remote content probe for .strm / unprobed items without blocking direct-play startup:
+// if the playing Movie/Episode has duration already in media_sources it backfills items.runtime_ticks
+// immediately, otherwise it schedules a deduplicated, cooldown-guarded background probe so
+// runtime_ticks and streams are populated before playback finishes.
+func (s *Service) EnsurePlaybackMediaInfo(item *model.Item, source string) bool {
+	if s == nil || s.db == nil || item == nil || (item.Type != "Movie" && item.Type != "Episode") {
+		return false
+	}
+	var sources []model.MediaSource
+	if err := s.db.Read().Where("item_id = ?", item.ID).Find(&sources).Error; err != nil || len(sources) == 0 {
+		return false
+	}
+	missingStreams := false
+	var maxDurSecs float64
+	for _, src := range sources {
+		if !sourceHasVideoOrAudio(src.ProbeJSON) {
+			missingStreams = true
+		}
+		if src.DurationSecs > maxDurSecs {
+			maxDurSecs = src.DurationSecs
+		}
+	}
+	if item.RuntimeTicks <= 0 && maxDurSecs > 0 {
+		ticks := int64(maxDurSecs * 1e7)
+		item.RuntimeTicks = ticks
+		_ = s.db.Gorm.Model(&model.Item{}).Where("id = ? AND runtime_ticks = 0", item.ID).Update("runtime_ticks", ticks).Error
+	}
+	missingRuntime := item.RuntimeTicks <= 0
+	if !missingStreams && !missingRuntime {
+		return false
+	}
+
+	now := time.Now()
+	s.queueMu.Lock()
+	if last, ok := s.playbackProbedAt[item.ID]; ok && now.Sub(last) < playbackProbeCooldown {
+		s.queueMu.Unlock()
+		return false
+	}
+	s.playbackProbedAt[item.ID] = now
+	s.queueMu.Unlock()
+
+	if strings.TrimSpace(source) == "" {
+		source = "playback_start"
+	}
+	return s.EnqueueExtractItem(item.ID, source, false)
+}
+
+// OnPlaybackStarted ensures the currently playing item has MediaInfo/runtime probed (like
+// Jellyfin's playback-time remote probe for .strm) and schedules a 5-second debounced
+// prefetch of the next episode's MediaInfo.
 func (s *Service) OnPlaybackStarted(playSessionID string, item *model.Item) {
-	if item == nil || item.Type != "Episode" || item.SeriesID == "" {
+	if item == nil {
+		return
+	}
+	s.EnsurePlaybackMediaInfo(item, "playback_start")
+	if item.Type != "Episode" || item.SeriesID == "" {
 		return
 	}
 	if !s.GetConfig().EnableMediaInfoPrefetch {
@@ -473,6 +532,9 @@ func (s *Service) OnStrmPathChanged(strmPath string) {
 		return
 	}
 	slog.Info("strm content changed, scheduling mediainfo re-extract", "path", strmPath, "item_id", src.ItemID)
+	s.queueMu.Lock()
+	delete(s.playbackProbedAt, src.ItemID)
+	s.queueMu.Unlock()
 	s.EnqueueExtractItem(src.ItemID, "strm_changed", true)
 }
 
@@ -513,7 +575,12 @@ func (s *Service) ExtractItem(ctx context.Context, itemID string, force bool) (*
 					outcome.RestoredJSON++
 					outcome.JSONPaths = append(outcome.JSONPaths, jsonPath)
 					changed = true
-					continue
+					// Only skip live probe when duration is also known; if an old JSON had
+					// streams without duration and the item still lacks runtime_ticks, fall
+					// through to live probe so completion detection has real runtime.
+					if res.DurationSecs > 0 || item.RuntimeTicks > 0 {
+						continue
+					}
 				}
 			}
 		}

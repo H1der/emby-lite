@@ -36,7 +36,7 @@ const (
 	// person filtering, series total episode count, enforce library order, beautified source names).
 	// v14: GetItems supports ListItemIds filtering for BoxSet/Playlist membership and blocks
 	// unscoped Playlist,BoxSet queries.
-	dtoCacheVersion = "v14"
+	dtoCacheVersion = "v15"
 )
 
 type jsonFlightCall struct {
@@ -298,17 +298,18 @@ func (h *Handler) buildResumeDTOsWithOpts(r *http.Request, p *auth.Principal, vi
 		base = base.Where("items.type NOT IN ?", exc)
 	}
 	type resumeCandidate struct {
-		ID             string
-		Type           string
-		SeriesID       string
-		SeasonID       string
-		SeasonSeriesID string
-		PositionTicks  int64
-		RuntimeTicks   int64
+		ID                 string
+		Type               string
+		SeriesID           string
+		SeasonID           string
+		SeasonSeriesID     string
+		PositionTicks      int64
+		RuntimeTicks       int64
+		SourceDurationSecs float64
 	}
 	var candidates []resumeCandidate
 	_ = base.Session(&gorm.Session{}).
-		Select("items.id, items.type, items.series_id, items.season_id, COALESCE(season_parent.series_id, '') AS season_series_id, user_data.position_ticks, items.runtime_ticks").
+		Select("items.id, items.type, items.series_id, items.season_id, COALESCE(season_parent.series_id, '') AS season_series_id, user_data.position_ticks, items.runtime_ticks, COALESCE((SELECT MAX(ms.duration_secs) FROM media_sources ms WHERE ms.item_id = items.id AND ms.duration_secs > 0), 0) AS source_duration_secs").
 		Joins("LEFT JOIN items AS season_parent ON season_parent.id = items.season_id AND items.type = 'Episode' AND items.series_id = ''").
 		Order("COALESCE(user_data.last_played_at, user_data.updated_at) DESC, user_data.updated_at DESC, items.season_num DESC, items.episode_num DESC, items.id ASC").
 		Scan(&candidates).Error
@@ -320,7 +321,11 @@ func (h *Handler) buildResumeDTOsWithOpts(r *http.Request, p *auth.Principal, vi
 	seenSeries := make(map[string]bool, len(candidates))
 	winnerIDs := make([]string, 0, len(candidates))
 	for _, cand := range candidates {
-		if !isPositionResumable(cand.PositionTicks, cand.RuntimeTicks, thresholds) {
+		rt := cand.RuntimeTicks
+		if rt <= 0 && cand.SourceDurationSecs > 0 {
+			rt = int64(cand.SourceDurationSecs * 1e7)
+		}
+		if !isPositionResumable(cand.PositionTicks, rt, thresholds) {
 			continue
 		}
 		if cand.Type == "Episode" {

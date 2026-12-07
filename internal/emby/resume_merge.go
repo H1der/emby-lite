@@ -14,18 +14,29 @@ import (
 // Watching view needs both in-progress rows and fully played rows: a played
 // episode is the baseline from which the next unplayed episode is derived.
 type resumeMergeRow struct {
-	ID             string
-	Type           string
-	SeriesID       string
-	SeasonID       string
-	SeasonSeriesID string
-	SeasonNum      int
-	EpisodeNum     int
-	PositionTicks  int64
-	RuntimeTicks   int64
-	Played         bool
-	LastPlayedAt   *time.Time
-	UpdatedAt      time.Time
+	ID                 string
+	Type               string
+	SeriesID           string
+	SeasonID           string
+	SeasonSeriesID     string
+	SeasonNum          int
+	EpisodeNum         int
+	PositionTicks      int64
+	RuntimeTicks       int64
+	SourceDurationSecs float64
+	Played             bool
+	LastPlayedAt       *time.Time
+	UpdatedAt          time.Time
+}
+
+func (r resumeMergeRow) effectiveRuntimeTicks() int64 {
+	if r.RuntimeTicks > 0 {
+		return r.RuntimeTicks
+	}
+	if r.SourceDurationSecs > 0 {
+		return int64(r.SourceDurationSecs * 1e7)
+	}
+	return 0
 }
 
 func (r resumeMergeRow) activityTime() time.Time {
@@ -105,8 +116,10 @@ func (h *Handler) buildResumeDTOsMerged(r *http.Request, p *auth.Principal, visi
 	seriesOrder := make([]string, 0)
 	states := make(map[string]*resumeSeriesState)
 	selected := make([]resumeSelection, 0, len(rows))
+	playedIDs := make(map[string]bool)
 
 	for idx, row := range rows {
+		rt := row.effectiveRuntimeTicks()
 		if row.Type == "Episode" {
 			// Specials (season 0) are not surfaced in Continue Watching. They
 			// also must not become the baseline for next-up selection.
@@ -117,6 +130,24 @@ func (h *Handler) buildResumeDTOsMerged(r *http.Request, p *auth.Principal, visi
 			if key == "" {
 				continue
 			}
+			effectivelyPlayed := row.Played
+			if !effectivelyPlayed {
+				switch classifyPlaybackPosition(row.PositionTicks, rt, thresholds) {
+				case playbackDecisionCompleted:
+					effectivelyPlayed = true
+				case playbackDecisionResumable:
+					// Keep in-progress episode as active resume candidate.
+				default:
+					// Ignore below-threshold / short-clip noise so brief opens do not
+					// pollute Continue Watching or clobber a valid series cursor.
+					continue
+				}
+			}
+			if effectivelyPlayed {
+				playedIDs[row.ID] = true
+			}
+			row.Played = effectivelyPlayed
+			row.RuntimeTicks = rt
 			st := states[key]
 			if st == nil {
 				st = &resumeSeriesState{key: key, firstOrd: idx}
@@ -127,13 +158,13 @@ func (h *Handler) buildResumeDTOsMerged(r *http.Request, p *auth.Principal, visi
 				copyRow := row
 				st.latest = &copyRow
 			}
-			if row.Played && (st.playedMax == nil || isPlayedAfter(&row, st.playedMax)) {
+			if effectivelyPlayed && (st.playedMax == nil || isPlayedAfter(&row, st.playedMax)) {
 				copyRow := row
 				st.playedMax = &copyRow
 			}
 			continue
 		}
-		if !row.Played && row.PositionTicks > 0 && isPositionResumable(row.PositionTicks, row.RuntimeTicks, thresholds) {
+		if !row.Played && row.PositionTicks > 0 && isPositionResumable(row.PositionTicks, rt, thresholds) {
 			selected = append(selected, resumeSelection{ID: row.ID, At: row.activityTime(), Order: idx})
 		}
 	}
@@ -159,12 +190,6 @@ func (h *Handler) buildResumeDTOsMerged(r *http.Request, p *auth.Principal, visi
 	}
 
 	episodesBySeries := make(map[string][]model.Item)
-	playedIDs := make(map[string]bool)
-	for _, row := range rows {
-		if row.Type == "Episode" && row.Played {
-			playedIDs[row.ID] = true
-		}
-	}
 	if len(seriesIDs) > 0 || len(seasonIDs) > 0 {
 		var eps []model.Item
 		q := h.db.Read().Model(&model.Item{}).
@@ -199,9 +224,10 @@ func (h *Handler) buildResumeDTOsMerged(r *http.Request, p *auth.Principal, visi
 		pickAt := time.Time{}
 		pickOrd := st.firstOrd
 
-		// Emby keeps the most recently touched episode of a series while it is
-		// still unwatched, even when it is close to the end. Only a fully played
-		// latest episode advances to the next one.
+		// Keep the most recently touched episode of a series while it is still
+		// resumable (within MinResumePct..MaxResumePct); once played or past
+		// MaxResumePct, advance to the next unplayed episode (or drop the series
+		// from Continue Watching when no unplayed episode remains).
 		switch {
 		case st.latest != nil && !st.latest.Played && st.latest.PositionTicks > 0:
 			pickID = st.latest.ID
@@ -228,13 +254,6 @@ func (h *Handler) buildResumeDTOsMerged(r *http.Request, p *auth.Principal, visi
 					pickOrd = st.firstOrd
 					break
 				}
-			}
-			// If the series has no next episode, keep the latest item when it
-			// has a playback position (e.g. the final episode watched to the end).
-			if pickID == "" && st.latest != nil && st.latest.PositionTicks > 0 {
-				pickID = st.latest.ID
-				pickAt = st.latest.activityTime()
-				pickOrd = st.firstOrd
 			}
 		}
 		if pickID != "" {
@@ -287,7 +306,7 @@ func (h *Handler) buildResumeDTOsMerged(r *http.Request, p *auth.Principal, visi
 
 func (h *Handler) loadResumeMergeRows(p *auth.Principal, visibleIDs []string, opts resumeQueryOpts) ([]resumeMergeRow, error) {
 	q := h.db.Read().Table("items").
-		Select("items.id, items.type, items.series_id, items.season_id, COALESCE(season_parent.series_id, '') AS season_series_id, items.season_num, items.episode_num, user_data.position_ticks, items.runtime_ticks, user_data.played, user_data.last_played_at, user_data.updated_at").
+		Select("items.id, items.type, items.series_id, items.season_id, COALESCE(season_parent.series_id, '') AS season_series_id, items.season_num, items.episode_num, user_data.position_ticks, items.runtime_ticks, COALESCE((SELECT MAX(ms.duration_secs) FROM media_sources ms WHERE ms.item_id = items.id AND ms.duration_secs > 0), 0) AS source_duration_secs, user_data.played, user_data.last_played_at, user_data.updated_at").
 		Joins("JOIN user_data ON user_data.item_id = items.id").
 		Joins("LEFT JOIN items AS season_parent ON season_parent.id = items.season_id AND items.type = 'Episode' AND items.series_id = ''").
 		Where("items.soft_deleted_at IS NULL AND items.library_id IN ?", visibleIDs).

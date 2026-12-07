@@ -217,3 +217,77 @@ func TestExportRestoreAndNextEpisodePrefetch(t *testing.T) {
 		t.Fatalf("unexpected DiagnoseItem report: %+v err=%v", diag, err)
 	}
 }
+
+func TestEnsurePlaybackMediaInfoProbesCurrentSTRMAndBackfillsRuntime(t *testing.T) {
+	db := openTestDB(t)
+	dataDir := t.TempDir()
+	svc := NewService(db, nativeprobe.New(nativeprobe.Options{EnableFFprobeFallback: false}), dataDir)
+	defer svc.Close()
+
+	// Disable next-episode prefetch to confirm current-item playback probing still runs.
+	cfg := svc.GetConfig()
+	cfg.EnableMediaInfoPrefetch = false
+	if _, err := svc.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	now := time.Now().UTC()
+	lib := model.Library{ID: "lib-m", Name: "Movies", Kind: "movies", PathsJSON: "[]", CreatedAt: now, UpdatedAt: now}
+	db.Gorm.Create(&lib)
+
+	// 1. Unprobed 45-minute STRM movie (RuntimeTicks=0, empty ProbeJSON), backed by -mediainfo.json.
+	strmPath := filepath.Join(dataDir, "media", "TestMovie.strm")
+	mov := model.Item{ID: "mov-strm-1", LibraryID: lib.ID, Type: "Movie", Name: "TestMovie", RuntimeTicks: 0, ScanKey: "mov-strm-1", AddedAt: now}
+	src := model.MediaSource{ID: "src-mov-1", ItemID: mov.ID, SourceType: "strm", Path: strmPath, Container: "mkv"}
+	db.Gorm.Create(&mov)
+	db.Gorm.Create(&src)
+
+	doc := FromProbeResult(&src, &nativeprobe.Result{
+		Container:    "mkv",
+		DurationSecs: 2700, // 45 minutes
+		Bitrate:      5000000,
+		Streams: []nativeprobe.StreamInfo{
+			{Type: "Video", Codec: "hevc", Width: 1920, Height: 1080},
+		},
+	})
+	if _, _, err := WriteDocument(PathInput{MediaPath: strmPath, ItemType: "Movie"}, doc, svc.GetConfig().MediaInfoJsonRootFolder, dataDir); err != nil {
+		t.Fatalf("WriteDocument: %v", err)
+	}
+
+	svc.OnPlaybackStarted("sess-mov-1", &mov)
+
+	deadline := time.Now().Add(2 * time.Second)
+	var updated model.Item
+	for time.Now().Before(deadline) {
+		_ = db.Read().Where("id = ?", mov.ID).First(&updated).Error
+		if updated.RuntimeTicks == 2700*1e7 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if updated.RuntimeTicks != 2700*1e7 {
+		t.Fatalf("expected current STRM movie runtime_ticks=2700s, got %d", updated.RuntimeTicks)
+	}
+
+	// 2. Item with RuntimeTicks=0 whose MediaSource already has DurationSecs=2700 + valid streams:
+	//    EnsurePlaybackMediaInfo must synchronously backfill items.runtime_ticks without enqueueing.
+	mov2 := model.Item{ID: "mov-backfill", LibraryID: lib.ID, Type: "Movie", Name: "BackfillMovie", RuntimeTicks: 0, ScanKey: "mov-backfill", AddedAt: now}
+	src2 := model.MediaSource{
+		ID: "src-mov-2", ItemID: mov2.ID, SourceType: "strm", Path: filepath.Join(dataDir, "media", "Backfill.strm"),
+		DurationSecs: 2700, ProbeJSON: `[{"Type":"Video","Index":0,"Codec":"h264","Width":1920,"Height":1080}]`,
+	}
+	db.Gorm.Create(&mov2)
+	db.Gorm.Create(&src2)
+
+	if enqueued := svc.EnsurePlaybackMediaInfo(&mov2, "playback_info"); enqueued {
+		t.Fatalf("expected no remote probe enqueue when duration_secs and streams already exist")
+	}
+	if mov2.RuntimeTicks != 2700*1e7 {
+		t.Fatalf("expected in-memory RuntimeTicks backfilled to 2700s, got %d", mov2.RuntimeTicks)
+	}
+	var updated2 model.Item
+	_ = db.Read().Where("id = ?", mov2.ID).First(&updated2).Error
+	if updated2.RuntimeTicks != 2700*1e7 {
+		t.Fatalf("expected DB runtime_ticks backfilled to 2700s, got %d", updated2.RuntimeTicks)
+	}
+}
