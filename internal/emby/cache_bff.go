@@ -34,7 +34,9 @@ const (
 	// ranks by base name, and non-recursive library queries keep root folder semantics.
 	// v13: Phase 4 browsing/display enhancements (episode backdrop fallback, 16:9 aspect ratio,
 	// person filtering, series total episode count, enforce library order, beautified source names).
-	dtoCacheVersion = "v13"
+	// v14: GetItems supports ListItemIds filtering for BoxSet/Playlist membership and blocks
+	// unscoped Playlist,BoxSet queries.
+	dtoCacheVersion = "v14"
 )
 
 type jsonFlightCall struct {

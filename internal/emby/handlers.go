@@ -600,16 +600,32 @@ func (h *Handler) RootItem(c *gin.Context) {
 
 // --- Items Browsing, Search, Detail ---
 
-// isUnscopedBoxSetList reports whether the request is a bare global box set list —
-// IncludeItemTypes=BoxSet without a parent, search term or explicit ids. Emby clients
-// send it to render an item's 合集 rail, but without a parent scope the only honest
-// answer is the item's own collections (BaseItemDto.Collections), not a global list.
-// The 合集 library itself keeps working because it is requested with ParentId set.
-func isUnscopedBoxSetList(includeTypes []string, parentID, searchTerm, idsParam string) bool {
-	if len(includeTypes) != 1 || !strings.EqualFold(includeTypes[0], "BoxSet") {
+// isUnscopedBoxSetList reports whether the request is a bare global collection/playlist
+// listing — IncludeItemTypes containing only BoxSet/Playlist (at least one BoxSet)
+// without a parent, search term, explicit ids, or ListItemIds. Emby clients sometimes
+// send it to render an item's 合集 rail without a parent or ListItemIds scope; returning
+// all global box sets would make every detail page show the same unrelated 20 collections.
+// The 合集 library itself keeps working via ParentId, and per-item membership queries
+// work via ListItemIds.
+func isUnscopedBoxSetList(includeTypes []string, parentID, searchTerm, idsParam, listItemIDsParam string) bool {
+	if len(includeTypes) == 0 {
 		return false
 	}
-	if strings.TrimSpace(searchTerm) != "" || strings.TrimSpace(idsParam) != "" {
+	hasBoxSet := false
+	for _, t := range includeTypes {
+		switch {
+		case strings.EqualFold(t, "BoxSet"):
+			hasBoxSet = true
+		case strings.EqualFold(t, "Playlist"):
+			// Emby clients (e.g. Yamby) commonly query IncludeItemTypes=Playlist,BoxSet.
+		default:
+			return false
+		}
+	}
+	if !hasBoxSet {
+		return false
+	}
+	if strings.TrimSpace(searchTerm) != "" || strings.TrimSpace(idsParam) != "" || strings.TrimSpace(listItemIDsParam) != "" {
 		return false
 	}
 	return parentID == "" || parentID == "root"
@@ -643,6 +659,8 @@ func (h *Handler) GetItems(c *gin.Context) {
 	}
 	recursive := strings.EqualFold(queryCI(c, "Recursive"), "true")
 	idsParam := queryAllCI(c, "Ids")
+	listItemIDsRaw := queryAllCI(c, "ListItemIds")
+	listItemIDs := splitCSV(listItemIDsRaw)
 	excludeIDs := splitCSV(queryAllCI(c, "ExcludeItemIds"))
 	searchTerm := strings.TrimSpace(queryCI(c, "SearchTerm"))
 	nameStartsWith := strings.TrimSpace(queryCI(c, "NameStartsWith"))
@@ -715,11 +733,12 @@ func (h *Handler) GetItems(c *gin.Context) {
 	}
 
 	// Guard: some Emby clients render an item detail page's 合集 rail by asking for a
-	// GLOBAL box set list (ParentId omitted, IncludeItemTypes=BoxSet, Limit=20). Emby
-	// answers that with the item's own collections via BaseItemDto.Collections; a plain
-	// global list makes every detail page show the same unrelated 20 collections.
+	// GLOBAL box set list (ParentId omitted, IncludeItemTypes=BoxSet or Playlist,BoxSet,
+	// Limit=20) without ListItemIds. Emby answers that with the item's own collections
+	// via BaseItemDto.Collections or ListItemIds; a plain global list makes every detail
+	// page show the same unrelated 20 collections.
 	// The 合集 library itself is still browsable through ParentId=<boxsets library>.
-	if isUnscopedBoxSetList(includeTypes, parentID, searchTerm, idsParam) {
+	if isUnscopedBoxSetList(includeTypes, parentID, searchTerm, idsParam, listItemIDsRaw) {
 		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0, "HasMore": false})
 		return
 	}
@@ -747,7 +766,7 @@ func (h *Handler) GetItems(c *gin.Context) {
 		includeTypesRaw,
 		sortByRaw,
 		sortOrderRaw,
-		filtersRaw+genresRaw+genreIDsRaw+tagsRaw+tagIDsRaw+studiosRaw+studioIDsRaw+yearsRaw,
+		filtersRaw+genresRaw+genreIDsRaw+tagsRaw+tagIDsRaw+studiosRaw+studioIDsRaw+yearsRaw+listItemIDsRaw,
 	)
 	if cursorTok := strings.TrimSpace(queryCI(c, "Cursor")); cursorTok != "" {
 		cp, err := verifyCursor(h.auth.ImageSecret(), cursorTok, scopeHash)
@@ -790,6 +809,21 @@ func (h *Handler) GetItems(c *gin.Context) {
 
 	if idsParam != "" {
 		q = q.Where("items.id IN ?", splitCSV(idsParam))
+	}
+	// Emby ListItemIds filters container items (BoxSet/Playlist) that contain at least
+	// one of the supplied member item IDs (e.g. Yamby movie detail page queries
+	// IncludeItemTypes=Playlist,BoxSet&ListItemIds=<movieId>&Limit=20).
+	if len(listItemIDs) > 0 {
+		var matchedBoxSetIDs []string
+		_ = h.db.Read().Model(&model.BoxSetItem{}).
+			Where("item_id IN ?", listItemIDs).
+			Distinct("box_set_id").
+			Pluck("box_set_id", &matchedBoxSetIDs).Error
+		if len(matchedBoxSetIDs) == 0 {
+			c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": startIndex, "HasMore": false})
+			return
+		}
+		q = q.Where("items.id IN ?", matchedBoxSetIDs)
 	}
 	if len(excludeIDs) > 0 {
 		q = q.Where("items.id NOT IN ?", excludeIDs)

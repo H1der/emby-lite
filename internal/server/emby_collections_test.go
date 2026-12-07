@@ -79,16 +79,23 @@ func TestEmbyCollectionsRail(t *testing.T) {
 		Name: "碟中谍（系列）", SortName: "dietangdiexilie", IsFolder: true,
 		ScanKey: "col:bs1", RandomKey: "r3", AddedAt: now, CreatedAt: now, UpdatedAt: now,
 	}
-	for _, it := range []*model.Item{&member, &loose, &boxSet} {
+	otherBoxSet := model.Item{
+		ID: "col-bs-2", LibraryID: bsLib.ID, ParentID: bsLib.ID, Type: "BoxSet",
+		Name: "007（系列）", SortName: "007xilie", IsFolder: true,
+		ScanKey: "col:bs2", RandomKey: "r4", AddedAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+	for _, it := range []*model.Item{&member, &loose, &boxSet, &otherBoxSet} {
 		if err := srv.DB.Gorm.Create(it).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := srv.DB.Gorm.Create(&model.BoxSet{
-		ID: boxSet.ID, LibraryID: bsLib.ID, Name: boxSet.Name, SortName: boxSet.SortName,
-		CreatedAt: now, UpdatedAt: now,
-	}).Error; err != nil {
-		t.Fatal(err)
+	for _, bs := range []*model.Item{&boxSet, &otherBoxSet} {
+		if err := srv.DB.Gorm.Create(&model.BoxSet{
+			ID: bs.ID, LibraryID: bsLib.ID, Name: bs.Name, SortName: bs.SortName,
+			CreatedAt: now, UpdatedAt: now,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := srv.DB.Gorm.Create(&model.BoxSetItem{
 		BoxSetID: boxSet.ID, ItemID: member.ID, SortIdx: 0,
@@ -96,11 +103,13 @@ func TestEmbyCollectionsRail(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. An unscoped BoxSet listing (what clients ask for on a detail page) must be empty.
+	// 1. An unscoped BoxSet/Playlist listing (without ListItemIds or ParentId) must be empty.
 	for _, path := range []string{
 		"/emby/Users/" + uid + "/Items?Recursive=true&IncludeItemTypes=BoxSet&Limit=20",
 		"/emby/Items?Recursive=true&IncludeItemTypes=BoxSet&Limit=20",
 		"/emby/Users/" + uid + "/Items?ParentId=root&IncludeItemTypes=BoxSet&Limit=20",
+		"/emby/Users/" + uid + "/Items?Recursive=true&IncludeItemTypes=Playlist,BoxSet&Limit=20",
+		"/emby/Users/" + uid + "/Items?Recursive=true&IncludeItemTypes=BoxSet,Playlist&Limit=20",
 	} {
 		rec = doJSON(t, h, http.MethodGet, path, tok, nil)
 		if rec.Code != http.StatusOK {
@@ -130,7 +139,7 @@ func TestEmbyCollectionsRail(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("parse boxset listing: %v", err)
 	}
-	if len(listResp.Items) != 1 || listResp.Items[0]["Name"] != "碟中谍（系列）" {
+	if len(listResp.Items) != 2 || listResp.Items[0]["Name"] != "007（系列）" || listResp.Items[1]["Name"] != "碟中谍（系列）" {
 		t.Fatalf("boxset library listing mismatch: %s", rec.Body.String())
 	}
 
@@ -173,5 +182,49 @@ func TestEmbyCollectionsRail(t *testing.T) {
 	}
 	if len(emptyCollections) != 0 {
 		t.Fatalf("Collections = %#v, want empty", emptyCollections)
+	}
+
+	// 4. Yamby movie detail page queries ListItemIds=<itemId> with IncludeItemTypes=Playlist,BoxSet.
+	// A non-member movie must get 0 items (never leak unrelated collections), even with ParentId set.
+	for _, path := range []string{
+		"/emby/Users/" + uid + "/Items?Limit=20&IncludeItemTypes=Playlist,BoxSet&ListItemIds=" + loose.ID + "&SortBy=SortName&Recursive=true",
+		"/emby/Users/" + uid + "/Items?Limit=20&IncludeItemTypes=BoxSet&ListItemIds=" + loose.ID + "&Recursive=true",
+		"/emby/Users/" + uid + "/Items?ParentId=" + bsLib.ID + "&Limit=20&IncludeItemTypes=BoxSet&ListItemIds=" + loose.ID + "&Recursive=true",
+	} {
+		rec = doJSON(t, h, http.MethodGet, path, tok, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Items            []any `json:"Items"`
+			TotalRecordCount int   `json:"TotalRecordCount"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("%s invalid json: %v body=%s", path, err, rec.Body.String())
+		}
+		if len(resp.Items) != 0 || resp.TotalRecordCount != 0 {
+			t.Fatalf("%s leaked collections for non-member: items=%d total=%d body=%s", path, len(resp.Items), resp.TotalRecordCount, rec.Body.String())
+		}
+	}
+
+	// 5. A member movie queried via ListItemIds must return ONLY the box sets that contain it.
+	for _, path := range []string{
+		"/emby/Users/" + uid + "/Items?Limit=20&IncludeItemTypes=Playlist,BoxSet&ListItemIds=" + member.ID + "&SortBy=SortName&Recursive=true",
+		"/emby/Users/" + uid + "/Items?Limit=20&IncludeItemTypes=BoxSet&ListItemIds=" + member.ID + "&Recursive=true",
+	} {
+		rec = doJSON(t, h, http.MethodGet, path, tok, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Items            []map[string]any `json:"Items"`
+			TotalRecordCount int              `json:"TotalRecordCount"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("%s invalid json: %v body=%s", path, err, rec.Body.String())
+		}
+		if len(resp.Items) != 1 || resp.TotalRecordCount != 1 || resp.Items[0]["Id"] != boxSet.ID || resp.Items[0]["Name"] != "碟中谍（系列）" {
+			t.Fatalf("%s unexpected member boxsets: %s", path, rec.Body.String())
+		}
 	}
 }
