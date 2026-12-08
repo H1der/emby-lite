@@ -1,11 +1,16 @@
 <template>
   <div class="relative w-full h-full">
-    <div ref="containerRef" class="art-host w-full h-full overflow-hidden rounded-xl" style="background: #000" />
+    <div
+      ref="containerRef"
+      class="art-host w-full h-full overflow-hidden rounded-xl"
+      :class="{ 'is-init-loading': videoLoading && !playbackError }"
+      style="background: #000"
+    />
 
     <!-- Loading Overlay (aligned with LunaTV player loading mask) -->
     <div
       v-if="videoLoading && !playbackError"
-      class="absolute inset-0 flex flex-col items-center justify-center rounded-xl z-20 pointer-events-none transition-opacity duration-200"
+      class="absolute inset-0 flex flex-col items-center justify-center rounded-xl z-[70] pointer-events-none transition-opacity duration-200"
       style="background: rgba(0, 0, 0, 0.72)"
     >
       <div
@@ -67,6 +72,8 @@ const VOLUME_STORAGE_KEY = 'emby_lite_player_volume'
 const RATE_STORAGE_KEY = 'emby_lite_player_rate'
 const AUTO_SKIP_STORAGE_KEY = 'emby_lite_auto_skip_intro'
 const DANMAKU_PREFS_STORAGE_KEY = 'emby_lite_danmaku_prefs'
+const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3] as const
+const PLAYBACK_RATES_DESC = [...PLAYBACK_RATES].reverse()
 
 interface DanmakuPrefs {
   visible: boolean
@@ -242,6 +249,29 @@ function formatOffsetLabel(secs: number): string {
   if (Math.abs(secs) < 0.01) return '0s'
   const sign = secs > 0 ? '+' : ''
   return `${sign}${Number(secs.toFixed(1))}s`
+}
+
+function formatRateLabel(rate: number): string {
+  return Math.abs(rate - 1) < 0.01 ? '倍速' : `${rate}x`
+}
+
+function syncPlaybackRateControl(instance: Artplayer | null, rate: number) {
+  if (!instance) return
+  const ctrl = instance.controls['emby-playback-rate']
+  if (!ctrl) return
+  const valEl = ctrl.querySelector('.art-selector-value')
+  if (valEl) {
+    valEl.textContent = formatRateLabel(rate)
+  }
+  const items = ctrl.querySelectorAll('.art-selector-item')
+  items.forEach((el, idx) => {
+    const r = PLAYBACK_RATES_DESC[idx]
+    if (typeof r === 'number' && Math.abs(r - rate) < 0.01) {
+      el.classList.add('art-current')
+    } else {
+      el.classList.remove('art-current')
+    }
+  })
 }
 
 function buildDanmakuOption(): DanmukuOption {
@@ -575,6 +605,26 @@ function buildControls() {
     })
   }
 
+  controls.push({
+    name: 'emby-playback-rate',
+    position: 'right',
+    index: 15,
+    html: formatRateLabel(lastPlaybackRate.value),
+    tooltip: '播放速度',
+    selector: PLAYBACK_RATES_DESC.map((rate) => ({
+      html: rate === 1 ? '1.0x (正常)' : `${rate}x`,
+      value: rate,
+      default: Math.abs(rate - lastPlaybackRate.value) < 0.01,
+    })),
+    onSelect(item: any) {
+      const nextRate = Number(item?.value || 1)
+      if (art) {
+        art.playbackRate = nextRate
+      }
+      return formatRateLabel(nextRate)
+    },
+  })
+
   if (props.showVersionInControl && props.versions && props.versions.length > 1) {
     const active = props.versions.find((v) => v.id === props.activeVersionId) || props.versions[0]
     controls.push({
@@ -612,7 +662,7 @@ function initPlayer() {
   danmakuOffsetSecs.value = 0
   danmakuPluginAttached = Boolean(props.danmakuEnabled)
 
-  Artplayer.PLAYBACK_RATE = [0.5, 0.75, 1, 1.25, 1.5, 2, 3]
+  Artplayer.PLAYBACK_RATE = [...PLAYBACK_RATES]
   Artplayer.USE_RAF = false
   Artplayer.FULLSCREEN_WEB_IN_BODY = true
 
@@ -731,6 +781,11 @@ function initPlayer() {
 
   art = instance
   ensureRemotePlayback(instance.video)
+  try {
+    if (instance.contextmenu.playbackRate) {
+      instance.contextmenu.remove('playbackRate')
+    }
+  } catch {}
   if (props.danmakuEnabled) {
     bindDanmakuPersistence(instance)
   }
@@ -760,6 +815,7 @@ function initPlayer() {
 
   instance.on('video:ratechange', () => {
     lastPlaybackRate.value = instance.playbackRate
+    syncPlaybackRateControl(instance, instance.playbackRate)
     try {
       localStorage.setItem(RATE_STORAGE_KEY, String(instance.playbackRate))
     } catch {}
@@ -1046,5 +1102,9 @@ onBeforeUnmount(() => {
   width: 100% !important;
   height: 100% !important;
   border-radius: 0.75rem;
+}
+
+.art-host.is-init-loading :deep(.art-loading) {
+  display: none !important;
 }
 </style>

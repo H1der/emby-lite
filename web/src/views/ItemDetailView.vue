@@ -167,7 +167,7 @@
                 @click="router.push({ name: 'play', params: { id: item.Id }, query: activeSourceId ? { source: activeSourceId } : undefined })"
               >
                 <IconPlay class="w-4 h-4" fill="currentColor" aria-hidden="true" />
-                <span>{{ item.UserData?.PlaybackPositionTicks > 0 ? '继续播放' : '网页直出播放' }}</span>
+                <span>{{ item.UserData?.PlaybackPositionTicks > 0 ? '继续播放' : '播放' }}</span>
               </button>
 
               <template v-if="externalPlay">
