@@ -188,6 +188,7 @@ const lastPlaybackRate = ref(readStoredNumber(RATE_STORAGE_KEY, 1, 0.5, 3))
 const autoSkipEnabled = ref(readAutoSkip())
 const danmakuOffsetSecs = ref(0)
 let danmakuPluginAttached = false
+let danmakuLoadChain: Promise<void> = Promise.resolve()
 
 function readDanmakuPrefs(): DanmakuPrefs {
   try {
@@ -277,7 +278,7 @@ function syncPlaybackRateControl(instance: Artplayer | null, rate: number) {
 function buildDanmakuOption(): DanmukuOption {
   const prefs = readDanmakuPrefs()
   return {
-    danmuku: buildShiftedDanmuku(props.danmakuComments, danmakuOffsetSecs.value),
+    danmuku: [],
     emitter: false,
     visible: prefs.visible,
     opacity: prefs.opacity,
@@ -355,8 +356,8 @@ function bindDanmakuPersistence(instance: Artplayer) {
   })
 }
 
-async function ensureDanmakuPlugin() {
-  if (!art || !props.danmakuEnabled) return
+async function ensureDanmakuPlugin(): Promise<boolean> {
+  if (!art || !props.danmakuEnabled) return false
   if (!danmakuPluginAttached && !getDanmakuPlugin(art)) {
     danmakuPluginAttached = true
     try {
@@ -367,23 +368,33 @@ async function ensureDanmakuPlugin() {
           art.setting.add(s)
         }
       }
+      return true
     } catch {
       danmakuPluginAttached = false
     }
   }
+  return false
 }
 
 function reloadDanmakuData() {
-  const plugin = getDanmakuPlugin(art)
+  const currentArt = art
+  const plugin = getDanmakuPlugin(currentArt)
   if (!plugin) return
-  try {
-    const shifted = buildShiftedDanmuku(props.danmakuComments, danmakuOffsetSecs.value)
-    plugin.config({
-      ...plugin.option,
-      danmuku: shifted,
+  const shifted = buildShiftedDanmuku(props.danmakuComments, danmakuOffsetSecs.value)
+  // Serialize plugin.load() calls so overlapping async emit loops never duplicate danmaku.
+  danmakuLoadChain = danmakuLoadChain
+    .catch(() => {})
+    .then(async () => {
+      if (art !== currentArt) return
+      const activePlugin = getDanmakuPlugin(art)
+      if (!activePlugin) return
+      activePlugin.config({
+        ...activePlugin.option,
+        danmuku: shifted,
+      })
+      await activePlugin.load()
     })
-    plugin.load()
-  } catch {}
+    .catch(() => {})
 }
 
 function syncDanmakuStatusSetting() {
@@ -788,6 +799,9 @@ function initPlayer() {
   } catch {}
   if (props.danmakuEnabled) {
     bindDanmakuPersistence(instance)
+    if (props.danmakuComments && props.danmakuComments.length > 0) {
+      reloadDanmakuData()
+    }
   }
 
   instance.on('ready', () => {

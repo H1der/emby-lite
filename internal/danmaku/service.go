@@ -608,8 +608,14 @@ func (s *Service) FetchComments(ctx context.Context, episodeID int64, refresh bo
 	}
 
 	parsed := make([]Comment, 0, len(resp.Comments))
+	seen := make(map[string]struct{}, len(resp.Comments))
 	for _, raw := range resp.Comments {
 		if c, ok := ParseDandanComment(raw.P, raw.M); ok {
+			key := fmt.Sprintf("%d|%d|%s", int(c.Time*10), c.Mode, c.Text)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
 			parsed = append(parsed, c)
 		}
 	}

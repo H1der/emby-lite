@@ -78,8 +78,8 @@
         class="rounded-xl overflow-hidden relative w-full"
         :class="
           hasSidebar && !sidebarCollapsed
-            ? 'lg:col-span-3 aspect-video lg:aspect-auto lg:h-[520px] xl:h-[640px] 2xl:h-[740px]'
-            : 'aspect-video mx-auto max-h-[calc(100svh-12rem)] md:max-h-[calc(100svh-8.5rem)]'
+            ? 'lg:col-span-3 aspect-video lg:aspect-auto lg:h-[min(calc(100svh-10.5rem),720px)] lg:min-h-[380px]'
+            : 'aspect-video mx-auto max-h-[calc(100svh-12rem)] md:max-h-[calc(100svh-10.5rem)]'
         "
         style="background: #000"
       >
@@ -179,7 +179,7 @@
       <!-- Collapsible Episode / Version Sidebar -->
       <div
         v-if="hasSidebar && !sidebarCollapsed"
-        class="h-[340px] lg:h-[520px] xl:h-[640px] 2xl:h-[740px] lg:col-span-1"
+        class="h-[340px] lg:h-[min(calc(100svh-10.5rem),720px)] lg:min-h-[380px] lg:col-span-1"
       >
         <PlayEpisodeSidebar
           :seasons="seasons"

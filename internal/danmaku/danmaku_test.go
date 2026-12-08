@@ -111,6 +111,7 @@ func TestServiceAutoMatchCacheSignatureAndBindings(t *testing.T) {
 				"comments": []map[string]any{
 					{"p": "20.0,1,16777215,1", "m": "第二条"},
 					{"p": "5.5,5,16711680,2", "m": "第一条"},
+					{"p": "5.5,5,16711680,99", "m": "第一条"},
 				},
 			})
 		case "/api/v2/comment/20002":
