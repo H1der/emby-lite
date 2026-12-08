@@ -97,6 +97,7 @@ type Library struct {
 	ShowInMyMedia     bool       `gorm:"default:true;not null" json:"show_in_my_media"`
 	ShowInResume      bool       `gorm:"default:true;not null" json:"show_in_resume"`
 	ShowInNextUp      bool       `gorm:"default:true;not null" json:"show_in_next_up"`
+	ShowInSidebar     bool       `gorm:"default:true;not null" json:"show_in_sidebar"`
 	ShowInLatest      bool       `gorm:"default:true;not null" json:"show_in_latest"`
 	AutoMergeVersions bool       `gorm:"default:true;not null" json:"auto_merge_versions"`
 	AutoGroupSeries   bool       `gorm:"default:true;not null" json:"auto_group_series"`

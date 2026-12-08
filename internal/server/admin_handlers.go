@@ -138,7 +138,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.37",
+		"version":     "0.3.39",
 	})
 }
 
@@ -311,6 +311,7 @@ type libraryPayload struct {
 	ShowInMyMedia         *bool    `json:"show_in_my_media"`
 	ShowInResume          *bool    `json:"show_in_resume"`
 	ShowInNextUp          *bool    `json:"show_in_next_up"`
+	ShowInSidebar         *bool    `json:"show_in_sidebar"`
 	ShowInLatest          *bool    `json:"show_in_latest"`
 	AutoMergeVersions     *bool    `json:"auto_merge_versions"`
 	AutoGroupSeries       *bool    `json:"auto_group_series"`
@@ -339,6 +340,7 @@ func (a *AdminHandler) ListLibraries(c *gin.Context) {
 			"show_in_my_media":        l.ShowInMyMedia,
 			"show_in_resume":          l.ShowInResume,
 			"show_in_next_up":         l.ShowInNextUp,
+			"show_in_sidebar":         l.ShowInSidebar,
 			"show_in_latest":          l.ShowInLatest,
 			"auto_merge_versions":     l.AutoMergeVersions,
 			"auto_group_series":       l.AutoGroupSeries,
@@ -400,6 +402,10 @@ func (a *AdminHandler) CreateLibrary(c *gin.Context) {
 	if body.ShowInNextUp != nil {
 		showNextUp = *body.ShowInNextUp
 	}
+	showSidebar := true
+	if body.ShowInSidebar != nil {
+		showSidebar = *body.ShowInSidebar
+	}
 	showLatest := true
 	if body.ShowInLatest != nil {
 		showLatest = *body.ShowInLatest
@@ -430,6 +436,7 @@ func (a *AdminHandler) CreateLibrary(c *gin.Context) {
 		ShowInMyMedia:         showMyMedia,
 		ShowInResume:          showResume,
 		ShowInNextUp:          showNextUp,
+		ShowInSidebar:         showSidebar,
 		ShowInLatest:          showLatest,
 		AutoMergeVersions:     autoMerge,
 		AutoGroupSeries:       autoGroup,
@@ -443,12 +450,13 @@ func (a *AdminHandler) CreateLibrary(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if !autoMerge || !autoGroup || !showMyMedia || !showResume || !showNextUp || !showLatest || !enableRealtime {
+	if !autoMerge || !autoGroup || !showMyMedia || !showResume || !showNextUp || !showSidebar || !showLatest || !enableRealtime {
 		lib.AutoMergeVersions = autoMerge
 		lib.AutoGroupSeries = autoGroup
 		lib.ShowInMyMedia = showMyMedia
 		lib.ShowInResume = showResume
 		lib.ShowInNextUp = showNextUp
+		lib.ShowInSidebar = showSidebar
 		lib.ShowInLatest = showLatest
 		lib.EnableRealtimeMonitor = enableRealtime
 		_ = a.db.Gorm.Model(&model.Library{}).Where("id = ?", lib.ID).Updates(map[string]any{
@@ -457,6 +465,7 @@ func (a *AdminHandler) CreateLibrary(c *gin.Context) {
 			"show_in_my_media":        showMyMedia,
 			"show_in_resume":          showResume,
 			"show_in_next_up":         showNextUp,
+			"show_in_sidebar":         showSidebar,
 			"show_in_latest":          showLatest,
 			"enable_realtime_monitor": enableRealtime,
 		}).Error
@@ -477,6 +486,7 @@ func (a *AdminHandler) CreateLibrary(c *gin.Context) {
 		"show_in_my_media":        lib.ShowInMyMedia,
 		"show_in_resume":          lib.ShowInResume,
 		"show_in_next_up":         lib.ShowInNextUp,
+		"show_in_sidebar":         lib.ShowInSidebar,
 		"show_in_latest":          lib.ShowInLatest,
 		"auto_merge_versions":     lib.AutoMergeVersions,
 		"auto_group_series":       lib.AutoGroupSeries,
@@ -523,6 +533,9 @@ func (a *AdminHandler) UpdateLibrary(c *gin.Context) {
 	if body.ShowInNextUp != nil {
 		lib.ShowInNextUp = *body.ShowInNextUp
 	}
+	if body.ShowInSidebar != nil {
+		lib.ShowInSidebar = *body.ShowInSidebar
+	}
 	if body.ShowInLatest != nil {
 		lib.ShowInLatest = *body.ShowInLatest
 	}
@@ -566,6 +579,7 @@ func (a *AdminHandler) UpdateLibrary(c *gin.Context) {
 		"show_in_my_media":        lib.ShowInMyMedia,
 		"show_in_resume":          lib.ShowInResume,
 		"show_in_next_up":         lib.ShowInNextUp,
+		"show_in_sidebar":         lib.ShowInSidebar,
 		"show_in_latest":          lib.ShowInLatest,
 		"auto_merge_versions":     lib.AutoMergeVersions,
 		"auto_group_series":       lib.AutoGroupSeries,

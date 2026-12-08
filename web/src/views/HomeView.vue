@@ -94,9 +94,6 @@
                 </template>
                 {{ currentHero.Type === 'Movie' ? '立即播放' : '查看剧集' }}
               </n-button>
-              <n-button size="large" ghost @click="router.push({ name: 'item', params: { id: currentHero.Id } })">
-                详情信息
-              </n-button>
             </div>
           </div>
 

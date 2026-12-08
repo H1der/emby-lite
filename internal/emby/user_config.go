@@ -16,7 +16,8 @@ import (
 const userConfigSettingKey = "user_configuration"
 
 // UserConfiguration mirrors Emby's UserConfiguration schema plus per-section
-// library exclusion lists (ResumeExcludes, NextUpExcludes) persisted per user.
+// library exclusion lists (ResumeExcludes, NextUpExcludes, SidebarExcludes)
+// persisted per user.
 type UserConfiguration struct {
 	PlayDefaultAudioTrack      bool     `json:"PlayDefaultAudioTrack"`
 	DisplayCollectionsView     bool     `json:"DisplayCollectionsView"`
@@ -28,6 +29,7 @@ type UserConfiguration struct {
 	MyMediaExcludes            []string `json:"MyMediaExcludes"`
 	ResumeExcludes             []string `json:"ResumeExcludes"`
 	NextUpExcludes             []string `json:"NextUpExcludes"`
+	SidebarExcludes            []string `json:"SidebarExcludes"`
 	HidePlayedInLatest         bool     `json:"HidePlayedInLatest"`
 	HidePlayedInMoreLikeThis   bool     `json:"HidePlayedInMoreLikeThis"`
 	HidePlayedInSuggestions    bool     `json:"HidePlayedInSuggestions"`
@@ -52,6 +54,7 @@ func defaultUserConfig() UserConfiguration {
 		MyMediaExcludes:            []string{},
 		ResumeExcludes:             []string{},
 		NextUpExcludes:             []string{},
+		SidebarExcludes:            []string{},
 		HidePlayedInLatest:         false,
 		HidePlayedInMoreLikeThis:   false,
 		HidePlayedInSuggestions:    false,
@@ -94,6 +97,7 @@ func (c *UserConfiguration) normalize() {
 	c.MyMediaExcludes = cleanIDList(c.MyMediaExcludes)
 	c.ResumeExcludes = cleanIDList(c.ResumeExcludes)
 	c.NextUpExcludes = cleanIDList(c.NextUpExcludes)
+	c.SidebarExcludes = cleanIDList(c.SidebarExcludes)
 }
 
 func (h *Handler) loadUserConfig(userID string) UserConfiguration {
@@ -180,8 +184,8 @@ func (h *Handler) effectiveUserConfigMap(userID string) map[string]any {
 	orderedViews := h.effectiveOrderedViews(userID, cfg)
 
 	var libs []model.Library
-	_ = h.db.Read().Select("id, show_in_my_media, show_in_resume, show_in_next_up, show_in_latest").Find(&libs).Error
-	var globalMyMediaExc, globalLatestExc, globalResumeExc, globalNextUpExc []string
+	_ = h.db.Read().Select("id, show_in_my_media, show_in_resume, show_in_next_up, show_in_sidebar, show_in_latest").Find(&libs).Error
+	var globalMyMediaExc, globalLatestExc, globalResumeExc, globalNextUpExc, globalSidebarExc []string
 	for _, l := range libs {
 		if !l.ShowInMyMedia {
 			globalMyMediaExc = append(globalMyMediaExc, l.ID)
@@ -194,6 +198,9 @@ func (h *Handler) effectiveUserConfigMap(userID string) map[string]any {
 		}
 		if !l.ShowInNextUp {
 			globalNextUpExc = append(globalNextUpExc, l.ID)
+		}
+		if !l.ShowInSidebar {
+			globalSidebarExc = append(globalSidebarExc, l.ID)
 		}
 	}
 
@@ -208,6 +215,7 @@ func (h *Handler) effectiveUserConfigMap(userID string) map[string]any {
 		"MyMediaExcludes":            unionIDLists(cfg.MyMediaExcludes, globalMyMediaExc),
 		"ResumeExcludes":             unionIDLists(cfg.ResumeExcludes, globalResumeExc),
 		"NextUpExcludes":             unionIDLists(cfg.NextUpExcludes, globalNextUpExc),
+		"SidebarExcludes":            unionIDLists(cfg.SidebarExcludes, globalSidebarExc),
 		"HidePlayedInLatest":         cfg.HidePlayedInLatest,
 		"HidePlayedInMoreLikeThis":   cfg.HidePlayedInMoreLikeThis,
 		"HidePlayedInSuggestions":    cfg.HidePlayedInSuggestions,
@@ -222,7 +230,7 @@ func (h *Handler) effectiveUserConfigMap(userID string) map[string]any {
 }
 
 // filterLibraryIDsForSection removes libraries disabled globally or in the user's
-// per-section exclude list for "mymedia", "resume", "nextup", or "latest".
+// per-section exclude list for "mymedia", "resume", "nextup", "sidebar", or "latest".
 func (h *Handler) filterLibraryIDsForSection(p *auth.Principal, visibleIDs []string, section string) []string {
 	if len(visibleIDs) == 0 {
 		return nil
@@ -239,13 +247,15 @@ func (h *Handler) filterLibraryIDsForSection(p *auth.Principal, visibleIDs []str
 		userExcludes = idSliceToSet(cfg.ResumeExcludes)
 	case "nextup":
 		userExcludes = idSliceToSet(cfg.NextUpExcludes)
+	case "sidebar":
+		userExcludes = idSliceToSet(cfg.SidebarExcludes)
 	case "latest":
 		userExcludes = idSliceToSet(cfg.LatestItemsExcludes)
 	}
 
 	var libs []model.Library
 	_ = h.db.Read().
-		Select("id, show_in_my_media, show_in_resume, show_in_next_up, show_in_latest").
+		Select("id, show_in_my_media, show_in_resume, show_in_next_up, show_in_sidebar, show_in_latest").
 		Where("id IN ?", visibleIDs).
 		Find(&libs).Error
 	libFlags := make(map[string]model.Library, len(libs))
@@ -270,6 +280,10 @@ func (h *Handler) filterLibraryIDsForSection(p *auth.Principal, visibleIDs []str
 				}
 			case "nextup":
 				if !l.ShowInNextUp {
+					continue
+				}
+			case "sidebar":
+				if !l.ShowInSidebar {
 					continue
 				}
 			case "latest":
@@ -365,10 +379,12 @@ type webHomeLibrarySetting struct {
 	ShowInMyMedia   bool   `json:"show_in_my_media"`
 	ShowInResume    bool   `json:"show_in_resume"`
 	ShowInNextUp    bool   `json:"show_in_next_up"`
+	ShowInSidebar   bool   `json:"show_in_sidebar"`
 	ShowInLatest    bool   `json:"show_in_latest"`
 	GlobalMyMedia   bool   `json:"global_show_in_my_media"`
 	GlobalResume    bool   `json:"global_show_in_resume"`
 	GlobalNextUp    bool   `json:"global_show_in_next_up"`
+	GlobalSidebar   bool   `json:"global_show_in_sidebar"`
 	GlobalLatest    bool   `json:"global_show_in_latest"`
 }
 
@@ -412,6 +428,7 @@ func (h *Handler) GetWebHomeSettings(c *gin.Context) {
 	myMediaExc := idSliceToSet(cfg.MyMediaExcludes)
 	resumeExc := idSliceToSet(cfg.ResumeExcludes)
 	nextUpExc := idSliceToSet(cfg.NextUpExcludes)
+	sidebarExc := idSliceToSet(cfg.SidebarExcludes)
 	latestExc := idSliceToSet(cfg.LatestItemsExcludes)
 
 	var libs []model.Library
@@ -431,10 +448,12 @@ func (h *Handler) GetWebHomeSettings(c *gin.Context) {
 			ShowInMyMedia: !myMediaExc[l.ID],
 			ShowInResume:  !resumeExc[l.ID],
 			ShowInNextUp:  !nextUpExc[l.ID],
+			ShowInSidebar: !sidebarExc[l.ID],
 			ShowInLatest:  !latestExc[l.ID],
 			GlobalMyMedia: l.ShowInMyMedia,
 			GlobalResume:  l.ShowInResume,
 			GlobalNextUp:  l.ShowInNextUp,
+			GlobalSidebar: l.ShowInSidebar,
 			GlobalLatest:  l.ShowInLatest,
 		})
 	}
@@ -447,10 +466,12 @@ func (h *Handler) GetWebHomeSettings(c *gin.Context) {
 			ShowInMyMedia: !myMediaExc[vl.ID],
 			ShowInResume:  !resumeExc[vl.ID],
 			ShowInNextUp:  !nextUpExc[vl.ID],
+			ShowInSidebar: !sidebarExc[vl.ID],
 			ShowInLatest:  !latestExc[vl.ID],
 			GlobalMyMedia: true,
 			GlobalResume:  true,
 			GlobalNextUp:  true,
+			GlobalSidebar: true,
 			GlobalLatest:  true,
 		})
 	}
@@ -500,6 +521,7 @@ func (h *Handler) UpdateWebHomeSettings(c *gin.Context) {
 			ShowInMyMedia bool   `json:"show_in_my_media"`
 			ShowInResume  bool   `json:"show_in_resume"`
 			ShowInNextUp  bool   `json:"show_in_next_up"`
+			ShowInSidebar *bool  `json:"show_in_sidebar"`
 			ShowInLatest  bool   `json:"show_in_latest"`
 		} `json:"libraries"`
 	}
@@ -518,7 +540,10 @@ func (h *Handler) UpdateWebHomeSettings(c *gin.Context) {
 		cfg.HidePlayedInLatest = *body.HidePlayedInLatest
 	}
 	if body.Libraries != nil {
-		var myExc, resExc, nextExc, latExc []string
+		var myExc, resExc, nextExc, sideExc, latExc []string
+		// Sidebar is optional in the payload: older clients do not send it, and an
+		// absent field must not mean "hide this library from the sidebar".
+		sidebarProvided := false
 		for _, item := range body.Libraries {
 			id := strings.TrimSpace(item.ID)
 			if id == "" {
@@ -533,6 +558,12 @@ func (h *Handler) UpdateWebHomeSettings(c *gin.Context) {
 			if !item.ShowInNextUp {
 				nextExc = append(nextExc, id)
 			}
+			if item.ShowInSidebar != nil {
+				sidebarProvided = true
+				if !*item.ShowInSidebar {
+					sideExc = append(sideExc, id)
+				}
+			}
 			if !item.ShowInLatest {
 				latExc = append(latExc, id)
 			}
@@ -540,6 +571,9 @@ func (h *Handler) UpdateWebHomeSettings(c *gin.Context) {
 		cfg.MyMediaExcludes = cleanIDList(myExc)
 		cfg.ResumeExcludes = cleanIDList(resExc)
 		cfg.NextUpExcludes = cleanIDList(nextExc)
+		if sidebarProvided {
+			cfg.SidebarExcludes = cleanIDList(sideExc)
+		}
 		cfg.LatestItemsExcludes = cleanIDList(latExc)
 	}
 

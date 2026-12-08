@@ -467,11 +467,16 @@ func (h *Handler) UserViews(c *gin.Context) {
 	if p != nil && p.User != nil {
 		uid = p.User.ID
 	}
-	includeHidden := strings.EqualFold(queryCI(c, "IncludeHidden"), "true") || strings.EqualFold(c.Request.URL.Path, "/library/mediafolders")
+	isMediaFolders := strings.EqualFold(c.Request.URL.Path, "/library/mediafolders")
+	includeHidden := strings.EqualFold(queryCI(c, "IncludeHidden"), "true") || isMediaFolders
+	// The web sidebar asks for /Users/{id}/Views?IncludeHidden=true and expects the
+	// per-user "sidebar" section toggles to apply; /library/mediafolders must still
+	// list every visible library.
+	filterSidebar := includeHidden && !isMediaFolders
 	userRev := h.getUserDataRev(c.Request.Context(), uid)
-	cacheKey := dtoCacheVersion + ":views:" + h.db.GetLibraryRevision() + ":" + userRev + ":" + uid + ":" + visibleIDsHash(visibleIDs) + ":" + strconv.FormatBool(includeHidden)
+	cacheKey := dtoCacheVersion + ":views:" + h.db.GetLibraryRevision() + ":" + userRev + ":" + uid + ":" + visibleIDsHash(visibleIDs) + ":" + strconv.FormatBool(includeHidden) + ":" + strconv.FormatBool(filterSidebar)
 	h.writeCachedJSON(c, cacheKey, hotCacheTTL, func() (any, error) {
-		items, err := h.buildUserViewsItems(p, visibleIDs, includeHidden)
+		items, err := h.buildUserViewsItems(p, visibleIDs, includeHidden, filterSidebar)
 		if err != nil {
 			return nil, err
 		}
@@ -723,7 +728,7 @@ func (h *Handler) GetItems(c *gin.Context) {
 	}
 	if wantsViews && idsParam == "" && searchTerm == "" {
 		includeHidden := strings.EqualFold(queryCI(c, "IncludeHidden"), "true")
-		items, err := h.buildUserViewsItems(p, visibleIDs, includeHidden)
+		items, err := h.buildUserViewsItems(p, visibleIDs, includeHidden, false)
 		if err != nil {
 			jsonErr(c, http.StatusInternalServerError, err.Error())
 			return

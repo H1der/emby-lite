@@ -59,6 +59,7 @@
                   <n-tag v-if="lib.show_in_my_media === false" size="tiny" type="warning">不显示:我的媒体库</n-tag>
                   <n-tag v-if="lib.show_in_resume === false" size="tiny" type="warning">不显示:继续观看</n-tag>
                   <n-tag v-if="lib.show_in_next_up === false" size="tiny" type="warning">不显示:接下来观看</n-tag>
+                  <n-tag v-if="lib.show_in_sidebar === false" size="tiny" type="warning">不显示:侧边栏</n-tag>
                   <n-tag v-if="lib.show_in_latest === false" size="tiny" type="warning">不显示:最近添加</n-tag>
                   <n-tag v-if="lib.scanning" size="tiny" type="success">扫描中</n-tag>
                 </div>

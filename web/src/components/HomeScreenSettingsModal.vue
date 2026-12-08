@@ -8,7 +8,7 @@
   >
     <div class="space-y-4 max-h-[85vh] overflow-y-auto pr-1">
       <div class="text-xs text-ink-muted leading-relaxed">
-        点击上下按钮调整媒体库展示顺序，并勾选每个媒体库是否在「我的媒体库」「继续观看」「接下来观看」「最近添加」中显示。设置会同步生效于 Web 端与 Emby 客户端。
+        点击上下按钮调整媒体库展示顺序，并勾选每个媒体库是否在「我的媒体库」「继续观看」「侧边栏」「最近添加」中显示。设置会同步生效于 Web 端与 Emby 客户端。
       </div>
 
       <div v-if="loading" class="py-10 text-center text-sm text-ink-muted">
@@ -25,7 +25,7 @@
           <span>媒体库</span>
           <span class="text-center">我的媒体库</span>
           <span class="text-center">继续观看</span>
-          <span class="text-center" title="控制哪些媒体库的剧集可以并入首页「继续观看」的下一集推荐">接下来观看</span>
+          <span class="text-center" title="控制哪些媒体库出现在 Web 端左侧导航的媒体库列表中">侧边栏</span>
           <span class="text-center">最近添加</span>
           <span class="text-center">排序</span>
         </div>
@@ -76,15 +76,15 @@
             </div>
 
             <div class="flex sm:justify-center items-center justify-between gap-1.5">
-              <span class="sm:hidden text-xs text-ink-secondary">接下来观看</span>
-              <div class="flex items-center gap-1" :title="!lib.global_show_in_next_up ? '管理员已全局关闭此项' : undefined">
+              <span class="sm:hidden text-xs text-ink-secondary">侧边栏</span>
+              <div class="flex items-center gap-1" :title="!lib.global_show_in_sidebar ? '管理员已全局关闭此项' : undefined">
                 <n-checkbox
-                  v-model:checked="lib.show_in_next_up"
-                  :disabled="lib.is_virtual || !lib.global_show_in_next_up"
-                  :aria-label="`${lib.name} 在「接下来观看」中显示`"
+                  v-model:checked="lib.show_in_sidebar"
+                  :disabled="!lib.global_show_in_sidebar"
+                  :aria-label="`${lib.name} 在「侧边栏」中显示`"
                 />
                 <span
-                  v-if="!lib.is_virtual && !lib.global_show_in_next_up"
+                  v-if="!lib.global_show_in_sidebar"
                   class="text-xs"
                   style="color: #d97706"
                 >全局关</span>
@@ -168,10 +168,12 @@ interface HomeLibrarySetting {
   show_in_my_media: boolean
   show_in_resume: boolean
   show_in_next_up: boolean
+  show_in_sidebar: boolean
   show_in_latest: boolean
   global_show_in_my_media: boolean
   global_show_in_resume: boolean
   global_show_in_next_up: boolean
+  global_show_in_sidebar: boolean
   global_show_in_latest: boolean
 }
 
@@ -214,6 +216,7 @@ async function load() {
       show_in_my_media: l.global_show_in_my_media ? Boolean(l.show_in_my_media) : false,
       show_in_resume: l.global_show_in_resume ? Boolean(l.show_in_resume) : false,
       show_in_next_up: l.global_show_in_next_up ? Boolean(l.show_in_next_up) : false,
+      show_in_sidebar: l.global_show_in_sidebar ? Boolean(l.show_in_sidebar) : false,
       show_in_latest: l.global_show_in_latest ? Boolean(l.show_in_latest) : false,
     }))
     hidePlayedInLatest.value = Boolean(res.hide_played_in_latest)
@@ -266,6 +269,7 @@ async function save() {
         show_in_my_media: l.global_show_in_my_media ? l.show_in_my_media : true,
         show_in_resume: l.global_show_in_resume ? l.show_in_resume : true,
         show_in_next_up: l.global_show_in_next_up ? l.show_in_next_up : true,
+        show_in_sidebar: l.global_show_in_sidebar ? l.show_in_sidebar : true,
         show_in_latest: l.global_show_in_latest ? l.show_in_latest : true,
       })),
     }

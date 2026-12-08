@@ -275,4 +275,53 @@ func TestLibraryOrderingAndHomeSectionVisibility(t *testing.T) {
 	if len(homeResp.NextUp) != 0 {
 		t.Fatalf("expected NextUp empty when libTV global ShowInNextUp=false: %+v", homeResp.NextUp)
 	}
+
+	// 4. Per-user sidebar section: hide libMovie from the sidebar (IncludeHidden views)
+	f := false
+	rec = doJSON(t, h, http.MethodPut, "/api/web/home-settings", adminTok, map[string]any{
+		"libraries": []map[string]any{
+			{"id": libMovie, "show_in_my_media": true, "show_in_resume": true, "show_in_next_up": true, "show_in_sidebar": &f, "show_in_latest": true},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/web/home-settings sidebar failed: %d %s", rec.Code, rec.Body.String())
+	}
+	sidebarViews := getViewIDs(adminTok, adminUID, true)
+	for _, id := range sidebarViews {
+		if id == libMovie {
+			t.Fatalf("sidebar views must exclude libMovie: %v", sidebarViews)
+		}
+	}
+	if len(sidebarViews) != 2 {
+		t.Fatalf("sidebar views want 2 libraries (libBox, libTV), got %v", sidebarViews)
+	}
+	// /library/mediafolders must keep listing every visible library
+	rec = doJSON(t, h, http.MethodGet, "/emby/library/mediafolders", adminTok, nil)
+	var mfResp struct {
+		Items []struct {
+			ID string `json:"Id"`
+		} `json:"Items"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &mfResp)
+	if len(mfResp.Items) != 3 {
+		t.Fatalf("/library/mediafolders must ignore the sidebar filter, got %d items", len(mfResp.Items))
+	}
+
+	// Home settings echo the sidebar column
+	rec = doJSON(t, h, http.MethodGet, "/api/web/home-settings", adminTok, nil)
+	var hsResp struct {
+		Libraries []struct {
+			ID            string `json:"id"`
+			ShowInSidebar bool   `json:"show_in_sidebar"`
+		} `json:"libraries"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &hsResp)
+	for _, l := range hsResp.Libraries {
+		if l.ID == libMovie && l.ShowInSidebar {
+			t.Fatalf("home-settings must report libMovie sidebar disabled")
+		}
+		if l.ID != libMovie && !l.ShowInSidebar {
+			t.Fatalf("home-settings must keep sidebar enabled for %s", l.ID)
+		}
+	}
 }

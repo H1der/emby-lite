@@ -145,7 +145,10 @@ func (h *Handler) writeCachedJSONWithHook(c *gin.Context, key string, ttl time.D
 	c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
 }
 
-func (h *Handler) buildUserViewsItems(p *auth.Principal, visibleIDs []string, includeHidden bool) ([]map[string]any, error) {
+// buildUserViewsItems lists the user's libraries. filterSidebar applies the
+// per-user "sidebar" section toggles, used by the IncludeHidden views call the
+// web sidebar makes; /library/mediafolders keeps every visible library.
+func (h *Handler) buildUserViewsItems(p *auth.Principal, visibleIDs []string, includeHidden bool, filterSidebar bool) ([]map[string]any, error) {
 	if len(visibleIDs) == 0 {
 		return []map[string]any{}, nil
 	}
@@ -154,9 +157,13 @@ func (h *Handler) buildUserViewsItems(p *auth.Principal, visibleIDs []string, in
 		cfg = h.loadUserConfig(p.User.ID)
 	}
 	myMediaExc := idSliceToSet(cfg.MyMediaExcludes)
+	sidebarExc := idSliceToSet(cfg.SidebarExcludes)
 
 	filteredIDs := visibleIDs
-	if !includeHidden {
+	switch {
+	case filterSidebar:
+		filteredIDs = h.filterLibraryIDsForSection(p, visibleIDs, "sidebar")
+	case !includeHidden:
 		filteredIDs = h.filterLibraryIDsForSection(p, visibleIDs, "mymedia")
 	}
 
@@ -174,6 +181,9 @@ func (h *Handler) buildUserViewsItems(p *auth.Principal, visibleIDs []string, in
 	var vlibs []model.VirtualLibrary
 	if err := h.db.Read().Where("enabled = ?", true).Order("sort_order ASC, name ASC").Find(&vlibs).Error; err == nil {
 		for i := range vlibs {
+			if filterSidebar && sidebarExc[vlibs[i].ID] {
+				continue
+			}
 			if !includeHidden && myMediaExc[vlibs[i].ID] {
 				continue
 			}
@@ -550,7 +560,7 @@ func (h *Handler) WebHome(c *gin.Context) {
 	cacheKey := fmt.Sprintf("%s:webhome:%s:%s:%s:%s", dtoCacheVersion, libRev, userRev, uid, visHash)
 
 	h.writeCachedJSON(c, cacheKey, hotCacheTTL, func() (any, error) {
-		views, err := h.buildUserViewsItems(p, visibleIDs, false)
+		views, err := h.buildUserViewsItems(p, visibleIDs, false, false)
 		if err != nil {
 			return nil, err
 		}

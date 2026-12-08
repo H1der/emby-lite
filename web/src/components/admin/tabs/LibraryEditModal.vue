@@ -168,16 +168,16 @@
           <n-checkbox v-model:checked="libForm.metadata_options.enable_douban_role">启用豆瓣中文角色名补全</n-checkbox>
         </div>
       </n-form-item>
-      <n-form-item label="首页展示范围（全局默认）">
+      <n-form-item label="展示范围（全局默认）">
         <div class="w-full space-y-1.5">
           <div class="grid grid-cols-2 gap-2">
             <n-checkbox v-model:checked="libForm.show_in_my_media">在「我的媒体库」中展示</n-checkbox>
             <n-checkbox v-model:checked="libForm.show_in_resume">在「继续观看」中展示</n-checkbox>
-            <n-checkbox v-model:checked="libForm.show_in_next_up">在「接下来观看」中展示</n-checkbox>
+            <n-checkbox v-model:checked="libForm.show_in_sidebar">在「侧边栏」中展示</n-checkbox>
             <n-checkbox v-model:checked="libForm.show_in_latest">在「最近添加」中展示</n-checkbox>
           </div>
           <div class="text-[11px] text-ink-muted">
-            关闭后该媒体库将不会在对应首页板块出现；用户也可以在各自的主屏幕设置中单独隐藏。
+            关闭后该媒体库将不会在对应板块出现；用户也可以在各自的主屏幕设置中单独隐藏。
           </div>
         </div>
       </n-form-item>
@@ -225,6 +225,7 @@ const libForm = reactive({
   show_in_my_media: true,
   show_in_resume: true,
   show_in_next_up: true,
+  show_in_sidebar: true,
   show_in_latest: true,
   auto_merge_versions: true,
   auto_group_series: true,
@@ -242,6 +243,7 @@ function openCreate() {
   libForm.show_in_my_media = true
   libForm.show_in_resume = true
   libForm.show_in_next_up = true
+  libForm.show_in_sidebar = true
   libForm.show_in_latest = true
   libForm.auto_merge_versions = true
   libForm.auto_group_series = true
@@ -260,6 +262,7 @@ function openEdit(lib: any) {
   libForm.show_in_my_media = lib.show_in_my_media !== false
   libForm.show_in_resume = lib.show_in_resume !== false
   libForm.show_in_next_up = lib.show_in_next_up !== false
+  libForm.show_in_sidebar = lib.show_in_sidebar !== false
   libForm.show_in_latest = lib.show_in_latest !== false
   libForm.auto_merge_versions = lib.auto_merge_versions !== false
   libForm.auto_group_series = lib.auto_group_series !== false
@@ -296,6 +299,7 @@ async function saveLibrary() {
     show_in_my_media: libForm.show_in_my_media,
     show_in_resume: libForm.show_in_resume,
     show_in_next_up: libForm.show_in_next_up,
+    show_in_sidebar: libForm.show_in_sidebar,
     show_in_latest: libForm.show_in_latest,
     auto_merge_versions: libForm.auto_merge_versions,
     auto_group_series: libForm.auto_group_series,
