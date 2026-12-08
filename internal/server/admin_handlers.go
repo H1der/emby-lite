@@ -15,6 +15,7 @@ import (
 	"emby-lite/internal/cache"
 	"emby-lite/internal/config"
 	"emby-lite/internal/cover"
+	"emby-lite/internal/danmaku"
 	"emby-lite/internal/database"
 	"emby-lite/internal/enhance"
 	"emby-lite/internal/files"
@@ -62,6 +63,7 @@ type AdminHandler struct {
 	introSkip *introskip.Service
 	enhance   *enhance.Service
 	logging   *logging.Manager
+	danmaku   *danmaku.Service
 }
 
 func NewAdminHandler(
@@ -138,7 +140,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.40",
+		"version":     "0.3.41",
 	})
 }
 

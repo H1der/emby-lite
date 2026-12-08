@@ -34,6 +34,17 @@
           </button>
         </template>
 
+        <!-- Danmaku match status pill (shown only when danmaku is enabled in admin) -->
+        <button
+          v-if="danmakuEnabled"
+          type="button"
+          class="px-2.5 py-1 rounded-md text-xs font-medium transition glass-pill text-ink-secondary hover:text-brand hover:border-[var(--accent)]"
+          :title="danmakuPillTooltip"
+          @click="showDanmakuModal = true"
+        >
+          {{ danmakuPillLabel }}
+        </button>
+
         <!-- External native players & direct link -->
         <template v-if="extPlay">
           <n-button size="small" secondary @click="copyUrl">复制直链</n-button>
@@ -90,6 +101,9 @@
           :is-admin="auth.isAdmin"
           :playback-error="playbackError"
           :loading-text="playerLoadingText"
+          :danmaku-enabled="danmakuEnabled"
+          :danmaku-comments="danmakuComments"
+          :danmaku-status-text="danmakuStatusText"
           @play="report('start')"
           @pause="report('progress')"
           @ended="onPlaybackEnded"
@@ -101,6 +115,7 @@
           @admin-set-intro="onAdminSetIntro"
           @admin-set-credits="onAdminSetCredits"
           @admin-clear-intro="onAdminClearIntro"
+          @open-danmaku-search="showDanmakuModal = true"
         />
         <div
           v-else
@@ -181,6 +196,24 @@
         />
       </div>
     </div>
+
+    <!-- Danmaku Search & Binding Modal -->
+    <DanmakuSearchModal
+      v-if="danmakuEnabled"
+      v-model:show="showDanmakuModal"
+      :default-keyword="displayTitle"
+      :is-episode="isEpisodeMode"
+      :current-matched="danmakuMatched"
+      :current-anime-title="danmakuAnimeTitle"
+      :current-episode-id="danmakuEpisodeId"
+      :current-episode-title="danmakuEpisodeTitle"
+      :binding-scope="danmakuBindingScope"
+      :comment-count="danmakuComments.length"
+      :busy="danmakuLoading"
+      @select="onSelectDanmakuBinding"
+      @clear-binding="onClearDanmakuBinding"
+      @refresh="onRefreshDanmaku"
+    />
   </div>
 </template>
 
@@ -191,17 +224,22 @@ import { NButton, useMessage } from 'naive-ui'
 import {
   apiFetch,
   clearItemIntro,
+  deleteDanmakuBinding,
+  getItemDanmaku,
   invalidateApiCache,
   itemImageUrl,
+  saveDanmakuBinding,
   setItemIntroManual,
 } from '../api/client'
 import { useAuthStore } from '../stores/auth'
 import { useThemeStore } from '../stores/theme'
 import ArtVideoPlayer, {
+  type DanmakuComment,
   type IntroMarkerInfo,
   type SubtitleTrack,
   type VersionOption,
 } from '../components/ArtVideoPlayer.vue'
+import DanmakuSearchModal from '../components/DanmakuSearchModal.vue'
 import PlayEpisodeSidebar from '../components/PlayEpisodeSidebar.vue'
 
 const route = useRoute()
@@ -226,6 +264,18 @@ const introMarker = ref<IntroMarkerInfo | null>(null)
 const showSkipIntro = ref(false)
 const inCredits = ref(false)
 
+// Danmaku state
+const danmakuEnabled = ref(false)
+const danmakuLoading = ref(false)
+const danmakuMatched = ref(false)
+const danmakuAnimeTitle = ref('')
+const danmakuEpisodeId = ref(0)
+const danmakuEpisodeTitle = ref('')
+const danmakuBindingScope = ref('')
+const danmakuComments = ref<DanmakuComment[]>([])
+const showDanmakuModal = ref(false)
+let danmakuGeneration = 0
+
 // Episode sidebar state
 const seasons = ref<any[]>([])
 const activeSeasonId = ref('')
@@ -243,6 +293,22 @@ const isEpisodeMode = computed(() => itemDetail.value?.Type === 'Episode')
 const hasSidebar = computed(() => isEpisodeMode.value && (episodes.value.length > 0 || seasons.value.length > 0))
 
 const playerThemeColor = computed(() => (themeStore.isDark ? '#38bdf8' : '#0284c7'))
+
+const danmakuStatusText = computed(() => {
+  if (danmakuLoading.value) return '加载中...'
+  if (danmakuMatched.value) return `${danmakuComments.value.length} 条`
+  return '未匹配'
+})
+
+const danmakuPillLabel = computed(() => `弹幕 · ${danmakuStatusText.value}`)
+
+const danmakuPillTooltip = computed(() => {
+  if (danmakuMatched.value) {
+    const label = [danmakuAnimeTitle.value, danmakuEpisodeTitle.value].filter(Boolean).join(' · ')
+    return label ? `${label}（点击切换弹幕）` : '点击搜索或切换弹幕'
+  }
+  return '点击手动搜索并匹配弹幕'
+})
 
 const displayTitle = computed(() => {
   const d = itemDetail.value
@@ -573,6 +639,77 @@ async function onAdminClearIntro() {
   }
 }
 
+async function fetchItemDanmaku(id: string, opts?: { refresh?: boolean }) {
+  if (!id) return
+  const gen = ++danmakuGeneration
+  danmakuLoading.value = true
+  try {
+    const res = await getItemDanmaku(id, { refresh: opts?.refresh })
+    if (gen !== danmakuGeneration) return
+    danmakuEnabled.value = Boolean(res?.enabled)
+    danmakuMatched.value = Boolean(res?.matched)
+    danmakuAnimeTitle.value = String(res?.anime_title || '')
+    danmakuEpisodeId.value = Number(res?.episode_id || 0)
+    danmakuEpisodeTitle.value = String(res?.episode_title || '')
+    danmakuBindingScope.value = String(res?.binding_scope || '')
+    danmakuComments.value = Array.isArray(res?.comments) ? res.comments : []
+  } catch {
+    if (gen !== danmakuGeneration) return
+    danmakuMatched.value = false
+    danmakuComments.value = []
+  } finally {
+    if (gen === danmakuGeneration) {
+      danmakuLoading.value = false
+    }
+  }
+}
+
+async function onSelectDanmakuBinding(payload: {
+  scope: 'item' | 'season'
+  anime_id: number
+  anime_title: string
+  episode_id: number
+  episode_title: string
+}) {
+  const id = currentItemId.value
+  if (!id) return
+  danmakuLoading.value = true
+  try {
+    await saveDanmakuBinding(id, payload)
+    showDanmakuModal.value = false
+    await fetchItemDanmaku(id)
+    message.success(
+      payload.scope === 'season' ? '已绑定本季弹幕并加载完成' : '已切换弹幕并记住当前条目绑定',
+    )
+  } catch (e: any) {
+    danmakuLoading.value = false
+    message.error(e?.message || '保存弹幕绑定失败')
+  }
+}
+
+async function onClearDanmakuBinding() {
+  const id = currentItemId.value
+  if (!id) return
+  danmakuLoading.value = true
+  try {
+    await deleteDanmakuBinding(id, true)
+    await fetchItemDanmaku(id)
+    message.success('已清除自定义绑定并重新自动匹配')
+  } catch (e: any) {
+    danmakuLoading.value = false
+    message.error(e?.message || '清除绑定失败')
+  }
+}
+
+async function onRefreshDanmaku() {
+  const id = currentItemId.value
+  if (!id) return
+  await fetchItemDanmaku(id, { refresh: true })
+  if (danmakuMatched.value) {
+    message.success(`已重新拉取 ${danmakuComments.value.length} 条弹幕`)
+  }
+}
+
 async function loadItem(id: string) {
   const uid = auth.user?.Id
   if (!uid || !id) return
@@ -587,6 +724,12 @@ async function loadItem(id: string) {
   playbackError.value = false
   showSkipIntro.value = false
   inCredits.value = false
+  danmakuMatched.value = false
+  danmakuAnimeTitle.value = ''
+  danmakuEpisodeId.value = 0
+  danmakuEpisodeTitle.value = ''
+  danmakuBindingScope.value = ''
+  danmakuComments.value = []
   playerLoadingText.value = '视频加载中...'
   streamUrl.value = ''
 
@@ -627,6 +770,9 @@ async function loadItem(id: string) {
     episodes.value = []
     activeSeasonId.value = ''
   }
+
+  // Load danmaku asynchronously without blocking video playback startup.
+  fetchItemDanmaku(id)
 }
 
 function handleVisibilitySave() {

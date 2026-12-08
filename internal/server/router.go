@@ -18,6 +18,7 @@ import (
 	"emby-lite/internal/cache"
 	"emby-lite/internal/config"
 	"emby-lite/internal/cover"
+	"emby-lite/internal/danmaku"
 	"emby-lite/internal/database"
 	"emby-lite/internal/discovery"
 	"emby-lite/internal/emby"
@@ -66,6 +67,7 @@ type Server struct {
 	IntroSkip *introskip.Service
 	Enhance   *enhance.Service
 	Logging   *logging.Manager
+	Danmaku   *danmaku.Service
 	Discovery *discovery.Responder
 }
 
@@ -555,6 +557,8 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	adminHandler.SetIntroSkip(introSkipSvc)
 	adminHandler.SetEnhance(enhanceSvc)
 	adminHandler.SetLogging(logMgr)
+	danmakuSvc := danmaku.NewService(db, netProxyMgr, cfg.Storage.CacheDir)
+	adminHandler.SetDanmaku(danmakuSvc)
 
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -578,6 +582,11 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		webAPI.GET("/external-play/:itemId", adminHandler.ExternalPlay)
 		webAPI.GET("/intro/:itemId", adminHandler.GetItemIntroWeb)
 		webAPI.GET("/items/:itemId/missing-episodes", embyHandler.RequireAuth(), adminHandler.GetItemMissingEpisodesWeb)
+		webAPI.GET("/danmaku/item/:itemId", adminHandler.GetItemDanmakuWeb)
+		webAPI.GET("/danmaku/search", adminHandler.SearchDanmakuWeb)
+		webAPI.GET("/danmaku/bangumi/:animeId", adminHandler.GetDanmakuBangumiWeb)
+		webAPI.PUT("/danmaku/binding/:itemId", adminHandler.SaveDanmakuBindingWeb)
+		webAPI.DELETE("/danmaku/binding/:itemId", adminHandler.DeleteDanmakuBindingWeb)
 	}
 
 	// Admin console APIs (strictly admin session only)
@@ -705,6 +714,10 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 
 		adminAPI.GET("/enhance/config", adminHandler.GetEnhanceConfig)
 		adminAPI.PUT("/enhance/config", adminHandler.UpdateEnhanceConfig)
+		adminAPI.GET("/danmaku/config", adminHandler.GetDanmakuConfig)
+		adminAPI.PUT("/danmaku/config", adminHandler.UpdateDanmakuConfig)
+		adminAPI.POST("/danmaku/test", adminHandler.TestDanmakuConfig)
+		adminAPI.POST("/danmaku/cache/clear", adminHandler.ClearDanmakuCache)
 		adminAPI.GET("/logging/config", adminHandler.GetLoggingConfig)
 		adminAPI.PUT("/logging/config", adminHandler.UpdateLoggingConfig)
 		adminAPI.GET("/logging/entries", adminHandler.GetLoggingEntries)
@@ -750,6 +763,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		IntroSkip: introSkipSvc,
 		Enhance:   enhanceSvc,
 		Logging:   logMgr,
+		Danmaku:   danmakuSvc,
 	}
 }
 

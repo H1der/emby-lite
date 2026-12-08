@@ -23,7 +23,15 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Artplayer, { type Setting } from 'artplayer'
+import artplayerPluginDanmuku, { type Danmu, type Mode, type Option as DanmukuOption, type Result as DanmukuResult } from 'artplayer-plugin-danmuku'
 import Hls from 'hls.js'
+
+export interface DanmakuComment {
+  text: string
+  time: number
+  mode: Mode
+  color: string
+}
 
 export interface SubtitleTrack {
   id: string
@@ -58,6 +66,35 @@ interface VideoWithHls extends HTMLVideoElement {
 const VOLUME_STORAGE_KEY = 'emby_lite_player_volume'
 const RATE_STORAGE_KEY = 'emby_lite_player_rate'
 const AUTO_SKIP_STORAGE_KEY = 'emby_lite_auto_skip_intro'
+const DANMAKU_PREFS_STORAGE_KEY = 'emby_lite_danmaku_prefs'
+
+interface DanmakuPrefs {
+  visible: boolean
+  opacity: number
+  fontSize: number | `${number}%`
+  speed: number
+  margin: [number | `${number}%`, number | `${number}%`]
+  antiOverlap: boolean
+  synchronousPlayback: boolean
+  modes: Mode[]
+}
+
+const DEFAULT_DANMAKU_PREFS: DanmakuPrefs = {
+  visible: true,
+  opacity: 0.85,
+  fontSize: 22,
+  speed: 6,
+  margin: [10, '25%'],
+  antiOverlap: true,
+  synchronousPlayback: true,
+  modes: [0, 1, 2],
+}
+
+const DANMAKU_ICON_SVG =
+  '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8"/><path d="M8 13h5"/></svg>'
+
+const OFFSET_ICON_SVG =
+  '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>'
 
 const LOADING_ICON_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 50 50"><path d="M25.251 6.461c-10.318 0-18.683 8.365-18.683 18.683h4.068c0-8.07 6.545-14.615 14.615-14.615V6.461z" fill="var(--art-theme, #38bdf8)"><animateTransform attributeName="transform" attributeType="XML" dur="0.9s" from="0 25 25" repeatCount="indefinite" to="360 25 25" type="rotate"/></path></svg>'
@@ -90,6 +127,9 @@ const props = defineProps<{
   isAdmin?: boolean
   playbackError?: boolean
   loadingText?: string
+  danmakuEnabled?: boolean
+  danmakuComments?: DanmakuComment[]
+  danmakuStatusText?: string
 }>()
 
 const emit = defineEmits<{
@@ -104,6 +144,7 @@ const emit = defineEmits<{
   (e: 'admin-set-intro', seconds: number): void
   (e: 'admin-set-credits', seconds: number): void
   (e: 'admin-clear-intro'): void
+  (e: 'open-danmaku-search'): void
 }>()
 
 const containerRef = ref<HTMLDivElement | null>(null)
@@ -138,6 +179,196 @@ function readAutoSkip(): boolean {
 const lastVolume = ref(readStoredNumber(VOLUME_STORAGE_KEY, 0.7, 0, 1))
 const lastPlaybackRate = ref(readStoredNumber(RATE_STORAGE_KEY, 1, 0.5, 3))
 const autoSkipEnabled = ref(readAutoSkip())
+const danmakuOffsetSecs = ref(0)
+let danmakuPluginAttached = false
+
+function readDanmakuPrefs(): DanmakuPrefs {
+  try {
+    const raw = localStorage.getItem(DANMAKU_PREFS_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      return {
+        visible: typeof parsed.visible === 'boolean' ? parsed.visible : DEFAULT_DANMAKU_PREFS.visible,
+        opacity:
+          typeof parsed.opacity === 'number' && parsed.opacity >= 0.1 && parsed.opacity <= 1
+            ? parsed.opacity
+            : DEFAULT_DANMAKU_PREFS.opacity,
+        fontSize:
+          typeof parsed.fontSize === 'number' || typeof parsed.fontSize === 'string'
+            ? parsed.fontSize
+            : DEFAULT_DANMAKU_PREFS.fontSize,
+        speed:
+          typeof parsed.speed === 'number' && parsed.speed >= 1 && parsed.speed <= 10
+            ? parsed.speed
+            : DEFAULT_DANMAKU_PREFS.speed,
+        margin:
+          Array.isArray(parsed.margin) && parsed.margin.length === 2
+            ? [parsed.margin[0], parsed.margin[1]]
+            : DEFAULT_DANMAKU_PREFS.margin,
+        antiOverlap:
+          typeof parsed.antiOverlap === 'boolean' ? parsed.antiOverlap : DEFAULT_DANMAKU_PREFS.antiOverlap,
+        synchronousPlayback:
+          typeof parsed.synchronousPlayback === 'boolean'
+            ? parsed.synchronousPlayback
+            : DEFAULT_DANMAKU_PREFS.synchronousPlayback,
+        modes:
+          Array.isArray(parsed.modes) && parsed.modes.every((m: any) => m === 0 || m === 1 || m === 2)
+            ? parsed.modes
+            : DEFAULT_DANMAKU_PREFS.modes,
+      }
+    }
+  } catch {}
+  return { ...DEFAULT_DANMAKU_PREFS }
+}
+
+function saveDanmakuPrefs(patch: Partial<DanmakuPrefs>) {
+  try {
+    const merged = { ...readDanmakuPrefs(), ...patch }
+    localStorage.setItem(DANMAKU_PREFS_STORAGE_KEY, JSON.stringify(merged))
+  } catch {}
+}
+
+function buildShiftedDanmuku(comments: DanmakuComment[] | undefined, offsetSecs: number): Danmu[] {
+  if (!comments || comments.length === 0) return []
+  return comments.map((c) => ({
+    text: c.text,
+    time: Math.max(0, Number(c.time || 0) + offsetSecs),
+    mode: c.mode ?? 0,
+    color: c.color || '#ffffff',
+  }))
+}
+
+function formatOffsetLabel(secs: number): string {
+  if (Math.abs(secs) < 0.01) return '0s'
+  const sign = secs > 0 ? '+' : ''
+  return `${sign}${Number(secs.toFixed(1))}s`
+}
+
+function buildDanmakuOption(): DanmukuOption {
+  const prefs = readDanmakuPrefs()
+  return {
+    danmuku: buildShiftedDanmuku(props.danmakuComments, danmakuOffsetSecs.value),
+    emitter: false,
+    visible: prefs.visible,
+    opacity: prefs.opacity,
+    fontSize: prefs.fontSize,
+    speed: prefs.speed,
+    margin: prefs.margin,
+    antiOverlap: prefs.antiOverlap,
+    synchronousPlayback: prefs.synchronousPlayback,
+    modes: prefs.modes,
+  }
+}
+
+function getDanmakuPlugin(instance: Artplayer | null): DanmukuResult | null {
+  if (!instance) return null
+  return (instance.plugins.artplayerPluginDanmuku as DanmukuResult | undefined) || null
+}
+
+function buildDanmakuSettings(): Setting[] {
+  return [
+    {
+      name: 'emby-danmaku-search',
+      html: '搜索 / 切换弹幕',
+      icon: DANMAKU_ICON_SVG,
+      tooltip: props.danmakuStatusText || '点击匹配',
+      onClick() {
+        if (art) {
+          if (art.fullscreen) art.fullscreen = false
+          if (art.fullscreenWeb) art.fullscreenWeb = false
+        }
+        emit('open-danmaku-search')
+        return props.danmakuStatusText || '点击匹配'
+      },
+    },
+    {
+      name: 'emby-danmaku-offset',
+      html: '弹幕时间偏移',
+      icon: OFFSET_ICON_SVG,
+      tooltip: formatOffsetLabel(danmakuOffsetSecs.value),
+      range: [danmakuOffsetSecs.value, -30, 30, 0.5],
+      onChange(item) {
+        const val = Number(item.range?.[0] ?? 0)
+        return formatOffsetLabel(val)
+      },
+      onRange(item) {
+        const val = Number(item.range?.[0] ?? 0)
+        danmakuOffsetSecs.value = val
+        reloadDanmakuData()
+        if (art) {
+          art.notice.show = `弹幕时间偏移：${formatOffsetLabel(val)}`
+        }
+        return formatOffsetLabel(val)
+      },
+    },
+  ]
+}
+
+function bindDanmakuPersistence(instance: Artplayer) {
+  instance.on('artplayerPluginDanmuku:hide', () => {
+    saveDanmakuPrefs({ visible: false })
+  })
+  instance.on('artplayerPluginDanmuku:show', () => {
+    saveDanmakuPrefs({ visible: true })
+  })
+  instance.on('artplayerPluginDanmuku:config', (opt: any) => {
+    if (!opt) return
+    const patch: Partial<DanmakuPrefs> = {}
+    if (typeof opt.opacity === 'number') patch.opacity = opt.opacity
+    if (typeof opt.fontSize === 'number' || typeof opt.fontSize === 'string') patch.fontSize = opt.fontSize
+    if (typeof opt.speed === 'number') patch.speed = opt.speed
+    if (Array.isArray(opt.margin) && opt.margin.length === 2) patch.margin = [opt.margin[0], opt.margin[1]]
+    if (typeof opt.antiOverlap === 'boolean') patch.antiOverlap = opt.antiOverlap
+    if (typeof opt.synchronousPlayback === 'boolean') patch.synchronousPlayback = opt.synchronousPlayback
+    if (Array.isArray(opt.modes)) patch.modes = opt.modes
+    saveDanmakuPrefs(patch)
+  })
+}
+
+async function ensureDanmakuPlugin() {
+  if (!art || !props.danmakuEnabled) return
+  if (!danmakuPluginAttached && !getDanmakuPlugin(art)) {
+    danmakuPluginAttached = true
+    try {
+      await art.plugins.add(artplayerPluginDanmuku(buildDanmakuOption()))
+      bindDanmakuPersistence(art)
+      for (const s of buildDanmakuSettings()) {
+        if (!art.setting.find(String(s.name))) {
+          art.setting.add(s)
+        }
+      }
+    } catch {
+      danmakuPluginAttached = false
+    }
+  }
+}
+
+function reloadDanmakuData() {
+  const plugin = getDanmakuPlugin(art)
+  if (!plugin) return
+  try {
+    const shifted = buildShiftedDanmuku(props.danmakuComments, danmakuOffsetSecs.value)
+    plugin.config({
+      ...plugin.option,
+      danmuku: shifted,
+    })
+    plugin.load()
+  } catch {}
+}
+
+function syncDanmakuStatusSetting() {
+  if (!art || !props.danmakuEnabled) return
+  try {
+    if (art.setting.find('emby-danmaku-search')) {
+      art.setting.update({
+        name: 'emby-danmaku-search',
+        html: '搜索 / 切换弹幕',
+        icon: DANMAKU_ICON_SVG,
+        tooltip: props.danmakuStatusText || '点击匹配',
+      })
+    }
+  } catch {}
+}
 
 function formatTime(seconds: number): string {
   const s = Math.max(0, Math.round(seconds))
@@ -250,6 +481,10 @@ function buildSettings(): Setting[] {
       return next
     },
   })
+
+  if (props.danmakuEnabled) {
+    list.push(...buildDanmakuSettings())
+  }
 
   if (props.isAdmin) {
     const m = props.introMarker
@@ -374,6 +609,8 @@ function initPlayer() {
   autoSkippedIntro = false
   autoSkippedCredits = false
   lastSkipCheckAt = 0
+  danmakuOffsetSecs.value = 0
+  danmakuPluginAttached = Boolean(props.danmakuEnabled)
 
   Artplayer.PLAYBACK_RATE = [0.5, 0.75, 1, 1.25, 1.5, 2, 3]
   Artplayer.USE_RAF = false
@@ -487,12 +724,16 @@ function initPlayer() {
     icons: {
       loading: LOADING_ICON_SVG,
     },
+    plugins: props.danmakuEnabled ? [artplayerPluginDanmuku(buildDanmakuOption())] : [],
     settings: buildSettings(),
     controls: buildControls(),
   })
 
   art = instance
   ensureRemotePlayback(instance.video)
+  if (props.danmakuEnabled) {
+    bindDanmakuPersistence(instance)
+  }
 
   instance.on('ready', () => {
     if (!instance.video.paused) {
@@ -765,6 +1006,23 @@ watch(
     syncAdminIntroSettings()
   },
   { deep: true },
+)
+
+watch(
+  () => [props.danmakuEnabled, props.danmakuComments] as const,
+  async ([enabled]) => {
+    if (!enabled || !art) return
+    await ensureDanmakuPlugin()
+    reloadDanmakuData()
+    syncDanmakuStatusSetting()
+  },
+)
+
+watch(
+  () => props.danmakuStatusText,
+  () => {
+    syncDanmakuStatusSetting()
+  },
 )
 
 onMounted(() => {

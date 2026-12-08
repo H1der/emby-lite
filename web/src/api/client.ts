@@ -256,3 +256,42 @@ export const runDatabaseMaintenance = () => apiFetch('/api/admin/maintenance/run
 export const deleteAdminItem = (id: string, deep = false) =>
   apiFetch(`/api/admin/items/${encodeURIComponent(id)}?deep=${deep ? 'true' : 'false'}`, { method: 'DELETE' })
 
+// --- Web Player Danmaku APIs ---
+
+export const getDanmakuConfig = () => apiFetch('/api/admin/danmaku/config')
+export const updateDanmakuConfig = (body: any) =>
+  apiFetch('/api/admin/danmaku/config', { method: 'PUT', body: JSON.stringify(body) })
+export const testDanmakuConfig = (body?: any) =>
+  apiFetch('/api/admin/danmaku/test', { method: 'POST', body: body ? JSON.stringify(body) : '{}' })
+export const clearDanmakuCache = () => apiFetch('/api/admin/danmaku/cache/clear', { method: 'POST' })
+
+export const getItemDanmaku = (itemId: string, opts?: { episodeId?: number; refresh?: boolean }) => {
+  const params = new URLSearchParams()
+  if (opts?.episodeId && opts.episodeId > 0) params.set('episode_id', String(opts.episodeId))
+  if (opts?.refresh) params.set('refresh', 'true')
+  const qs = params.toString()
+  return apiFetch(`/api/web/danmaku/item/${encodeURIComponent(itemId)}${qs ? `?${qs}` : ''}`)
+}
+
+export const searchDanmaku = (keyword: string, episode?: string, mediaType?: string) => {
+  const params = new URLSearchParams({ keyword: keyword.trim() })
+  if (episode) params.set('episode', episode)
+  if (mediaType) params.set('type', mediaType)
+  return apiFetch(`/api/web/danmaku/search?${params.toString()}`)
+}
+
+export const getDanmakuBangumi = (animeId: number) =>
+  apiFetch(`/api/web/danmaku/bangumi/${encodeURIComponent(String(animeId))}`)
+
+export const saveDanmakuBinding = (itemId: string, body: any) =>
+  apiFetch(`/api/web/danmaku/binding/${encodeURIComponent(itemId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  })
+
+export const deleteDanmakuBinding = (itemId: string, clearSeason = true) =>
+  apiFetch(
+    `/api/web/danmaku/binding/${encodeURIComponent(itemId)}?clear_season=${clearSeason ? 'true' : 'false'}`,
+    { method: 'DELETE' },
+  )
+

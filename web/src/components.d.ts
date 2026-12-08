@@ -18,6 +18,7 @@ declare module 'vue' {
     ArtVideoPlayer: typeof import('./components/ArtVideoPlayer.vue')['default']
     AuthShell: typeof import('./components/AuthShell.vue')['default']
     CommandSearchModal: typeof import('./components/CommandSearchModal.vue')['default']
+    DanmakuSearchModal: typeof import('./components/DanmakuSearchModal.vue')['default']
     DirectoryPicker: typeof import('./components/DirectoryPicker.vue')['default']
     HomeScreenSettingsModal: typeof import('./components/HomeScreenSettingsModal.vue')['default']
     ILucideChevronsLeft: typeof import('~icons/lucide/chevrons-left')['default']

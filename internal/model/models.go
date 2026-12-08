@@ -420,6 +420,22 @@ type NotificationWebhook struct {
 	UpdatedAt      time.Time `json:"updated_at"`
 }
 
+// DanmakuBinding stores manual danmaku episode or season-level anime bindings.
+type DanmakuBinding struct {
+	ID           string    `gorm:"primaryKey;size:64" json:"id"`
+	Scope        string    `gorm:"size:16;index;not null" json:"scope"` // item | season
+	ItemID       string    `gorm:"size:64;index" json:"item_id"`
+	SeriesID     string    `gorm:"size:64;index" json:"series_id"`
+	SeasonNum    int       `gorm:"index" json:"season_num"`
+	AnimeID      int64     `json:"anime_id"`
+	AnimeTitle   string    `gorm:"size:512" json:"anime_title"`
+	EpisodeID    int64     `json:"episode_id"`
+	EpisodeTitle string    `gorm:"size:512" json:"episode_title"`
+	UpdatedBy    string    `gorm:"size:64" json:"updated_by"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
 // AllModels returns all GORM entity models in migration order.
 func AllModels() []any {
 	return []any{
@@ -457,5 +473,6 @@ func AllModels() []any {
 		&Setting{},
 		&AuditLog{},
 		&NotificationWebhook{},
+		&DanmakuBinding{},
 	}
 }
