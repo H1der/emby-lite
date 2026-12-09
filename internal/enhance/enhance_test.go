@@ -263,6 +263,30 @@ func TestCrossLibraryPeerIsolationAndDisplayHelpers(t *testing.T) {
 	if streams[2]["Title"] != "00:00:30 - 00:02:00" {
 		t.Fatalf("unexpected intro range: %v", streams[2]["Title"])
 	}
+	for _, cardIdx := range []int{2, 3} {
+		card := streams[cardIdx]
+		if card["Index"] != -1 {
+			t.Fatalf("card[%d] Index = %v, want -1", cardIdx, card["Index"])
+		}
+		if card["Protocol"] != "File" {
+			t.Fatalf("card[%d] Protocol = %v, want File", cardIdx, card["Protocol"])
+		}
+		for _, flag := range []string{
+			"IsDefault",
+			"IsForced",
+			"IsExternal",
+			"IsExternalUrl",
+			"IsInterlaced",
+			"IsHearingImpaired",
+			"IsTextSubtitleStream",
+			"SupportsExternalStream",
+		} {
+			v, ok := card[flag].(bool)
+			if !ok || v {
+				t.Fatalf("card[%d] %s = %#v, want bool false", cardIdx, flag, card[flag])
+			}
+		}
+	}
 }
 
 func TestLoggingRingBufferAndDiscovery(t *testing.T) {

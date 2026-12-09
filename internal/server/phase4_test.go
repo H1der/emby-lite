@@ -156,11 +156,30 @@ func TestPhase4EnhancementsCrossLibDeepDeleteLogsAndDiscovery(t *testing.T) {
 	}
 
 	// 4. Intro marker cards in PlaybackInfo (non-playback vs playback).
-	pbEpDetail := decodeObject(t, doJSON(t, h, http.MethodPost, "/emby/Items/ep1/PlaybackInfo", adminToken, map[string]any{"IsPlayback": false}).Body.Bytes())
+	// Strongly-typed clients (e.g. Yamby) pass IsPlayback=false even on playback info fetch and
+	// require non-nullable MediaStream flags (IsDefault/IsForced/etc.) on every MediaStream entry.
+	pbEpDetail := decodeObject(t, doJSON(t, h, http.MethodPost, "/emby/Items/ep1/PlaybackInfo?IsPlayback=false", adminToken, map[string]any{}).Body.Bytes())
 	epStreams := pbEpDetail["MediaSources"].([]any)[0].(map[string]any)["MediaStreams"].([]any)
 	foundIntroCard := false
 	for _, st := range epStreams {
 		m := st.(map[string]any)
+		for _, flag := range []string{
+			"IsDefault",
+			"IsForced",
+			"IsExternal",
+			"IsExternalUrl",
+			"IsInterlaced",
+			"IsHearingImpaired",
+			"IsTextSubtitleStream",
+			"SupportsExternalStream",
+		} {
+			if _, ok := m[flag].(bool); !ok {
+				t.Fatalf("MediaStream %+v missing required boolean %s", m, flag)
+			}
+		}
+		if proto, _ := m["Protocol"].(string); proto == "" {
+			t.Fatalf("MediaStream %+v missing required Protocol", m)
+		}
 		if m["Type"] == "Attachment" && m["DisplayTitle"] == "片头" {
 			foundIntroCard = true
 		}

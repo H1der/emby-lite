@@ -188,32 +188,42 @@ func AppendIntroMarkerCards(ms map[string]any, marker *model.IntroMarker, itemRu
 	}
 
 	if hasIntro {
-		streams = append(streams, map[string]any{
-			"Type":         "Attachment",
-			"Index":        -1,
-			"DisplayTitle": "片头",
-			"Title":        formatTicksRange(marker.IntroStartTicks, marker.IntroEndTicks),
-			"Comment":      introMarkerCardComment,
-		})
+		streams = append(streams, newIntroMarkerCardStream("片头", formatTicksRange(marker.IntroStartTicks, marker.IntroEndTicks)))
 	}
 	if hasCredits {
 		endTicks := asInt64(ms["RunTimeTicks"])
 		if endTicks <= 0 {
 			endTicks = itemRuntimeTicks
 		}
-		streams = append(streams, map[string]any{
-			"Type":         "Attachment",
-			"Index":        -1,
-			"DisplayTitle": "片尾",
-			"Title":        formatTicksRange(marker.CreditsStartTicks, endTicks),
-			"Comment":      introMarkerCardComment,
-		})
+		streams = append(streams, newIntroMarkerCardStream("片尾", formatTicksRange(marker.CreditsStartTicks, endTicks)))
 	}
 
 	sort.SliceStable(streams, func(i, j int) bool {
 		return streamDisplayOrder(streams[i]) < streamDisplayOrder(streams[j])
 	})
 	ms["MediaStreams"] = streams
+}
+
+// newIntroMarkerCardStream builds an Emby-compatible Attachment MediaStream DTO.
+// Emby's C# MediaStream serializes non-nullable boolean/enum defaults (false / "File"),
+// and strongly-typed clients such as Yamby fail deserialization if IsDefault/IsForced/etc. are omitted.
+func newIntroMarkerCardStream(displayTitle, title string) map[string]any {
+	return map[string]any{
+		"Type":                   "Attachment",
+		"Index":                  -1,
+		"DisplayTitle":           displayTitle,
+		"Title":                  title,
+		"Comment":                introMarkerCardComment,
+		"IsDefault":              false,
+		"IsForced":               false,
+		"IsExternal":             false,
+		"IsExternalUrl":          false,
+		"IsInterlaced":           false,
+		"IsHearingImpaired":      false,
+		"IsTextSubtitleStream":   false,
+		"SupportsExternalStream": false,
+		"Protocol":               "File",
+	}
 }
 
 func streamDisplayOrder(st map[string]any) int {
