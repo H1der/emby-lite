@@ -645,6 +645,7 @@ func (h *Handler) GetItems(c *gin.Context) {
 	if uidScope != "" && !h.checkUserScope(c, p, uidScope) {
 		return
 	}
+	p = h.principalWithScopedUser(p, uidScope)
 	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
 	if err != nil {
 		jsonErr(c, http.StatusInternalServerError, err.Error())
@@ -1328,9 +1329,14 @@ func (h *Handler) resolveStudioIDs(visibleIDs, ids []string) []string {
 
 func (h *Handler) GetItemDetail(c *gin.Context) {
 	p := getPrincipal(c)
-	if uidParam := c.Param("userId"); uidParam != "" && !h.checkUserScope(c, p, uidParam) {
+	uidParam := c.Param("userId")
+	if uidParam == "" {
+		uidParam = queryCI(c, "UserId")
+	}
+	if uidParam != "" && !h.checkUserScope(c, p, uidParam) {
 		return
 	}
+	p = h.principalWithScopedUser(p, uidParam)
 	itemID := c.Param("itemId")
 
 	// Check if itemID is a VirtualLibrary ID.
@@ -3495,21 +3501,23 @@ func (h *Handler) GetUserData(c *gin.Context) {
 
 func (h *Handler) UpdateUserData(c *gin.Context) {
 	p := getPrincipal(c)
-	if !h.checkSelfUserWrite(c, p, c.Param("userId")) {
+	targetUser, ok := h.resolveUserWriteTarget(c, p, c.Param("userId"))
+	if !ok {
 		return
 	}
 	itemID := c.Param("itemId")
 	var body struct {
-		PlaybackPositionTicks *int64 `json:"PlaybackPositionTicks"`
-		Played                *bool  `json:"Played"`
-		IsFavorite            *bool  `json:"IsFavorite"`
-		PlayCount             *int   `json:"PlayCount"`
+		PlaybackPositionTicks *int64  `json:"PlaybackPositionTicks"`
+		Played                *bool   `json:"Played"`
+		IsFavorite            *bool   `json:"IsFavorite"`
+		PlayCount             *int    `json:"PlayCount"`
+		LastPlayedDate        *string `json:"LastPlayedDate"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		jsonErr(c, http.StatusBadRequest, "invalid userdata payload")
 		return
 	}
-	ud := h.loadOrInitUserData(p.User.ID, itemID)
+	ud := h.loadOrInitUserData(targetUser.ID, itemID)
 	prevPlayed := ud.Played
 	prevFav := ud.IsFavorite
 	if body.PlaybackPositionTicks != nil {
@@ -3518,10 +3526,13 @@ func (h *Handler) UpdateUserData(c *gin.Context) {
 			return
 		}
 		ud.PositionTicks = *body.PlaybackPositionTicks
+		if *body.PlaybackPositionTicks > 0 {
+			ud.HideFromResume = false
+		}
 	}
 	if body.Played != nil {
 		ud.Played = *body.Played
-		if ud.Played {
+		if ud.Played && (body.PlaybackPositionTicks == nil || *body.PlaybackPositionTicks == 0) {
 			ud.PositionTicks = 0
 		}
 	}
@@ -3536,9 +3547,17 @@ func (h *Handler) UpdateUserData(c *gin.Context) {
 		ud.PlayCount = *body.PlayCount
 	}
 	now := time.Now().UTC()
+	if body.LastPlayedDate != nil {
+		if parsed, ok := parseEmbyTime(*body.LastPlayedDate); ok {
+			tUTC := parsed.UTC()
+			ud.LastPlayedAt = &tUTC
+		}
+	} else if (body.PlaybackPositionTicks != nil && *body.PlaybackPositionTicks > 0) || (body.Played != nil && *body.Played && ud.LastPlayedAt == nil) {
+		ud.LastPlayedAt = &now
+	}
 	ud.UpdatedAt = now
 	_ = h.db.Gorm.Save(ud).Error
-	h.bumpUserDataRev(c.Request.Context(), p.User.ID)
+	h.bumpUserDataRev(c.Request.Context(), targetUser.ID)
 	if h.webhooks != nil {
 		playedChanged := body.Played != nil && *body.Played != prevPlayed
 		favChanged := body.IsFavorite != nil && *body.IsFavorite != prevFav
@@ -3546,10 +3565,10 @@ func (h *Handler) UpdateUserData(c *gin.Context) {
 			if item := h.getItemByID(itemID); item != nil {
 				sess := webhookSessionFromPrincipal(c, p)
 				if playedChanged {
-					h.webhooks.EmitPlayedStatus(ud.Played, p.User, item, ud, sess)
+					h.webhooks.EmitPlayedStatus(ud.Played, targetUser, item, ud, sess)
 				}
 				if favChanged {
-					h.webhooks.EmitFavorite(ud.IsFavorite, p.User, item, ud, sess)
+					h.webhooks.EmitFavorite(ud.IsFavorite, targetUser, item, ud, sess)
 				}
 			}
 		}
@@ -3560,11 +3579,12 @@ func (h *Handler) UpdateUserData(c *gin.Context) {
 func (h *Handler) SetPlayed(played bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		p := getPrincipal(c)
-		if !h.checkSelfUserWrite(c, p, c.Param("userId")) {
+		targetUser, ok := h.resolveUserWriteTarget(c, p, c.Param("userId"))
+		if !ok {
 			return
 		}
 		itemID := c.Param("itemId")
-		ud := h.loadOrInitUserData(p.User.ID, itemID)
+		ud := h.loadOrInitUserData(targetUser.ID, itemID)
 		prevPlayed := ud.Played
 		ud.Played = played
 		if played {
@@ -3577,10 +3597,10 @@ func (h *Handler) SetPlayed(played bool) gin.HandlerFunc {
 		}
 		ud.UpdatedAt = time.Now().UTC()
 		_ = h.db.Gorm.Save(ud).Error
-		h.bumpUserDataRev(c.Request.Context(), p.User.ID)
+		h.bumpUserDataRev(c.Request.Context(), targetUser.ID)
 		if h.webhooks != nil && prevPlayed != played {
 			if item := h.getItemByID(itemID); item != nil {
-				h.webhooks.EmitPlayedStatus(played, p.User, item, ud, webhookSessionFromPrincipal(c, p))
+				h.webhooks.EmitPlayedStatus(played, targetUser, item, ud, webhookSessionFromPrincipal(c, p))
 			}
 		}
 		c.JSON(http.StatusOK, userDataResponse(itemID, ud))
@@ -3590,19 +3610,20 @@ func (h *Handler) SetPlayed(played bool) gin.HandlerFunc {
 func (h *Handler) SetFavorite(fav bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		p := getPrincipal(c)
-		if !h.checkSelfUserWrite(c, p, c.Param("userId")) {
+		targetUser, ok := h.resolveUserWriteTarget(c, p, c.Param("userId"))
+		if !ok {
 			return
 		}
 		itemID := c.Param("itemId")
-		ud := h.loadOrInitUserData(p.User.ID, itemID)
+		ud := h.loadOrInitUserData(targetUser.ID, itemID)
 		prevFav := ud.IsFavorite
 		ud.IsFavorite = fav
 		ud.UpdatedAt = time.Now().UTC()
 		_ = h.db.Gorm.Save(ud).Error
-		h.bumpUserDataRev(c.Request.Context(), p.User.ID)
+		h.bumpUserDataRev(c.Request.Context(), targetUser.ID)
 		if h.webhooks != nil && prevFav != fav {
 			if item := h.getItemByID(itemID); item != nil {
-				h.webhooks.EmitFavorite(fav, p.User, item, ud, webhookSessionFromPrincipal(c, p))
+				h.webhooks.EmitFavorite(fav, targetUser, item, ud, webhookSessionFromPrincipal(c, p))
 			}
 		}
 		if fav && !prevFav && h.introskip != nil && h.introskip.GetConfig().ScanIntroOnFavorite {
@@ -3628,7 +3649,8 @@ func (h *Handler) SetFavorite(fav bool) gin.HandlerFunc {
 
 func (h *Handler) HideFromResume(c *gin.Context) {
 	p := getPrincipal(c)
-	if !h.checkSelfUserWrite(c, p, c.Param("userId")) {
+	targetUser, ok := h.resolveUserWriteTarget(c, p, c.Param("userId"))
+	if !ok {
 		return
 	}
 	itemID := c.Param("itemId")
@@ -3643,11 +3665,11 @@ func (h *Handler) HideFromResume(c *gin.Context) {
 			hide = *body.Hide
 		}
 	}
-	ud := h.loadOrInitUserData(p.User.ID, itemID)
+	ud := h.loadOrInitUserData(targetUser.ID, itemID)
 	ud.HideFromResume = hide
 	ud.UpdatedAt = time.Now().UTC()
 	_ = h.db.Gorm.Save(ud).Error
-	h.bumpUserDataRev(c.Request.Context(), p.User.ID)
+	h.bumpUserDataRev(c.Request.Context(), targetUser.ID)
 	c.JSON(http.StatusOK, userDataResponse(itemID, ud))
 }
 
@@ -3801,8 +3823,13 @@ func (h *Handler) SplitVersionsCompat(c *gin.Context) {
 // user's state existed.
 func (h *Handler) principalWithScopedUser(p *auth.Principal, scopedUserID string) *auth.Principal {
 	scopedUserID = strings.TrimSpace(scopedUserID)
-	if p == nil || p.User != nil || scopedUserID == "" {
+	if p == nil || scopedUserID == "" {
 		return p
+	}
+	if p.User != nil {
+		if p.User.ID == scopedUserID || !p.User.IsAdmin {
+			return p
+		}
 	}
 	u := h.userByID(scopedUserID)
 	if u == nil {
@@ -3840,16 +3867,69 @@ func (h *Handler) checkUserScope(c *gin.Context, p *auth.Principal, targetUserID
 	return true
 }
 
-func (h *Handler) checkSelfUserWrite(c *gin.Context, p *auth.Principal, targetUserID string) bool {
-	if p == nil || p.IsAPIKey || p.User == nil {
+// resolveUserWriteTarget authorizes a write against user-scoped playback state
+// (UserData, PlayedItems, FavoriteItems, HideFromResume) and resolves the
+// target user record.
+//
+// Regular user tokens can only modify their own user data. API-key callers
+// (e.g. MoviePilot / watchsync) and admin user tokens may modify any existing
+// user's state, matching official Emby server behavior.
+func (h *Handler) resolveUserWriteTarget(c *gin.Context, p *auth.Principal, targetUserID string) (*model.User, bool) {
+	if p == nil {
 		jsonErr(c, http.StatusUnauthorized, "user token required")
-		return false
+		return nil, false
 	}
-	if targetUserID != "" && p.User.ID != targetUserID {
+	targetUserID = strings.TrimSpace(targetUserID)
+	if targetUserID == "" {
+		targetUserID = strings.TrimSpace(queryCI(c, "UserId"))
+	}
+	if p.IsAPIKey {
+		if targetUserID == "" {
+			jsonErr(c, http.StatusBadRequest, "userId is required")
+			return nil, false
+		}
+		u := h.userByID(targetUserID)
+		if u == nil {
+			jsonErr(c, http.StatusNotFound, "user not found")
+			return nil, false
+		}
+		return u, true
+	}
+	if p.User == nil {
+		jsonErr(c, http.StatusUnauthorized, "user token required")
+		return nil, false
+	}
+	if targetUserID == "" || targetUserID == p.User.ID {
+		return p.User, true
+	}
+	if !p.User.IsAdmin {
 		jsonErr(c, http.StatusForbidden, "can only modify your own user data")
-		return false
+		return nil, false
 	}
-	return true
+	u := h.userByID(targetUserID)
+	if u == nil {
+		jsonErr(c, http.StatusNotFound, "user not found")
+		return nil, false
+	}
+	return u, true
+}
+
+func parseEmbyTime(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 func (h *Handler) loadOrInitUserData(userID, itemID string) *model.UserData {
