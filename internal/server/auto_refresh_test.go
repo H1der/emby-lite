@@ -73,6 +73,7 @@ func TestAutoRefresh_JellyfinCompatAndRealtimeWatchE2E(t *testing.T) {
 	if !createdLib.EnableRealtimeMonitor || createdLib.ScanSchedule != "6h" {
 		t.Fatalf("unexpected library fields: %+v", createdLib)
 	}
+	srv.Monitor.WaitReload()
 
 	// 2. Verify GET /emby/Library/PhysicalPaths returns the configured root.
 	rec = doJSON(t, h, http.MethodGet, "/emby/Library/PhysicalPaths", tok, nil)
@@ -106,6 +107,10 @@ func TestAutoRefresh_JellyfinCompatAndRealtimeWatchE2E(t *testing.T) {
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("update library failed: %d %s", rec.Code, rec.Body.String())
+	}
+	srv.Monitor.WaitReload()
+	if st := srv.Monitor.Status(); st.WatchedDirs != 0 {
+		t.Fatalf("expected 0 watched dirs after disabling realtime monitor, got %d", st.WatchedDirs)
 	}
 
 	m2Dir := filepath.Join(mediaRoot, "Blade Runner 2049 (2017)")

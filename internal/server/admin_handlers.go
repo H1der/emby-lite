@@ -140,7 +140,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.43",
+		"version":     "0.3.44",
 	})
 }
 
@@ -476,8 +476,8 @@ func (a *AdminHandler) CreateLibrary(c *gin.Context) {
 		a.scanner.EnsureLibraryRootFoldersFor(lib.ID)
 	}
 	a.db.BumpLibraryRevision()
-	if a.monitor != nil {
-		a.monitor.Reload()
+	if a.monitor != nil && lib.EnableRealtimeMonitor && lib.Kind != "boxsets" {
+		a.monitor.ReloadAsync()
 	}
 	c.JSON(http.StatusCreated, gin.H{
 		"id":                      lib.ID,
@@ -515,12 +515,19 @@ func (a *AdminHandler) UpdateLibrary(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	prevKind := lib.Kind
+	prevRealtime := lib.EnableRealtimeMonitor
 	prevMerge := lib.AutoMergeVersions
 	prevGroup := lib.AutoGroupSeries
-	pathsBytes, _ := json.Marshal(cleanPaths(body.Paths))
+	var prevPaths []string
+	_ = json.Unmarshal([]byte(lib.PathsJSON), &prevPaths)
+	prevPaths = cleanPaths(prevPaths)
+
+	cleanedPaths := cleanPaths(body.Paths)
+	pathsBytes, _ := json.Marshal(cleanedPaths)
 	lib.Name = strings.TrimSpace(body.Name)
 	lib.Kind = strings.ToLower(strings.TrimSpace(body.Kind))
-	if lib.Kind != "boxsets" && len(cleanPaths(body.Paths)) == 0 {
+	if lib.Kind != "boxsets" && len(cleanedPaths) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "paths is required"})
 		return
 	}
@@ -563,16 +570,20 @@ func (a *AdminHandler) UpdateLibrary(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	pathsChanged := !sameStringSlice(prevPaths, cleanedPaths)
+	kindChanged := prevKind != lib.Kind
 	var merged *scanner.ConsolidateStats
 	if (!prevMerge && lib.AutoMergeVersions) || (!prevGroup && lib.AutoGroupSeries) {
 		merged, _ = scanner.ConsolidateLibrary(a.db, lib.ID)
 	}
-	if a.scanner != nil && lib.Kind != "boxsets" {
+	if a.scanner != nil && lib.Kind != "boxsets" && (pathsChanged || kindChanged) {
 		a.scanner.EnsureLibraryRootFoldersFor(lib.ID)
 	}
 	a.db.BumpLibraryRevision()
-	if a.monitor != nil {
-		a.monitor.Reload()
+	monitorAffected := prevRealtime != lib.EnableRealtimeMonitor ||
+		(lib.EnableRealtimeMonitor && pathsChanged)
+	if a.monitor != nil && monitorAffected {
+		a.monitor.ReloadAsync()
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"id":                      lib.ID,
@@ -632,6 +643,9 @@ func (a *AdminHandler) ConsolidateLibrary(c *gin.Context) {
 
 func (a *AdminHandler) DeleteLibrary(c *gin.Context) {
 	id := c.Param("id")
+	var lib model.Library
+	hadMonitor := a.db.Read().Select("kind, enable_realtime_monitor").Where("id = ?", id).First(&lib).Error == nil &&
+		lib.EnableRealtimeMonitor && lib.Kind != "boxsets"
 	_ = a.db.Gorm.Where("library_id = ?", id).Delete(&model.ScanFile{}).Error
 	_ = a.db.Gorm.Where("library_id = ?", id).Delete(&model.Item{}).Error
 	_ = a.db.Gorm.Where("library_id = ?", id).Delete(&model.UserLibrary{}).Error
@@ -641,8 +655,8 @@ func (a *AdminHandler) DeleteLibrary(c *gin.Context) {
 		return
 	}
 	a.db.BumpLibraryRevision()
-	if a.monitor != nil {
-		a.monitor.Reload()
+	if a.monitor != nil && hadMonitor {
+		a.monitor.ReloadAsync()
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -1227,4 +1241,16 @@ func cleanPaths(in []string) []string {
 		}
 	}
 	return out
+}
+
+func sameStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

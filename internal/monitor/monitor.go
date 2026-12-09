@@ -52,6 +52,7 @@ type LibraryMonitor struct {
 	onStrmChanged func(path string)
 
 	mu               sync.Mutex
+	reloadExecMu     sync.Mutex
 	watcher          *fsnotify.Watcher
 	watchedRoots     []string
 	watchedDirs      map[string]struct{}
@@ -59,6 +60,9 @@ type LibraryMonitor struct {
 	tempIgnoredPaths map[string]struct{}
 	stopCh           chan struct{}
 	doneCh           chan struct{}
+	reloadRunning    bool
+	reloadPending    bool
+	reloadDoneCh     chan struct{}
 	running          bool
 	disposed         bool
 	lastEventAt      *time.Time
@@ -167,10 +171,12 @@ func (m *LibraryMonitor) Stop() {
 	m.watcher = nil
 	stopCh := m.stopCh
 	doneCh := m.doneCh
+	reloadDoneCh := m.reloadDoneCh
 	refreshers := m.refreshers
 	m.refreshers = nil
 	m.watchedDirs = make(map[string]struct{})
 	m.watchedRoots = nil
+	m.reloadPending = false
 	m.mu.Unlock()
 
 	for _, r := range refreshers {
@@ -182,32 +188,101 @@ func (m *LibraryMonitor) Stop() {
 	if w != nil {
 		_ = w.Close()
 	}
+	if reloadDoneCh != nil {
+		<-reloadDoneCh
+	}
 	if wasRunning && doneCh != nil {
 		<-doneCh
 	}
 }
 
 // Reload synchronizes watched directories with the current libraries table (called on Start and
-// whenever a library is created, updated, or deleted).
+// whenever a synchronous refresh is explicitly required).
 func (m *LibraryMonitor) Reload() {
 	m.mu.Lock()
-	w := m.watcher
-	if w == nil || m.disposed {
+	if m.watcher == nil || m.disposed {
 		m.mu.Unlock()
 		return
 	}
+	stopCh := m.stopCh
 	m.mu.Unlock()
+
+	m.reloadWithStop(stopCh)
+}
+
+// ReloadAsync schedules a background Reload so HTTP handlers (e.g. creating, updating, or deleting
+// a library) do not block on recursive directory walks. Concurrent requests are coalesced so at
+// most one reload runs at a time while guaranteeing the latest library state is applied.
+func (m *LibraryMonitor) ReloadAsync() {
+	m.mu.Lock()
+	if m.watcher == nil || m.disposed {
+		m.mu.Unlock()
+		return
+	}
+	if m.reloadRunning {
+		m.reloadPending = true
+		m.mu.Unlock()
+		return
+	}
+	m.reloadRunning = true
+	doneCh := make(chan struct{})
+	m.reloadDoneCh = doneCh
+	stopCh := m.stopCh
+	m.mu.Unlock()
+
+	go func() {
+		defer close(doneCh)
+		for {
+			m.reloadWithStop(stopCh)
+			m.mu.Lock()
+			if !m.reloadPending || m.watcher == nil || m.disposed {
+				m.reloadRunning = false
+				m.reloadPending = false
+				m.reloadDoneCh = nil
+				m.mu.Unlock()
+				return
+			}
+			m.reloadPending = false
+			m.mu.Unlock()
+		}
+	}()
+}
+
+// WaitReload blocks until any in-flight ReloadAsync pass completes.
+func (m *LibraryMonitor) WaitReload() {
+	for {
+		m.mu.Lock()
+		if !m.reloadRunning {
+			m.mu.Unlock()
+			return
+		}
+		doneCh := m.reloadDoneCh
+		m.mu.Unlock()
+		if doneCh != nil {
+			<-doneCh
+		}
+	}
+}
+
+func (m *LibraryMonitor) reloadWithStop(stopCh <-chan struct{}) {
+	m.reloadExecMu.Lock()
+	defer m.reloadExecMu.Unlock()
 
 	roots := m.collectEnabledRoots()
 
 	// Build desired directory set by recursively walking each enabled root.
 	desired := make(map[string]struct{}, 64)
 	for _, root := range roots {
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
 		if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
 			slog.Info("skipping realtime monitor for inaccessible path", "path", root)
 			continue
 		}
-		collectWatchDirs(root, root, desired)
+		collectWatchDirs(root, root, desired, stopCh)
 	}
 
 	m.mu.Lock()
@@ -507,8 +582,12 @@ func (m *LibraryMonitor) handleFSNotifyEvent(ev fsnotify.Event) {
 }
 
 func (m *LibraryMonitor) watchNewSubtree(dir string) {
+	m.mu.Lock()
+	stopCh := m.stopCh
+	m.mu.Unlock()
+
 	newDirs := make(map[string]struct{})
-	collectWatchDirs(dir, dir, newDirs)
+	collectWatchDirs(dir, dir, newDirs, stopCh)
 
 	m.mu.Lock()
 	w := m.watcher
@@ -629,7 +708,14 @@ func libraryAbsRoots(lib model.Library) []string {
 	return out
 }
 
-func collectWatchDirs(root, cur string, out map[string]struct{}) {
+func collectWatchDirs(root, cur string, out map[string]struct{}, stopCh <-chan struct{}) {
+	if stopCh != nil {
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
+	}
 	entries, err := os.ReadDir(cur)
 	if err != nil {
 		return
@@ -647,7 +733,7 @@ func collectWatchDirs(root, cur string, out map[string]struct{}) {
 		if ShouldIgnoreDirName(e.Name()) {
 			continue
 		}
-		collectWatchDirs(root, filepath.Join(cur, e.Name()), out)
+		collectWatchDirs(root, filepath.Join(cur, e.Name()), out, stopCh)
 	}
 }
 

@@ -157,3 +157,53 @@ func TestLibraryMonitor_RealtimeDebounceCoalesceAndSuppress(t *testing.T) {
 		t.Fatal("timed out waiting for webhook-reported flush")
 	}
 }
+
+func TestLibraryMonitor_ReloadAsyncCoalescesAndAppliesLatestState(t *testing.T) {
+	db := openMonitorTestDB(t)
+	root1 := t.TempDir()
+	root2 := t.TempDir()
+	subDir := filepath.Join(root2, "SubFolder")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mon := New(db, 60, nil)
+	if err := mon.Start(); err != nil {
+		t.Fatalf("start monitor: %v", err)
+	}
+	defer mon.Stop()
+
+	if st := mon.Status(); st.WatchedDirs != 0 {
+		t.Fatalf("expected 0 initial watched dirs, got %d", st.WatchedDirs)
+	}
+
+	p1, _ := json.Marshal([]string{root1})
+	if err := db.Gorm.Create(&model.Library{
+		ID:                    "lib-async-1",
+		Name:                  "Async1",
+		Kind:                  "movies",
+		PathsJSON:             string(p1),
+		EnableRealtimeMonitor: true,
+		Status:                "idle",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	mon.ReloadAsync()
+
+	// Update to root2 with a subdirectory while the first reload may still be running.
+	p2, _ := json.Marshal([]string{root2})
+	if err := db.Gorm.Model(&model.Library{}).Where("id = ?", "lib-async-1").Update("paths_json", string(p2)).Error; err != nil {
+		t.Fatal(err)
+	}
+	mon.ReloadAsync()
+	mon.ReloadAsync()
+	mon.WaitReload()
+
+	st := mon.Status()
+	if st.WatchedDirs != 2 {
+		t.Fatalf("expected 2 watched dirs (root2 + SubFolder), got %d (roots=%v)", st.WatchedDirs, st.WatchedRoots)
+	}
+	if len(st.WatchedRoots) != 1 || st.WatchedRoots[0] != root2 {
+		t.Fatalf("expected watched root %q, got %v", root2, st.WatchedRoots)
+	}
+}

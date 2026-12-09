@@ -184,7 +184,9 @@
       <n-form-item label="可见性">
         <n-checkbox v-model:checked="libForm.hidden">设为隐藏媒体库（仅管理员或授权用户可见）</n-checkbox>
       </n-form-item>
-      <n-button type="primary" block attr-type="submit">{{ editingLibId ? '保存修改' : '创建媒体库' }}</n-button>
+      <n-button type="primary" block attr-type="submit" :loading="saving" :disabled="saving">
+        {{ editingLibId ? '保存修改' : '创建媒体库' }}
+      </n-button>
     </n-form>
   </n-modal>
 
@@ -216,6 +218,7 @@ const { dash, loadLibrariesTab } = useAdminData()
 const show = ref(false)
 const showDirPicker = ref(false)
 const editingLibId = ref('')
+const saving = ref(false)
 
 const libForm = reactive({
   name: '',
@@ -287,6 +290,7 @@ function removeLibPath(idx: number) {
 }
 
 async function saveLibrary() {
+  if (saving.value) return
   if (!libForm.name.trim() || (libForm.kind !== 'boxsets' && libForm.paths.length === 0)) {
     message.warning('请填写媒体库名称并至少选择一个目录')
     return
@@ -307,20 +311,27 @@ async function saveLibrary() {
     scan_schedule: libForm.scan_schedule,
     metadata_options: libForm.metadata_options,
   }
-  if (editingLibId.value) {
-    const res = await apiFetch(`/api/admin/libraries/${editingLibId.value}`, { method: 'PUT', body: JSON.stringify(payload) })
-    const c = res?.consolidated
-    const merged = c ? (c.series_merged || 0) + (c.movies_merged || 0) + (c.episodes_merged || 0) : 0
-    message.success(merged > 0 ? `媒体库已更新，并自动合并 ${merged} 个重复项` : '媒体库已更新')
-  } else {
-    await apiFetch('/api/admin/libraries', { method: 'POST', body: JSON.stringify(payload) })
-    message.success('媒体库已创建')
+  saving.value = true
+  try {
+    if (editingLibId.value) {
+      const res = await apiFetch(`/api/admin/libraries/${editingLibId.value}`, { method: 'PUT', body: JSON.stringify(payload) })
+      const c = res?.consolidated
+      const merged = c ? (c.series_merged || 0) + (c.movies_merged || 0) + (c.episodes_merged || 0) : 0
+      message.success(merged > 0 ? `媒体库已更新，并自动合并 ${merged} 个重复项` : '媒体库已更新')
+    } else {
+      await apiFetch('/api/admin/libraries', { method: 'POST', body: JSON.stringify(payload) })
+      message.success('媒体库已创建')
+    }
+    show.value = false
+    invalidateApiCache('/api/web/home')
+    invalidateApiCache('/emby/')
+    window.dispatchEvent(new CustomEvent('emby-lite:home-settings-updated'))
+    await loadLibrariesTab()
+  } catch (e: any) {
+    message.error(e?.message || '保存媒体库失败')
+  } finally {
+    saving.value = false
   }
-  show.value = false
-  invalidateApiCache('/api/web/home')
-  invalidateApiCache('/emby/')
-  window.dispatchEvent(new CustomEvent('emby-lite:home-settings-updated'))
-  await loadLibrariesTab()
 }
 
 defineExpose({ openCreate, openEdit })
