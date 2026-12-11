@@ -135,7 +135,7 @@
             <template #icon><IconSettings class="w-4 h-4" aria-hidden="true" /></template>
             主屏幕设置
           </n-button>
-          <router-link v-if="auth.isAdmin" to="/admin?tab=libraries">
+          <router-link v-if="auth.isAdmin" to="/admin/media/libraries">
             <n-button size="small" quaternary type="primary">管理媒体库</n-button>
           </router-link>
         </SectionHeader>
@@ -146,7 +146,7 @@
           description="当前「我的媒体库」没有可展示的库，可在主屏幕设置中调整显示，或前往后台新建媒体库。"
         >
           <n-button secondary @click="showHomeSettings = true">主屏幕设置</n-button>
-          <n-button v-if="auth.isAdmin" type="primary" @click="router.push('/admin?tab=libraries')">
+          <n-button v-if="auth.isAdmin" type="primary" @click="router.push('/admin/media/libraries')">
             前往后台新建媒体库
           </n-button>
         </StateBlock>

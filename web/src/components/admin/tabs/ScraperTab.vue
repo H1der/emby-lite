@@ -141,7 +141,10 @@
         <template #header-extra>
           <div class="flex items-center gap-1.5">
             <n-button size="tiny" secondary :loading="savingRecentRefresh" @click="saveRecentRefresh">保存配置</n-button>
-            <n-button size="tiny" type="primary" :loading="runningRecentRefresh" @click="triggerRecentRefresh">⚡ 立即执行</n-button>
+            <n-button size="tiny" type="primary" :loading="runningRecentRefresh" @click="triggerRecentRefresh">
+              <template #icon><IconZap class="w-3.5 h-3.5" aria-hidden="true" /></template>
+              立即执行
+            </n-button>
           </div>
         </template>
         <n-form label-placement="top" size="small">
@@ -165,6 +168,9 @@
         </n-form>
       </n-card>
     </div>
+
+    <!-- MediaInfo Persistence, Prefetch & Blu-ray Probing -->
+    <AdminMediaInfoCard ref="mediaInfoRef" />
 
     <!-- Manual TMDB Search Modal -->
     <n-modal v-model:show="showManualSearchModal" preset="card" :title="`手动搜索 TMDB：${manualSearchTarget?.item_name || ''}`" class="max-w-xl">
@@ -202,6 +208,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useMessage } from 'naive-ui'
+import IconZap from '~icons/lucide/zap'
 import {
   apiFetch,
   invalidateApiCache,
@@ -210,9 +217,11 @@ import {
   updateScraperEnhanceConfig,
 } from '../../../api/client'
 import { useAdminData } from '../../../composables/useAdminData'
+import AdminMediaInfoCard from './AdminMediaInfoCard.vue'
 
 const message = useMessage()
 const { matchQueue, libraryOptions, tmdbStatus, tmdbForm, scraperEnh, recentRefresh } = useAdminData()
+const mediaInfoRef = ref<InstanceType<typeof AdminMediaInfoCard> | null>(null)
 
 const testingTMDB = ref(false)
 const savingScraperEnh = ref(false)
@@ -349,4 +358,10 @@ async function ignoreMatch(itemId: string) {
   message.info('已忽略该条目')
   await loadMatchQueue()
 }
+
+async function load() {
+  await mediaInfoRef.value?.load()
+}
+
+defineExpose({ load })
 </script>

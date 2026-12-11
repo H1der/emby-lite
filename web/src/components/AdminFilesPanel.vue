@@ -219,5 +219,10 @@ async function removeEntry(entry: any) {
   }
 }
 
+async function load() {
+  await browse(current.value)
+}
+
+defineExpose({ load })
 onMounted(() => browse(''))
 </script>

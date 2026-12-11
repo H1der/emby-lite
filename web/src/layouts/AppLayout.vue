@@ -20,7 +20,7 @@
           </span>
           <span v-if="!railMode" class="min-w-0">
             <span class="block font-semibold text-sm text-ink truncate leading-tight">{{ auth.serverName }}</span>
-            <span class="block text-[11px] text-ink-muted truncate">直连影视库</span>
+            <span class="block text-[11px] text-ink-muted truncate">{{ isAdminRoute ? '管理控制台' : '直连影视库' }}</span>
           </span>
         </router-link>
         <button
@@ -35,90 +35,96 @@
         </button>
       </div>
 
-      <!-- Navigation -->
-      <nav class="flex-1 overflow-y-auto px-2 py-3 space-y-4" aria-label="主导航">
-        <ul class="space-y-0.5">
-          <li>
-            <router-link
-              to="/"
-              class="nav-item"
-              :class="{ 'nav-item-active': route.name === 'home' }"
-              :title="railMode ? '首页发现' : undefined"
-              :aria-current="route.name === 'home' ? 'page' : undefined"
-            >
-              <i-lucide-house class="nav-icon" aria-hidden="true" />
-              <span v-if="!railMode" class="truncate">首页发现</span>
-            </router-link>
-          </li>
-          <li>
-            <router-link
-              :to="{ name: 'library', params: { id: 'all' } }"
-              class="nav-item"
-              :class="{ 'nav-item-active': isAllLibrary }"
-              :title="railMode ? '全部影视' : undefined"
-              :aria-current="isAllLibrary ? 'page' : undefined"
-            >
-              <i-lucide-film class="nav-icon" aria-hidden="true" />
-              <span v-if="!railMode" class="truncate">全部影视</span>
-            </router-link>
-          </li>
-          <li>
-            <router-link
-              :to="{ name: 'library', params: { id: 'all' }, query: { fav: '1' } }"
-              class="nav-item"
-              :class="{ 'nav-item-active': isFavorites }"
-              :title="railMode ? '我的收藏' : undefined"
-              :aria-current="isFavorites ? 'page' : undefined"
-            >
-              <i-lucide-heart class="nav-icon" aria-hidden="true" />
-              <span v-if="!railMode" class="truncate">我的收藏</span>
-            </router-link>
-          </li>
-        </ul>
-
-        <!-- Media libraries -->
-        <div v-if="libraries.length > 0">
-          <p v-if="!railMode" class="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
-            媒体库
-          </p>
-          <hr v-else class="border-[var(--border)] mx-1 my-2" />
-          <ul class="space-y-0.5">
-            <li v-for="lib in libraries" :key="lib.Id">
-              <router-link
-                :to="{ name: 'library', params: { id: lib.Id } }"
-                class="nav-item"
-                :class="{ 'nav-item-active': isLibrary(lib.Id) }"
-                :title="railMode ? lib.Name : undefined"
-                :aria-current="isLibrary(lib.Id) ? 'page' : undefined"
-              >
-                <component :is="libraryIcon(lib)" class="nav-icon" aria-hidden="true" />
-                <span v-if="!railMode" class="truncate">{{ lib.Name }}</span>
-              </router-link>
-            </li>
-          </ul>
-        </div>
-
-        <!-- Admin -->
-        <div v-if="auth.isAdmin">
-          <p v-if="!railMode" class="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
-            系统管理
-          </p>
-          <hr v-else class="border-[var(--border)] mx-1 my-2" />
+      <!-- Navigation: context-switched between Admin Console 2-level nav and Media Library nav -->
+      <nav
+        class="flex-1 overflow-y-auto px-2 py-3 space-y-4"
+        :aria-label="isAdminRoute ? '管理控制台导航' : '主导航'"
+      >
+        <AdminSidebarNav v-if="isAdminRoute && auth.isAdmin" :rail-mode="railMode" />
+        <template v-else>
           <ul class="space-y-0.5">
             <li>
               <router-link
-                to="/admin"
+                to="/"
                 class="nav-item"
-                :class="{ 'nav-item-active': route.name === 'admin' }"
-                :title="railMode ? '管理控制台' : undefined"
-                :aria-current="route.name === 'admin' ? 'page' : undefined"
+                :class="{ 'nav-item-active': route.name === 'home' }"
+                :title="railMode ? '首页发现' : undefined"
+                :aria-current="route.name === 'home' ? 'page' : undefined"
               >
-                <i-lucide-settings class="nav-icon" aria-hidden="true" />
-                <span v-if="!railMode" class="truncate">管理控制台</span>
+                <i-lucide-house class="nav-icon" aria-hidden="true" />
+                <span v-if="!railMode" class="truncate">首页发现</span>
+              </router-link>
+            </li>
+            <li>
+              <router-link
+                :to="{ name: 'library', params: { id: 'all' } }"
+                class="nav-item"
+                :class="{ 'nav-item-active': isAllLibrary }"
+                :title="railMode ? '全部影视' : undefined"
+                :aria-current="isAllLibrary ? 'page' : undefined"
+              >
+                <i-lucide-film class="nav-icon" aria-hidden="true" />
+                <span v-if="!railMode" class="truncate">全部影视</span>
+              </router-link>
+            </li>
+            <li>
+              <router-link
+                :to="{ name: 'library', params: { id: 'all' }, query: { fav: '1' } }"
+                class="nav-item"
+                :class="{ 'nav-item-active': isFavorites }"
+                :title="railMode ? '我的收藏' : undefined"
+                :aria-current="isFavorites ? 'page' : undefined"
+              >
+                <i-lucide-heart class="nav-icon" aria-hidden="true" />
+                <span v-if="!railMode" class="truncate">我的收藏</span>
               </router-link>
             </li>
           </ul>
-        </div>
+
+          <!-- Media libraries -->
+          <div v-if="libraries.length > 0">
+            <p v-if="!railMode" class="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+              媒体库
+            </p>
+            <hr v-else class="border-[var(--border)] mx-1 my-2" />
+            <ul class="space-y-0.5">
+              <li v-for="lib in libraries" :key="lib.Id">
+                <router-link
+                  :to="{ name: 'library', params: { id: lib.Id } }"
+                  class="nav-item"
+                  :class="{ 'nav-item-active': isLibrary(lib.Id) }"
+                  :title="railMode ? lib.Name : undefined"
+                  :aria-current="isLibrary(lib.Id) ? 'page' : undefined"
+                >
+                  <component :is="libraryIcon(lib)" class="nav-icon" aria-hidden="true" />
+                  <span v-if="!railMode" class="truncate">{{ lib.Name }}</span>
+                </router-link>
+              </li>
+            </ul>
+          </div>
+
+          <!-- Admin -->
+          <div v-if="auth.isAdmin">
+            <p v-if="!railMode" class="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+              管理入口
+            </p>
+            <hr v-else class="border-[var(--border)] mx-1 my-2" />
+            <ul class="space-y-0.5">
+              <li>
+                <router-link
+                  to="/admin/overview"
+                  class="nav-item"
+                  :class="{ 'nav-item-active': isAdminRoute }"
+                  :title="railMode ? '管理控制台' : undefined"
+                  :aria-current="isAdminRoute ? 'page' : undefined"
+                >
+                  <i-lucide-settings class="nav-icon" aria-hidden="true" />
+                  <span v-if="!railMode" class="truncate">管理控制台</span>
+                </router-link>
+              </li>
+            </ul>
+          </div>
+        </template>
       </nav>
 
       <!-- Footer -->
@@ -155,7 +161,7 @@
           <button
             type="button"
             class="md:hidden w-9 h-9 rounded-md flex items-center justify-center text-ink-secondary hover:bg-[var(--surface-hover)] transition shrink-0"
-            aria-label="打开媒体库菜单"
+            :aria-label="isAdminRoute ? '打开管理菜单' : '打开媒体库菜单'"
             @click="mobileDrawerOpen = true"
           >
             <i-lucide-menu class="w-5 h-5" aria-hidden="true" />
@@ -184,7 +190,7 @@
             <!-- Live task capsule (background was a dead Tailwind class before) -->
             <router-link
               v-if="auth.isAdmin && activeTask"
-              to="/admin?tab=tasks"
+              to="/admin/ops/tasks"
               class="hidden sm:flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs font-medium max-w-[260px] transition"
               style="background: var(--accent-soft); border: 1px solid var(--accent); color: var(--accent)"
             >
@@ -268,22 +274,29 @@
       </ul>
     </nav>
 
-    <!-- Mobile drawer -->
+    <!-- Mobile drawer: switches to 2-level admin menu when inside /admin -->
     <n-drawer v-model:show="mobileDrawerOpen" placement="left" :width="272">
-      <n-drawer-content :title="auth.serverName" closable>
-        <p class="text-[11px] font-semibold uppercase tracking-wide text-ink-muted mb-2">我的媒体库</p>
-        <ul class="space-y-0.5">
-          <li v-for="lib in libraries" :key="lib.Id">
-            <router-link
-              :to="{ name: 'library', params: { id: lib.Id } }"
-              class="nav-item"
-              @click="mobileDrawerOpen = false"
-            >
-              <component :is="libraryIcon(lib)" class="nav-icon" aria-hidden="true" />
-              <span class="truncate">{{ lib.Name }}</span>
-            </router-link>
-          </li>
-        </ul>
+      <n-drawer-content :title="isAdminRoute ? '管理控制台' : auth.serverName" closable>
+        <AdminSidebarNav
+          v-if="isAdminRoute && auth.isAdmin"
+          :rail-mode="false"
+          @navigate="mobileDrawerOpen = false"
+        />
+        <template v-else>
+          <p class="text-[11px] font-semibold uppercase tracking-wide text-ink-muted mb-2">我的媒体库</p>
+          <ul class="space-y-0.5">
+            <li v-for="lib in libraries" :key="lib.Id">
+              <router-link
+                :to="{ name: 'library', params: { id: lib.Id } }"
+                class="nav-item"
+                @click="mobileDrawerOpen = false"
+              >
+                <component :is="libraryIcon(lib)" class="nav-icon" aria-hidden="true" />
+                <span class="truncate">{{ lib.Name }}</span>
+              </router-link>
+            </li>
+          </ul>
+        </template>
         <template #footer>
           <div class="flex items-center justify-between w-full">
             <span class="text-xs text-ink-secondary">{{ auth.user?.Name }}</span>
@@ -320,6 +333,7 @@ import { apiFetchCached, getToken, invalidateApiCache } from '../api/client'
 import { useAuthStore } from '../stores/auth'
 import { useThemeStore } from '../stores/theme'
 import CommandSearchModal from '../components/CommandSearchModal.vue'
+import AdminSidebarNav from '../components/admin/AdminSidebarNav.vue'
 
 const auth = useAuthStore()
 const themeStore = useThemeStore()
@@ -337,6 +351,7 @@ let sse: EventSource | null = null
 const isDesktop = useMediaQuery('(min-width: 1024px)')
 const railMode = computed(() => themeStore.sidebarCollapsed || !isDesktop.value)
 
+const isAdminRoute = computed(() => route.matched.some((r) => Boolean(r.meta?.admin)))
 const isAllLibrary = computed(
   () => route.name === 'library' && route.params.id === 'all' && !route.query.fav,
 )
@@ -378,8 +393,8 @@ const mobileTabs = computed(() => [
           key: 'admin',
           label: '管理',
           icon: IconSettings,
-          to: { name: 'admin' },
-          active: route.name === 'admin',
+          to: '/admin/overview',
+          active: isAdminRoute.value,
         },
       ]
     : []),

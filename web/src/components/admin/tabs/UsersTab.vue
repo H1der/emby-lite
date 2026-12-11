@@ -42,8 +42,6 @@
       </n-card>
     </div>
 
-    <AdminAccessPanel :libraries="libraries" @changed="loadUsersTab" />
-
     <n-modal v-model:show="showUserModal" preset="card" :title="editingUserId ? '编辑用户权限' : '新建用户'" class="max-w-md">
       <n-form @submit.prevent="saveUser">
         <n-form-item label="用户名">
@@ -83,12 +81,11 @@ import { useMessage } from 'naive-ui'
 import { apiFetch } from '../../../api/client'
 import { useConfirm } from '../../../composables/useConfirm'
 import { useAdminData } from '../../../composables/useAdminData'
-import AdminAccessPanel from '../../AdminAccessPanel.vue'
 import HomeScreenSettingsModal from '../../HomeScreenSettingsModal.vue'
 
 const message = useMessage()
 const { confirmCatastrophic } = useConfirm()
-const { users, libraries, permissionGroups, libraryOptions, loadUsersTab } = useAdminData()
+const { users, permissionGroups, libraryOptions, loadUsersTab } = useAdminData()
 
 const showUserModal = ref(false)
 const showUserHomeSettings = ref(false)

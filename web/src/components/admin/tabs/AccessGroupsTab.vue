@@ -1,11 +1,13 @@
 <template>
-  <div class="space-y-6 mt-2 mx-auto w-full max-w-5xl">
-    <!-- Permission Groups -->
+  <div class="space-y-6 mx-auto w-full max-w-5xl">
     <n-card size="small" title="权限组模板">
       <template #header-extra>
         <n-button size="tiny" type="primary" @click="openCreateGroup">+ 新建权限组</n-button>
       </template>
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+      <div v-if="groups.length === 0" class="py-8 text-center text-sm text-ink-muted">
+        暂无权限组模板
+      </div>
+      <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-3">
         <div
           v-for="g in groups"
           :key="g.id"
@@ -32,60 +34,6 @@
         </div>
       </div>
     </n-card>
-
-    <!-- Devices & Active Sessions -->
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      <n-card size="small" title="历史登录设备">
-        <template #header-extra>
-          <n-button size="tiny" secondary @click="load">刷新</n-button>
-        </template>
-        <div v-if="devices.length === 0" class="py-6 text-center text-xs text-ink-muted">暂无设备记录</div>
-        <div v-else class="space-y-2 max-h-80 overflow-y-auto">
-          <div
-            v-for="d in devices"
-            :key="d.user_id + ':' + d.device_id"
-            class="rounded-xl neu-inset p-3 flex items-center justify-between gap-2"
-          >
-            <div class="min-w-0">
-              <div class="text-xs font-semibold text-ink truncate">
-                {{ d.username || d.user_id }} · {{ d.client }} ({{ d.device_name }})
-                <n-tag v-if="d.blocked" size="tiny" type="error" class="ml-1">已封禁</n-tag>
-              </div>
-              <div class="text-xs text-ink-muted">
-                IP: {{ d.ip }} · 最近活跃：{{ formatTime(d.last_seen_at) }}
-              </div>
-            </div>
-            <div class="flex items-center gap-1 shrink-0">
-              <n-button size="tiny" secondary @click="toggleBlock(d)">
-                {{ d.blocked ? '解封' : '封禁' }}
-              </n-button>
-              <n-button size="tiny" type="error" quaternary @click="removeDevice(d)">踢下线</n-button>
-            </div>
-          </div>
-        </div>
-      </n-card>
-
-      <n-card size="small" title="活跃播放会话">
-        <div v-if="sessions.length === 0" class="py-6 text-center text-xs text-ink-muted">当前无活跃播放</div>
-        <div v-else class="space-y-2 max-h-80 overflow-y-auto">
-          <div
-            v-for="s in sessions"
-            :key="s.play_session_id"
-            class="rounded-xl neu-inset p-3 flex items-center justify-between gap-2"
-          >
-            <div class="min-w-0">
-              <div class="text-xs font-semibold text-ink truncate">
-                {{ s.username }} 正在观看：{{ s.item_name || s.item_id }}
-              </div>
-              <div class="text-xs text-ink-muted">
-                {{ s.client }} ({{ s.device_name }}) · {{ s.is_paused ? '已暂停' : '播放中' }}
-              </div>
-            </div>
-            <n-button size="tiny" type="error" secondary @click="killSession(s.play_session_id)">终止</n-button>
-          </div>
-        </div>
-      </n-card>
-    </div>
 
     <!-- Permission Group Modal -->
     <n-modal
@@ -134,22 +82,19 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { onMounted, reactive, ref } from 'vue'
 import {
   NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NTag, useMessage,
 } from 'naive-ui'
-import { apiFetch } from '../api/client'
-import { useConfirm } from '../composables/useConfirm'
+import { apiFetch } from '../../../api/client'
+import { useConfirm } from '../../../composables/useConfirm'
+import { useAdminData } from '../../../composables/useAdminData'
 
-const props = defineProps<{ libraries: any[] }>()
-const emit = defineEmits<{ (e: 'changed'): void }>()
 const message = useMessage()
 const { confirmAction } = useConfirm()
+const { libraryOptions, permissionGroups } = useAdminData()
 
 const groups = ref<any[]>([])
-const devices = ref<any[]>([])
-const sessions = ref<any[]>([])
-
 const showGroupModal = ref(false)
 const editingGroupId = ref('')
 const groupForm = reactive({
@@ -163,21 +108,10 @@ const groupForm = reactive({
   library_ids: [] as string[],
 })
 
-const libraryOptions = computed(() => props.libraries.map((l) => ({ label: l.name, value: l.id })))
-
-function formatTime(iso: string) {
-  return iso ? new Date(iso).toLocaleString() : ''
-}
-
 async function load() {
-  const [g, d, s] = await Promise.all([
-    apiFetch('/api/admin/permission-groups'),
-    apiFetch('/api/admin/devices'),
-    apiFetch('/api/admin/sessions'),
-  ])
+  const g = await apiFetch('/api/admin/permission-groups')
   groups.value = g.items || []
-  devices.value = d.items || []
-  sessions.value = s.items || []
+  permissionGroups.value = groups.value
 }
 
 function openCreateGroup() {
@@ -220,7 +154,6 @@ async function saveGroup() {
   }
   showGroupModal.value = false
   await load()
-  emit('changed')
 }
 
 async function deleteGroup(id: string) {
@@ -234,41 +167,8 @@ async function deleteGroup(id: string) {
   await apiFetch(`/api/admin/permission-groups/${id}`, { method: 'DELETE' })
   message.success('权限组已删除')
   await load()
-  emit('changed')
 }
 
-async function toggleBlock(d: any) {
-  await apiFetch(`/api/admin/devices/${d.user_id}/${encodeURIComponent(d.device_id)}/block`, {
-    method: 'POST',
-    body: JSON.stringify({ blocked: !d.blocked }),
-  })
-  message.success(d.blocked ? '设备已解封' : '设备已封禁并注销登录')
-  await load()
-}
-
-async function removeDevice(d: any) {
-  const ok = await confirmAction({
-    title: '移除设备',
-    content: `将把设备「${d.device_name || d.device_id}」踢下线并删除其记录，该设备需要重新登录。`,
-    positiveText: '踢下线',
-  })
-  if (!ok) return
-  await apiFetch(`/api/admin/devices/${d.user_id}/${encodeURIComponent(d.device_id)}`, { method: 'DELETE' })
-  message.success('已踢下线并移除设备记录')
-  await load()
-}
-
-async function killSession(sid: string) {
-  const ok = await confirmAction({
-    title: '终止播放会话',
-    content: '正在播放的客户端会被立即中断。',
-    positiveText: '终止',
-  })
-  if (!ok) return
-  await apiFetch(`/api/admin/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' })
-  message.success('播放会话已终止')
-  await load()
-}
-
+defineExpose({ load })
 onMounted(load)
 </script>

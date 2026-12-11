@@ -252,7 +252,7 @@ emby-lite/
 
 ## 8. Vue 3 前端信息架构与路由规划
 
-前端分为 **媒体消费端**（暗色影视风，类似 Emby/Infuse 体验）和 **管理控制台**（基于 Naive UI 的清晰多页签后台），通过 `go:embed` 静态嵌入后端。
+前端分为 **媒体消费端**（暗色影视风，类似 Emby/Infuse 体验）和 **管理控制台**（基于 Naive UI 的侧栏上下文切换二级导航后台，一级菜单永久冻结为 6 大领域，见 `docs/adr/0001-frozen-admin-taxonomy.md`），通过 `go:embed` 静态嵌入后端。
 
 ### 8.1 路由结构
 
@@ -264,15 +264,12 @@ emby-lite/
 | | `/item/:id` | 电影/剧集详情（海报/背景、演职员、多版本源信息、季/集切换、收藏/已看、播放与外部播放器调起） |
 | | `/play/:id` | Web 原生 `<video>` 直出播放器（支持浏览器原生格式 + VTT/ASS 字幕、进度心跳、片头跳过按钮、不兼容时引导调起外部播放器或复制直链） |
 | | `/search`、`/favorites`、`/person/:id`、`/profile` | 全局搜索、我的收藏、人物作品页、个人资料/密码/我的设备 |
-| **管理控制台** | `/admin/dashboard` | 系统概览、媒体库统计、实时任务流（SSE）、活跃播放会话监控 |
-| | `/admin/libraries` | 物理媒体库 CRUD、多路径选择器、虚拟库/组合库管理、封面拼贴预览与上传 |
-| | `/admin/tasks` | 扫库计划、全量/增量扫描控制、后台任务队列与失败重试 |
-| | `/admin/scraper` | TMDB 配置与连接测试、刮削策略、**人工匹配队列**（候选海报并列对比） |
-| | `/admin/metadata/:id` | 元数据精细编辑、**字段级锁定开关**、图片上传/切换、片头片尾时间点编辑 |
-| | `/admin/users` | 用户管理、**权限组模板**、库级可见性矩阵、下载开关、历史设备与踢下线 |
-| | `/admin/files` | 受限 Web 文件管理器（目录树、重命名、移动、新建目录、上传/下载） |
-| | `/admin/migration` | Emby 旧 SQLite 迁移向导（指定路径 → 预检 → 入队执行，向导内轮询显示条目级进度并可取消）与数据备份/恢复 |
-| | `/admin/settings` | 服务名称/端口/代理、API Key 管理、图片与探测策略、缓存状态（Redis/内存）、审计日志与实时应用日志 |
+| **管理控制台** | `/admin/overview` | **概览**（冻结一级直达）：系统 KPI、运行环境引擎能力、图片与热缓存统计清理 |
+| | `/admin/media/{libraries,virtual,metadata,files}` | **媒体管理**：物理媒体库 CRUD 与封面拼贴、虚拟库、TMDB 刮削/人工匹配/豆瓣/MediaInfo 持久化、受限 Web 文件管理与深度删除策略 |
+| | `/admin/playback/{strm302,intro,display,danmaku}` | **播放与体验**：STRM 302 解析管线与在线测试、片头片尾跳过标记（IntroMarker）与自动检测引擎、播放/详情展示与搜索/跨库多版本、Web 播放器弹幕 |
+| | `/admin/access/{users,groups,sessions,api-keys}` | **用户与访问**：用户管理与主屏幕设置、权限组模板、历史设备封禁与活跃播放会话监控、API Key 管理 |
+| | `/admin/ops/{tasks,logs,backup,migration}` | **运维监控**：SSE 实时后台任务队列、系统环形运行日志与管理员审计日志、数据库备份恢复与一键维护、Emby 旧库预检与整库迁移 |
+| | `/admin/settings/{general,network,notifications}` | **系统设置**：基础配置（服务器名/Emby 元数据目录/监控与定时扫描）、按域名分流代理与 UDP 7359 局域网发现、通知策略与 Webhook（旧 `/admin?tab=*` 路由自动重定向兼容） |
 
 ---
 

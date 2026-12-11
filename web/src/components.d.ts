@@ -8,12 +8,8 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
-    AdminAccessPanel: typeof import('./components/AdminAccessPanel.vue')['default']
-    AdminEnhancePanel: typeof import('./components/AdminEnhancePanel.vue')['default']
     AdminFilesPanel: typeof import('./components/AdminFilesPanel.vue')['default']
-    AdminOpsPanel: typeof import('./components/AdminOpsPanel.vue')['default']
     AdminStrm302Panel: typeof import('./components/AdminStrm302Panel.vue')['default']
-    AdminVirtualAndIntro: typeof import('./components/AdminVirtualAndIntro.vue')['default']
     AdminWebhooksPanel: typeof import('./components/AdminWebhooksPanel.vue')['default']
     ArtVideoPlayer: typeof import('./components/ArtVideoPlayer.vue')['default']
     AuthShell: typeof import('./components/AuthShell.vue')['default']

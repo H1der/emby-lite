@@ -1,0 +1,100 @@
+<template>
+  <n-card size="small" title="受控白名单深度删除策略 (DeepDelete)">
+    <template #header-extra>
+      <n-button size="tiny" type="primary" :loading="ddSaving" @click="saveDeepDeleteCfg">保存安全策略</n-button>
+    </template>
+    <div class="rounded-2xl neu-inset p-3.5 space-y-2.5">
+      <div class="flex items-center justify-between gap-2">
+        <div>
+          <div class="text-sm font-semibold text-ink">允许管理员执行深度物理删除 (DeepDelete)</div>
+          <div class="text-xs text-ink-muted">
+            默认关闭。开启后仅允许删除位于「媒体库根目录 ∪ 下方额外白名单」内的媒体文件、伴生文件与空父目录，严格禁止符号链接越界与根目录删除。
+          </div>
+        </div>
+        <n-switch v-model:value="ddCfg.enable_deep_delete" aria-label="允许管理员执行深度物理删除" />
+      </div>
+      <div class="space-y-1.5 pt-1 border-t border-[var(--border)]">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-medium text-ink-secondary">额外允许删除的白名单目录</span>
+          <n-button size="tiny" dashed @click="pickerOpen = true">+ 添加目录</n-button>
+        </div>
+        <div v-if="ddCfg.deep_delete_allowed_paths.length === 0" class="text-xs text-ink-muted">
+          未添加额外白名单（默认仅覆盖各媒体库配置的物理根目录）
+        </div>
+        <div
+          v-for="(p, idx) in ddCfg.deep_delete_allowed_paths"
+          :key="p"
+          class="flex items-center justify-between gap-2 rounded-xl glass-card px-2.5 py-1 text-xs font-mono"
+        >
+          <span class="truncate">{{ p }}</span>
+          <n-button size="tiny" type="error" quaternary @click="ddCfg.deep_delete_allowed_paths.splice(idx, 1)">
+            移除
+          </n-button>
+        </div>
+      </div>
+    </div>
+
+    <DirectoryPicker
+      v-model:show="pickerOpen"
+      title="选择允许深度删除的白名单目录"
+      :selected-paths="ddCfg.deep_delete_allowed_paths"
+      @select="onPickerSelect"
+    />
+  </n-card>
+</template>
+
+<script setup lang="ts">
+import { onMounted, reactive, ref } from 'vue'
+import { NButton, NCard, NSwitch, useMessage } from 'naive-ui'
+import { getEnhanceConfig, updateEnhanceConfig } from '../../../api/client'
+import DirectoryPicker from '../../DirectoryPicker.vue'
+
+const message = useMessage()
+const pickerOpen = ref(false)
+const ddSaving = ref(false)
+const ddCfg = reactive({
+  enable_deep_delete: false,
+  deep_delete_allowed_paths: [] as string[],
+})
+
+function onPickerSelect(path: string) {
+  if (path && !ddCfg.deep_delete_allowed_paths.includes(path)) {
+    ddCfg.deep_delete_allowed_paths.push(path)
+  }
+  pickerOpen.value = false
+}
+
+async function load() {
+  const enh = await getEnhanceConfig().catch(() => null)
+  if (enh) {
+    ddCfg.enable_deep_delete = Boolean(enh.enable_deep_delete)
+    ddCfg.deep_delete_allowed_paths = Array.isArray(enh.deep_delete_allowed_paths)
+      ? [...enh.deep_delete_allowed_paths]
+      : []
+  }
+}
+
+async function saveDeepDeleteCfg() {
+  ddSaving.value = true
+  try {
+    const latest = await getEnhanceConfig()
+    const saved = await updateEnhanceConfig({
+      ...latest,
+      enable_deep_delete: ddCfg.enable_deep_delete,
+      deep_delete_allowed_paths: ddCfg.deep_delete_allowed_paths,
+    })
+    ddCfg.enable_deep_delete = Boolean(saved.enable_deep_delete)
+    ddCfg.deep_delete_allowed_paths = Array.isArray(saved.deep_delete_allowed_paths)
+      ? [...saved.deep_delete_allowed_paths]
+      : []
+    message.success('深度删除安全策略已保存')
+  } catch (e: any) {
+    message.error(e.message || '保存失败')
+  } finally {
+    ddSaving.value = false
+  }
+}
+
+defineExpose({ load })
+onMounted(load)
+</script>

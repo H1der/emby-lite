@@ -1,42 +1,5 @@
 <template>
-  <div class="space-y-6 mt-2 mx-auto w-full max-w-5xl">
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-    <!-- Virtual Libraries -->
-    <n-card size="small" title="虚拟库 / 组合库">
-      <template #header-extra>
-        <n-button size="tiny" type="primary" @click="openCreateVLib">+ 新建虚拟库</n-button>
-      </template>
-      <div v-if="vlibs.length === 0" class="py-8 text-center text-sm text-ink-muted">
-        暂无虚拟库（可按类型、评分、年份、多库组合动态聚合展示，并同步呈现在 Emby 客户端）
-      </div>
-      <div v-else class="space-y-3">
-        <div
-          v-for="vl in vlibs"
-          :key="vl.id"
-          class="rounded-2xl neu-inset p-3.5 flex flex-wrap items-center justify-between gap-2"
-        >
-          <div class="min-w-0">
-            <div class="font-semibold text-ink">
-              {{ vl.name }}
-              <n-tag size="tiny" :type="vl.enabled ? 'success' : 'default'" class="ml-1.5">
-                {{ vl.enabled ? '启用' : '停用' }}
-              </n-tag>
-            </div>
-            <div class="text-xs text-ink-muted mt-0.5 truncate">
-              类型：{{ (vl.rule?.genres || []).join('/') || '不限' }} ·
-              最低评分：{{ vl.rule?.min_rating || '不限' }} ·
-              年份：{{ vl.rule?.min_year || '*' }}–{{ vl.rule?.max_year || '*' }}
-            </div>
-          </div>
-          <div class="flex items-center gap-1.5">
-            <n-button size="tiny" secondary @click="generateCover(vl.id)">拼贴封面</n-button>
-            <n-button size="tiny" secondary @click="openEditVLib(vl)">编辑</n-button>
-            <n-button size="tiny" type="error" quaternary @click="deleteVLib(vl.id)">删除</n-button>
-          </div>
-        </div>
-      </div>
-    </n-card>
-
+  <div class="space-y-6 mx-auto w-full max-w-5xl">
     <!-- Intro / Credits Markers -->
     <n-card size="small" title="片头 / 片尾跳过标记（Emby 客户端 + Web 播放器）">
       <template #header-extra>
@@ -138,9 +101,8 @@
         </div>
       </div>
     </n-card>
-    </div>
 
-    <!-- Phase 2: Full Intro/Credits Auto-Detection, Online Providers & Playback Marking Engine -->
+    <!-- Intro/Credits Auto-Detection, Online Providers & Playback Marking Engine -->
     <n-card size="small" title="片头 / 片尾自动检测、在线片头库与播放行为打标">
       <template #header-extra>
         <div class="flex flex-wrap items-center gap-2">
@@ -161,7 +123,10 @@
             :disabled="!canSubmitMarkers"
             :title="canSubmitMarkers ? '把最近标记共享到在线片头库' : '需先填写 IntroDB 或 TheIntroDB API Key 才能共享上报（查询不需要）'"
             @click="triggerIntroSubmit"
-          >⬆ 共享最近标记</n-button>
+          >
+            <template #icon><IconUpload class="w-3.5 h-3.5" aria-hidden="true" /></template>
+            共享最近标记
+          </n-button>
           <n-button size="tiny" type="primary" :loading="savingIntroCfg" @click="saveIntroSkipCfg">保存引擎配置</n-button>
         </div>
       </template>
@@ -355,54 +320,6 @@
       </div>
     </n-card>
 
-    <!-- Virtual Library Modal -->
-    <n-modal
-      v-model:show="showVLibModal"
-      preset="card"
-      :title="editingVLibId ? '编辑虚拟库' : '新建虚拟库'"
-      class="max-w-lg max-h-[85vh] overflow-y-auto"
-    >
-      <n-form label-placement="top" size="small" @submit.prevent="saveVLib">
-        <n-form-item label="虚拟库名称">
-          <n-input v-model:value="vlibForm.name" aria-label="虚拟库名称" placeholder="例如：高分科幻 / 豆瓣精选" />
-        </n-form-item>
-        <n-form-item label="来源物理库（不选表示全部可见库）">
-          <n-select v-model:value="vlibForm.library_ids" multiple aria-label="来源物理库" :options="libraryOptions" />
-        </n-form-item>
-        <div class="grid grid-cols-2 gap-3">
-          <n-form-item label="条目类型">
-            <n-select v-model:value="vlibForm.item_types" multiple aria-label="条目类型" :options="typeOptions" />
-          </n-form-item>
-          <n-form-item label="类型筛选（逗号分隔）">
-            <n-input v-model:value="vlibForm.genresText" aria-label="类型筛选（逗号分隔）" placeholder="科幻, 悬疑" />
-          </n-form-item>
-          <n-form-item label="最低评分">
-            <n-input-number
-              v-model:value="vlibForm.min_rating"
-              aria-label="最低评分"
-              :min="0"
-              :max="10"
-              :step="0.5"
-              class="w-full"
-            />
-          </n-form-item>
-          <n-form-item label="默认排序">
-            <n-select v-model:value="vlibForm.sort_by" aria-label="默认排序" :options="sortOptions" />
-          </n-form-item>
-          <n-form-item label="起始年份">
-            <n-input-number v-model:value="vlibForm.min_year" aria-label="起始年份" :min="0" :max="2100" class="w-full" />
-          </n-form-item>
-          <n-form-item label="截止年份">
-            <n-input-number v-model:value="vlibForm.max_year" aria-label="截止年份" :min="0" :max="2100" class="w-full" />
-          </n-form-item>
-        </div>
-        <n-form-item>
-          <n-checkbox v-model:checked="vlibForm.enabled">在首页与 Emby 客户端中启用</n-checkbox>
-        </n-form-item>
-        <n-button type="primary" block attr-type="submit">保存虚拟库</n-button>
-      </n-form>
-    </n-modal>
-
     <!-- Intro Marker Modal -->
     <n-modal
       v-model:show="showIntroModal"
@@ -411,7 +328,6 @@
       class="max-w-lg max-h-[85vh] overflow-y-auto"
     >
       <n-form label-placement="top" size="small" @submit.prevent="saveIntro">
-        <!-- Pick the target by name; the ID is derived, never typed. -->
         <n-form-item label="搜索剧集 / 电影 / 单集">
           <div class="w-full space-y-2">
             <n-input
@@ -516,10 +432,10 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
-  NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NSwitch, NTag, useMessage,
+  NButton, NCard, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NSwitch, NTag, useMessage,
 } from 'naive-ui'
+import IconUpload from '~icons/lucide/upload'
 import {
-  apiFetch,
   deleteIntroMarker,
   getIntroMarkerSeasons,
   getIntroMarkerSources,
@@ -530,30 +446,15 @@ import {
   submitIntroSkipMarkers,
   updateIntroSkipConfig,
   upsertIntroMarker,
-} from '../api/client'
-import { useConfirm } from '../composables/useConfirm'
+} from '../../../api/client'
+import { useConfirm } from '../../../composables/useConfirm'
+import { useAdminData } from '../../../composables/useAdminData'
 
-const props = defineProps<{ libraries: any[] }>()
 const message = useMessage()
 const { confirmAction } = useConfirm()
+const { libraryOptions } = useAdminData()
 
-const vlibs = ref<any[]>([])
 const markers = ref<any[]>([])
-
-const showVLibModal = ref(false)
-const editingVLibId = ref('')
-const vlibForm = reactive({
-  name: '',
-  library_ids: [] as string[],
-  item_types: [] as string[],
-  genresText: '',
-  min_rating: 0,
-  min_year: 0,
-  max_year: 0,
-  sort_by: 'DateCreated',
-  enabled: true,
-})
-
 const showIntroModal = ref(false)
 const introForm = reactive({
   series_id: '',
@@ -564,9 +465,6 @@ const introForm = reactive({
   credits_start_secs: 0,
 })
 
-// --- Marker list: server-side search/filter/pagination -------------------
-// A marker row carries the resolved series/episode names, so the list shows
-// "斗罗大陆 · S01E05 觉醒" instead of a bare 32-char item ID.
 const loadingMarkers = ref(false)
 const markerTotal = ref(0)
 const markerOffset = ref(0)
@@ -635,13 +533,11 @@ function scopeTagType(scope?: string): 'info' | 'success' | 'warning' | 'default
   }
 }
 
-/** The raw ID kept as a secondary hint, since advanced users still need it. */
 function markerIdHint(m: any): string {
   if (m.scope === 'season') return `剧集 ${m.series_id || '—'}`
   return `条目 ${m.item_id || '—'}`
 }
 
-// --- Add-marker target picker -------------------------------------------
 const targetQuery = ref('')
 const targetResults = ref<any[]>([])
 const searchingTargets = ref(false)
@@ -653,15 +549,12 @@ const savingMarker = ref(false)
 const selectedTargetScope = computed(() => {
   const t = selectedTarget.value
   if (!t) {
-    // Fall back to what the raw IDs imply when the operator typed IDs manually.
     if (introForm.item_id.trim()) return 'episode'
     return 'season'
   }
   return t.type === 'Series' ? 'season' : t.type === 'Movie' ? 'movie' : 'episode'
 })
 
-// Seasons that really exist for the selected series, so the operator picks a
-// real season number instead of guessing.
 const seasonOptions = ref<{ label: string; value: number }[]>([])
 
 async function loadSeasons(seriesId: string) {
@@ -674,7 +567,6 @@ async function loadSeasons(seriesId: string) {
       label: r.label || `第 ${r.season_num} 季`,
       value: Number(r.season_num),
     }))
-    // Default to the first real season when the current pick is not present.
     if (seasonOptions.value.length > 0 && !seasonOptions.value.some((o) => o.value === introForm.season_num)) {
       introForm.season_num = seasonOptions.value[0].value
     }
@@ -683,17 +575,6 @@ async function loadSeasons(seriesId: string) {
   }
 }
 
-const libraryOptions = computed(() => props.libraries.map((l) => ({ label: l.name, value: l.id })))
-const typeOptions = [
-  { label: '电影 (Movie)', value: 'Movie' },
-  { label: '剧集 (Series)', value: 'Series' },
-]
-const sortOptions = [
-  { label: '最近添加', value: 'DateCreated' },
-  { label: '评分最高', value: 'CommunityRating' },
-  { label: '按年份', value: 'ProductionYear' },
-  { label: '按名称', value: 'SortName' },
-]
 const markerModeOptions = [
   { label: '仅当前集 (CurrentOnly)', value: 'CurrentOnly' },
   { label: '补齐同季缺失集 (FillMissing)', value: 'FillMissing' },
@@ -729,12 +610,6 @@ const introCfg = reactive<any>({
   submit_window_days: 7,
 })
 
-/**
- * The introskip config endpoint wraps its payload as `{ config, has_ffmpeg }`.
- * Copying that envelope straight into the form would leave every real field
- * untouched (so switches snapped back to off and typed keys vanished on save),
- * which is why the config is unwrapped here in one place.
- */
 function applyIntroConfigResponse(res: any) {
   if (!res) return
   const cfg = res.config ?? res
@@ -745,16 +620,11 @@ function applyIntroConfigResponse(res: any) {
 }
 
 async function load() {
-  const [vl, ic] = await Promise.all([
-    apiFetch('/api/admin/virtual-libraries'),
-    getIntroSkipConfig().catch(() => null),
-  ])
-  vlibs.value = vl.items || []
+  const ic = await getIntroSkipConfig().catch(() => null)
   applyIntroConfigResponse(ic)
   await Promise.all([reloadMarkers(0), loadMarkerSources()])
 }
 
-/** Reloads one page of markers with the current search/filter state. */
 async function reloadMarkers(offset = markerOffset.value) {
   loadingMarkers.value = true
   try {
@@ -762,7 +632,8 @@ async function reloadMarkers(offset = markerOffset.value) {
       q: markerFilters.q,
       scope: markerFilters.scope,
       source: markerFilters.source,
-      library_id: markerFilters.library_id || 'all',      offset,
+      library_id: markerFilters.library_id || 'all',
+      offset,
       limit: markerPageSize,
     })
     markers.value = res.items || []
@@ -784,7 +655,6 @@ async function loadMarkerSources() {
     const res = await getIntroMarkerSources()
     markerSources.value = res.items || []
   } catch {
-    // The source filter is optional; keep the default "all" option on failure.
     markerSources.value = []
   }
 }
@@ -796,8 +666,6 @@ function resetMarkerFilters() {
   markerFilters.library_id = null
   reloadMarkers(0)
 }
-
-// --- Add-marker target picker -------------------------------------------
 
 function openIntroModal() {
   introForm.series_id = ''
@@ -849,13 +717,11 @@ async function runTargetSearch() {
 function selectTarget(t: any) {
   selectedTarget.value = t
   if (t.type === 'Series') {
-    // Season-scope rule: the marker applies to every episode of that season.
     introForm.series_id = t.id
     introForm.item_id = ''
     if (t.season_num > 0) introForm.season_num = t.season_num
     loadSeasons(t.id)
   } else {
-    // Episode/movie rule: item-level markers win over season rules.
     introForm.item_id = t.id
     introForm.series_id = ''
     seasonOptions.value = []
@@ -867,8 +733,6 @@ async function saveIntroSkipCfg() {
   savingIntroCfg.value = true
   try {
     const saved = await updateIntroSkipConfig(introCfg)
-    // Re-apply from the saved payload so the form reflects what the server
-    // actually stored (clamped numbers, normalized URLs, new has_*_api_key).
     applyIntroConfigResponse(saved)
     message.success('片头片尾引擎配置已保存')
   } catch (e: any) {
@@ -903,87 +767,9 @@ async function triggerIntroSubmit() {
   }
 }
 
-// Sharing needs a key on at least one provider; lookups never do.
 const canSubmitMarkers = computed(
   () => Boolean(introCfg.has_introdb_api_key) || Boolean(introCfg.has_theintrodb_api_key),
 )
-
-function openCreateVLib() {
-  editingVLibId.value = ''
-  vlibForm.name = ''
-  vlibForm.library_ids = []
-  vlibForm.item_types = []
-  vlibForm.genresText = ''
-  vlibForm.min_rating = 0
-  vlibForm.min_year = 0
-  vlibForm.max_year = 0
-  vlibForm.sort_by = 'DateCreated'
-  vlibForm.enabled = true
-  showVLibModal.value = true
-}
-
-function openEditVLib(vl: any) {
-  editingVLibId.value = vl.id
-  vlibForm.name = vl.name || ''
-  vlibForm.library_ids = [...(vl.rule?.library_ids || [])]
-  vlibForm.item_types = [...(vl.rule?.item_types || [])]
-  vlibForm.genresText = (vl.rule?.genres || []).join(', ')
-  vlibForm.min_rating = vl.rule?.min_rating || 0
-  vlibForm.min_year = vl.rule?.min_year || 0
-  vlibForm.max_year = vl.rule?.max_year || 0
-  vlibForm.sort_by = vl.rule?.sort_by || 'DateCreated'
-  vlibForm.enabled = Boolean(vl.enabled)
-  showVLibModal.value = true
-}
-
-async function saveVLib() {
-  if (!vlibForm.name.trim()) {
-    message.warning('请输入虚拟库名称')
-    return
-  }
-  const genres = vlibForm.genresText.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
-  const payload = {
-    name: vlibForm.name.trim(),
-    enabled: vlibForm.enabled,
-    rule: {
-      library_ids: vlibForm.library_ids,
-      item_types: vlibForm.item_types,
-      genres,
-      min_rating: vlibForm.min_rating || 0,
-      min_year: vlibForm.min_year || 0,
-      max_year: vlibForm.max_year || 0,
-      sort_by: vlibForm.sort_by,
-    },
-  }
-  if (editingVLibId.value) {
-    await apiFetch(`/api/admin/virtual-libraries/${editingVLibId.value}`, { method: 'PUT', body: JSON.stringify(payload) })
-    message.success('虚拟库已更新')
-  } else {
-    await apiFetch('/api/admin/virtual-libraries', { method: 'POST', body: JSON.stringify(payload) })
-    message.success('虚拟库已创建')
-  }
-  showVLibModal.value = false
-  await load()
-}
-
-async function deleteVLib(id: string) {
-  const vl = vlibs.value.find((x: any) => x.id === id)
-  const ok = await confirmAction({
-    title: '删除虚拟库',
-    content: `将删除虚拟库「${vl?.name || id}」。仅移除聚合视图，源媒体库与文件不受影响。`,
-    positiveText: '删除',
-  })
-  if (!ok) return
-  await apiFetch(`/api/admin/virtual-libraries/${id}`, { method: 'DELETE' })
-  message.success('虚拟库已删除')
-  await load()
-}
-
-async function generateCover(id: string) {
-  const res = await apiFetch(`/api/admin/libraries/${id}/cover/generate`, { method: 'POST' })
-  message.success(`拼贴封面已生成（使用了 ${res.poster_count ?? 0} 张海报）`)
-  await load()
-}
 
 async function saveIntro() {
   const seriesId = introForm.series_id.trim()
@@ -1029,7 +815,6 @@ async function deleteMarker(id: string) {
   try {
     await deleteIntroMarker(id)
     message.success('标记已删除')
-    // Stay on the current page unless it just became empty.
     const nextOffset = markers.value.length === 1 && markerOffset.value > 0
       ? Math.max(0, markerOffset.value - markerPageSize)
       : markerOffset.value
@@ -1039,5 +824,6 @@ async function deleteMarker(id: string) {
   }
 }
 
+defineExpose({ load })
 onMounted(load)
 </script>
