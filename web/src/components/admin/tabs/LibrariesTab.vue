@@ -55,6 +55,7 @@
                   <n-tag v-if="lib.kind !== 'boxsets' && lib.metadata_options?.ingest_extract_mediainfo" size="tiny" type="info">入库提取MediaInfo</n-tag>
                   <n-tag v-if="lib.kind !== 'boxsets' && lib.metadata_options?.ingest_scan_intro" size="tiny" type="info">入库扫片头</n-tag>
                   <n-tag v-if="lib.kind !== 'boxsets' && lib.metadata_options?.enable_douban_role" size="tiny" type="success">豆瓣角色</n-tag>
+                  <n-tag v-if="lib.kind !== 'boxsets' && lib.metadata_options?.auto_add_to_collection" size="tiny" type="success">自动合集</n-tag>
                   <n-tag v-if="lib.hidden" size="tiny" type="warning">隐藏</n-tag>
                   <n-tag v-if="lib.show_in_my_media === false" size="tiny" type="warning">不显示:我的媒体库</n-tag>
                   <n-tag v-if="lib.show_in_resume === false" size="tiny" type="warning">不显示:继续观看</n-tag>

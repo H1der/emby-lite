@@ -16,6 +16,7 @@ import (
 	"emby-lite/internal/auth"
 	"emby-lite/internal/backup"
 	"emby-lite/internal/cache"
+	"emby-lite/internal/collections"
 	"emby-lite/internal/config"
 	"emby-lite/internal/cover"
 	"emby-lite/internal/danmaku"
@@ -251,6 +252,17 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		}, msg)
 	}
 
+	autoCollect := func() {
+		res, err := collections.AutoCollect(db)
+		if err != nil {
+			slog.Warn("auto collection warning", "err", err)
+		}
+		if res != nil && len(res.BoxSetIDs) > 0 {
+			scraperSvc.RefreshBoxSets(context.Background(), res.BoxSetIDs)
+			slog.Info("auto collections updated", "created", res.Created, "added", res.Added)
+		}
+	}
+
 	enqueueAutoScrape := func(libraryID string) {
 		if strings.TrimSpace(libraryID) == "" || !scraperSvc.Client().HasCredentials() {
 			return
@@ -286,6 +298,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		if err == nil && stats != nil && (stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 || stats.ItemsMoved > 0) {
 			enqueueAutoScrape(p.LibraryID)
 			enqueueAutoCovers(p.LibraryID)
+			autoCollect()
 		}
 		return err
 	})
@@ -303,6 +316,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		if err == nil && stats != nil && (stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 || stats.ItemsMoved > 0) {
 			enqueueAutoScrape(p.LibraryID)
 			enqueueAutoCovers(p.LibraryID)
+			autoCollect()
 		}
 		return err
 	})
@@ -331,6 +345,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 			report(progress, total, msg)
 		})
 		if err == nil {
+			autoCollect()
 			enqueueAutoCovers(p.LibraryID)
 		}
 		return err
@@ -995,6 +1010,11 @@ func registerEmbyRoutes(r *gin.Engine, h *emby.Handler) {
 		authed.GET("/search/hints", h.SearchHints)
 		authed.GET("/users/:userId/search/hints", h.SearchHints)
 
+		// Collections (BoxSets) management
+		authed.POST("/collections", h.CreateCollection)
+		authed.POST("/collections/:collectionId/items", h.AddToCollection)
+		authed.DELETE("/collections/:collectionId/items", h.RemoveFromCollection)
+
 		// TV Shows, Genres, Tags, Studios, Persons
 		authed.GET("/shows/:seriesId/seasons", h.GetSeasons)
 		authed.GET("/users/:userId/shows/:seriesId/seasons", h.GetSeasons)
@@ -1120,7 +1140,7 @@ var embyKeywords = map[string]bool{
 	"items": true, "root": true, "children": true, "latest": true, "resume": true, "counts": true,
 	"filters": true, "filters2": true, "similar": true, "instantmix": true, "images": true, "playbackinfo": true, "download": true,
 	"specialfeatures": true, "intros": true, "localtrailers": true, "thememedia": true, "themesongs": true, "themevideos": true, "thumbnailset": true,
-	"remoteimages": true, "providers": true,
+	"remoteimages": true, "providers": true, "collections": true,
 	"mediasegments": true, "search": true, "hints": true,
 	"userdata": true, "playeditems": true, "favoriteitems": true, "delete": true, "hidefromresume": true, "groupingoptions": true,
 	"shows": true, "series": true, "seasons": true, "episodes": true, "nextup": true, "upcoming": true, "missing": true,

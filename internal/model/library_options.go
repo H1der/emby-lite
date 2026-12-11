@@ -35,6 +35,7 @@ type LibraryMetadataOptions struct {
 	IngestRefreshMetadata  bool     `json:"ingest_refresh_metadata"`
 	IngestScanIntro        bool     `json:"ingest_scan_intro"`
 	EnableDoubanRole       bool     `json:"enable_douban_role"`
+	AutoAddToCollection bool `json:"auto_add_to_collection"`
 	MergeMoviesScope       string   `json:"merge_movies_scope,omitempty"` // folder | library | global
 	MergeSeriesScope       string   `json:"merge_series_scope,omitempty"` // library | global
 }
@@ -53,6 +54,7 @@ func DefaultLibraryMetadataOptions() LibraryMetadataOptions {
 		IngestRefreshMetadata:  false,
 		IngestScanIntro:        false,
 		EnableDoubanRole:       false,
+		AutoAddToCollection: false,
 		MergeMoviesScope:       "library",
 		MergeSeriesScope:       "library",
 	}
@@ -82,6 +84,7 @@ func (o LibraryMetadataOptions) Normalize() LibraryMetadataOptions {
 		IngestRefreshMetadata:  o.IngestRefreshMetadata,
 		IngestScanIntro:        o.IngestScanIntro,
 		EnableDoubanRole:       o.EnableDoubanRole,
+		AutoAddToCollection: o.AutoAddToCollection,
 		MergeMoviesScope:       movieScope,
 		MergeSeriesScope:       seriesScope,
 	}

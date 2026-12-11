@@ -1139,6 +1139,23 @@ func (h *Handler) GetItems(c *gin.Context) {
 		}
 	}
 
+	// CollapseBoxSetItems (Jellyfin/Emby): hide movies/series that belong to a visible
+	// collection and surface the collection itself instead.
+	if strings.EqualFold(queryCI(c, "CollapseBoxSetItems"), "true") && searchTerm == "" && idsParam == "" &&
+		!wantResumable && !wantFav && !wantPlayed && !wantUnplayed && !strings.HasPrefix(parentID, "vlib-") {
+		var parentBoxSets int64
+		if parentID != "" && parentID != "root" {
+			_ = h.db.Read().Model(&model.BoxSet{}).Where("id = ?", parentID).Count(&parentBoxSets).Error
+		}
+		if parentBoxSets == 0 {
+			memberQ := q.Session(&gorm.Session{}).Select("items.id")
+			q = h.db.Read().Model(&model.Item{}).
+				Where("items.soft_deleted_at IS NULL AND items.library_id IN ?", visibleIDs).
+				Where("((items.id IN (?) AND NOT EXISTS (SELECT 1 FROM box_set_items bsi JOIN items bs ON bs.id = bsi.box_set_id AND bs.soft_deleted_at IS NULL AND bs.library_id IN ? WHERE bsi.item_id = items.id)) OR items.id IN (SELECT bsi2.box_set_id FROM box_set_items bsi2 WHERE bsi2.item_id IN (?)))",
+					memberQ, visibleIDs, memberQ)
+		}
+	}
+
 	sortByParam := sortByRaw
 	if sortByParam == "" && defaultVirtualSort != "" {
 		sortByParam = defaultVirtualSort

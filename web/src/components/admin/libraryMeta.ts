@@ -62,6 +62,7 @@ export function defaultLibMetadataOptions() {
     ingest_refresh_metadata: false,
     ingest_scan_intro: false,
     enable_douban_role: false,
+    auto_add_to_collection: false,
     merge_movies_scope: 'library',
     merge_series_scope: 'library',
   }
@@ -90,6 +91,7 @@ export function normalizeLibMetadataOptions(raw: any) {
     ingest_refresh_metadata: Boolean(raw.ingest_refresh_metadata),
     ingest_scan_intro: Boolean(raw.ingest_scan_intro),
     enable_douban_role: Boolean(raw.enable_douban_role),
+    auto_add_to_collection: Boolean(raw.auto_add_to_collection),
     merge_movies_scope: raw.merge_movies_scope || 'library',
     merge_series_scope: raw.merge_series_scope || 'library',
   }

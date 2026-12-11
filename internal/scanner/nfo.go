@@ -46,6 +46,10 @@ type NFO struct {
 	} `xml:"uniqueid"`
 	TMDBID string `xml:"tmdbid"`
 	IMDBID string `xml:"imdbid"`
+
+	// Movie set (collection): <set><name>X</name></set> or legacy <set>X</set>.
+	Set              nfoSet `xml:"set"`
+	CollectionNumber string `xml:"collectionnumber"`
 	FileInfo struct {
 		StreamDetails struct {
 			Video []struct {
@@ -121,6 +125,20 @@ func (n *NFO) EffectiveDurationSeconds() float64 {
 		return n.Runtime * 60
 	}
 	return 0
+}
+
+// nfoSet is the movie <set> element in both Kodi and legacy form.
+type nfoSet struct {
+	Name string `xml:"name"`
+	Text string `xml:",chardata"`
+}
+
+// EffectiveCollectionName returns the collection (set) name declared in the NFO.
+func (n *NFO) EffectiveCollectionName() string {
+	if s := strings.TrimSpace(n.Set.Name); s != "" {
+		return s
+	}
+	return strings.TrimSpace(n.Set.Text)
 }
 
 func (n *NFO) ProviderIDs() map[string]string {

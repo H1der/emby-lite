@@ -166,6 +166,7 @@
           <n-checkbox v-model:checked="libForm.metadata_options.ingest_refresh_metadata">入库后自动刷新元数据</n-checkbox>
           <n-checkbox v-model:checked="libForm.metadata_options.ingest_scan_intro">新集入库自动扫描片头片尾</n-checkbox>
           <n-checkbox v-model:checked="libForm.metadata_options.enable_douban_role">启用豆瓣中文角色名补全</n-checkbox>
+          <n-checkbox v-if="libForm.kind === 'movies' || libForm.kind === 'mixed'" v-model:checked="libForm.metadata_options.auto_add_to_collection">自动将同系列电影归入合集</n-checkbox>
         </div>
       </n-form-item>
       <n-form-item label="展示范围（全局默认）">

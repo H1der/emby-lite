@@ -466,6 +466,10 @@ func (s *Service) ApplyTMDBMatch(ctx context.Context, item *model.Item, mediaTyp
 	pids := map[string]string{}
 	_ = json.Unmarshal([]byte(item.ProviderIDsJSON), &pids)
 	pids["Tmdb"] = strconv.Itoa(detail.ID)
+	if effectiveType == "movie" && detail.BelongsToCollection != nil && strings.TrimSpace(detail.BelongsToCollection.Name) != "" {
+		item.CollectionName = strings.TrimSpace(detail.BelongsToCollection.Name)
+		item.CollectionTmdbID = strconv.Itoa(detail.BelongsToCollection.ID)
+	}
 	if imdb := strings.TrimSpace(detail.EffectiveIMDB()); imdb != "" {
 		pids["Imdb"] = imdb
 	}

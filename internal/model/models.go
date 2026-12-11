@@ -168,6 +168,8 @@ type Item struct {
 	ScanKey                 string     `gorm:"size:1024;uniqueIndex" json:"scan_key"`
 	RandomKey               string     `gorm:"size:32;index" json:"random_key"`
 	DisableAutoMerge        bool       `gorm:"default:false;not null" json:"disable_auto_merge"`
+	CollectionName          string     `gorm:"size:512" json:"collection_name"`
+	CollectionTmdbID        string     `gorm:"column:collection_tmdb_id;size:32" json:"collection_tmdb_id"`
 	AddedAt                 time.Time  `gorm:"index;not null" json:"added_at"`
 	SoftDeletedAt           *time.Time `gorm:"index" json:"soft_deleted_at"`
 	CreatedAt               time.Time  `json:"created_at"`

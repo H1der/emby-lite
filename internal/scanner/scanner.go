@@ -914,6 +914,7 @@ type preparedIngest struct {
 	subtitles    []fileMeta
 	snap         *dirSnapshot
 	mediaSource  preparedMediaSource
+	collectionName string
 }
 
 type preparedSeries struct {
@@ -1739,6 +1740,7 @@ func (s *Service) prepareCandidate(ctx context.Context, lib *model.Library, cand
 		p.studios = nfo.Studios
 		p.genres = nfo.Genres
 		p.tags = nfo.Tags
+		p.collectionName = TruncateRunes(nfo.EffectiveCollectionName(), 512)
 	}
 	p.title = TruncateRunes(p.title, 512)
 	p.origTitle = TruncateRunes(p.origTitle, 512)
@@ -2166,6 +2168,7 @@ func (s *Service) writeMovieTx(tx *gorm.DB, lib *model.Library, p *preparedInges
 		RuntimeTicks:    p.runtimeTicks,
 		ProviderIDsJSON: mustJSON(p.providerIDs),
 		StudiosJSON:     mustJSON(p.studios),
+		CollectionName: p.collectionName,
 		DirPath:         p.cand.dir,
 		ScanKey:         scanKey,
 		RandomKey:       StableID("rnd", scanKey)[:12],
@@ -2177,6 +2180,12 @@ func (s *Service) writeMovieTx(tx *gorm.DB, lib *model.Library, p *preparedInges
 		item.AddedAt = rescanAddedAt(tx, existing.ID, p.cand, existing.AddedAt)
 		item.CreatedAt = existing.CreatedAt
 		item.RandomKey = existing.RandomKey
+		if item.CollectionName == "" {
+			item.CollectionName = existing.CollectionName
+			item.CollectionTmdbID = existing.CollectionTmdbID
+		} else if item.CollectionName == existing.CollectionName {
+			item.CollectionTmdbID = existing.CollectionTmdbID
+		}
 		s.applyLockedFieldsTx(tx, &item, &existing)
 	} else {
 		item.CreatedAt = now

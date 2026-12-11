@@ -134,6 +134,7 @@ type TMDBDetail struct {
 	OriginalLanguage string              `json:"original_language"`
 	Status           string              `json:"status"`
 	NumberOfSeasons  int                 `json:"number_of_seasons"`
+	BelongsToCollection *TMDBCollectionDetail `json:"belongs_to_collection"`
 	Seasons          []TMDBSeasonSummary `json:"seasons"`
 	Title            string              `json:"title"`
 	OriginalTitle    string              `json:"original_title"`

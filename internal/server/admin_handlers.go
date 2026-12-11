@@ -13,6 +13,7 @@ import (
 	"emby-lite/internal/auth"
 	"emby-lite/internal/backup"
 	"emby-lite/internal/cache"
+	"emby-lite/internal/collections"
 	"emby-lite/internal/config"
 	"emby-lite/internal/cover"
 	"emby-lite/internal/danmaku"
@@ -140,7 +141,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.47",
+		"version":     "0.3.48",
 	})
 }
 
@@ -519,6 +520,7 @@ func (a *AdminHandler) UpdateLibrary(c *gin.Context) {
 	prevRealtime := lib.EnableRealtimeMonitor
 	prevMerge := lib.AutoMergeVersions
 	prevGroup := lib.AutoGroupSeries
+	prevAutoCollect := lib.EffectiveMetadataOptions().AutoAddToCollection
 	var prevPaths []string
 	_ = json.Unmarshal([]byte(lib.PathsJSON), &prevPaths)
 	prevPaths = cleanPaths(prevPaths)
@@ -580,6 +582,9 @@ func (a *AdminHandler) UpdateLibrary(c *gin.Context) {
 		a.scanner.EnsureLibraryRootFoldersFor(lib.ID)
 	}
 	a.db.BumpLibraryRevision()
+	if !prevAutoCollect && lib.EffectiveMetadataOptions().AutoAddToCollection {
+		go func() { _, _ = collections.AutoCollect(a.db) }()
+	}
 	monitorAffected := prevRealtime != lib.EnableRealtimeMonitor ||
 		(lib.EnableRealtimeMonitor && pathsChanged)
 	if a.monitor != nil && monitorAffected {
