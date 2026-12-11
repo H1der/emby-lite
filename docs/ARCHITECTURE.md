@@ -207,6 +207,7 @@ emby-lite/
 | **播放与下载** | `GET/POST /Items/:itemId/PlaybackInfo`、`GET/HEAD /Videos/:itemId/stream[.:ext]`、`GET/HEAD /Videos/:itemId/original[.:ext]`、`GET/HEAD /Items/:itemId/Download` | `SupportsDirectPlay=true`、`SupportsDirectStream=true`、`SupportsTranscoding=false`；本地文件走 `http.ServeContent` Range/206；STRM 走 302（支持 Fast Path Hook）；`/Download` 默认关闭，按用户/权限组 `can_download` 放行；所有转码/HLS 路径返回 400 |
 | **进度与状态** | `POST /Sessions/Playing`、`POST /Sessions/Playing/Progress`、`POST /Sessions/Playing/Stopped`、`POST /Sessions/Capabilities[/Full]`、`GET/POST /Users/:userId/Items/:itemId/UserData`、`POST/DELETE /Users/:userId/PlayedItems/:itemId`、`POST/DELETE /Users/:userId/FavoriteItems/:itemId`、`POST /Users/:userId/Items/:itemId/HideFromResume`、`DELETE /Items[/:itemId]/Resume` | Emby ticks（`1s = 10,000,000 ticks`）；旧会话/延迟停止保护；进度心跳维持设备租约；支持片头片尾标记（通过 `Chapters` / 兼容字段向客户端暴露） |
 | **标准管理兼容** | `GET /Users[/Query]`、`POST /Users/New`、`POST /Users/:id/Policy`、`GET/POST /Users/:id/Configuration`、`POST /Users/:id/Password`、`DELETE /Users/:id`、`GET /Sessions`、`GET /ScheduledTasks`、`POST /Library/Refresh`、`POST /Items/:id/Refresh`、`DELETE /Items/:id` | 允许常用第三方工具/客户端调用刷新与会话查询；保护首位主管理员不被误删或降权 |
+| **合集（BoxSet）** | `POST /Collections?Name=&Ids=`、`POST /Collections/:collectionId/Items?Ids=`、`DELETE /Collections/:collectionId/Items?Ids=`、`GET [/Users/:userId]/Items?CollapseBoxSetItems=true` | 仅管理员/API Key 可写；合集库（`kind=boxsets`）为虚拟库，首次创建合集时按需建立，无物理目录；成员添加幂等，未知条目/合集返回 404，缺少 `Name` 返回 400；`CollapseBoxSetItems` 把属于可见合集的电影/剧集替换为合集条目（搜索、`Ids`、继续观看、收藏/已看筛选与以合集为 `ParentId` 的浏览不折叠） |
 
 ### 6.3 扩展接口边界
 
@@ -247,6 +248,11 @@ emby-lite/
    - 同时兼容两代库结构：Emby 4.8 及更早的 `TypedBaseItems`（文本类型名 + `TopParentId`/`SeriesId`/`SeasonId` 列），与 Emby 4.9+ 的 `MediaItems`（数字 `type` 枚举，媒体库是 `type=4` 的 CollectionFolder、目录与分类/工作室全部走 `ItemLinks2`，无父级/剧集列）。后者按 `ItemLinks2` Type 8 还原库路径、Type 2/3 还原分类与工作室，父级链推导剧集/季层级并按最长库路径前缀（缺失路径的季继承上级）归属媒体库，`LocalUsersv2.data` JSON 读取用户名、`UserDataKeys2` 关联 `UserDatas` 还原观看进度；Emby 密码为加密存储无法迁移，导入后统一使用默认密码并在预检报告中提示。
    - 目录层级（Emby `type=3` / 文本 `.folder`）也按 `Folder` 条目迁移：Folder 先于影视条目写入（按 `dir_path` 深度排序）以便父级可解析，路径等于某个媒体库根的 Folder 以 `parent_id=''` 保留为物理根目录（其直接子项挂在该根 Folder 下），`scan_key` 复用扫描器的 `folder:<库ID>:<目录>` 命名，因此迁移后的库再次扫描会接管这些条目而不是重复创建；`Series`/`Movie` 的 `parent_id` 指向映射后的 Folder，保证迁移后点开文件夹看到的是该目录自己的内容。
    - 备份支持 SQLite 在线备份（`.db`）、PostgreSQL `pg_dump`（有客户端时）或**通用可移植 JSON/ZIP 归档**（支持 SQLite ↔ PostgreSQL 跨库迁移）。
+7. **合集（BoxSet）与自动归类（`internal/collections`）**：
+   - **数据来源**：`items` 新增 `collection_name` / `collection_tmdb_id` 两列；扫描时由 NFO `<set>`（Kodi `<set><name>` 与旧版纯文本两种形态）填充，TMDB 刮削命中 `belongs_to_collection` 时覆盖；重扫时若本次未解析到合集名则保留已有值，避免丢失。
+   - **归类规则**：`AutoCollect` 仅处理开启 `auto_add_to_collection` 的电影库，按合集名分组，同组电影数 ≥ 2 才创建 BoxSet（对齐 Jellyfin `CollectionPostScanTask`），已有同名合集则只补成员，重复执行为空操作；合集库不存在时自动创建。
+   - **触发时机**：扫描完成、刮削完成、以及库选项由关闭改为开启时（异步补跑）；新建/补充的合集通过 `Service.RefreshBoxSets` 向 TMDB `/collection/{id}`（缺 ID 时 `/search/collection`）拉取简介与海报。
+   - **客户端折叠**：`CollapseBoxSetItems=true` 时列表查询对成员条目做 `NOT EXISTS box_set_items` 过滤并并入对应合集条目，仅作用于用户可见库。
 
 ---
 
