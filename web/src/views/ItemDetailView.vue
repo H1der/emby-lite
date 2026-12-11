@@ -318,19 +318,19 @@
         </SectionHeader>
         <div v-if="showMissingEpisodes" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           <div
-            v-for="mep in missingEpisodes"
-            :key="`${mep.ParentIndexNumber}-${mep.IndexNumber}`"
+            v-for="(mep, idx) in missingEpisodes"
+            :key="`${mep.seasonNumber}-${mep.episodeNumber}-${idx}`"
             class="glass-card rounded-xl p-3 space-y-1 opacity-85"
           >
             <div class="flex items-center justify-between gap-2 text-xs">
               <span class="font-semibold text-ink truncate">
-                S{{ String(mep.ParentIndexNumber || 1).padStart(2, '0') }}E{{ String(mep.IndexNumber || 0).padStart(2, '0') }} · {{ mep.Name || '未命名' }}
+                S{{ String(mep.seasonNumber).padStart(2, '0') }}E{{ String(mep.episodeNumber).padStart(2, '0') }} · {{ mep.name || '未命名' }}
               </span>
-              <span v-if="mep.PremiereDate" class="text-xs text-ink-muted shrink-0">
-                {{ String(mep.PremiereDate).slice(0, 10) }}
+              <span v-if="mep.premiereDate" class="text-xs text-ink-muted shrink-0">
+                {{ mep.premiereDate.slice(0, 10) }}
               </span>
             </div>
-            <div v-if="mep.Overview" class="text-xs text-ink-muted line-clamp-2">{{ mep.Overview }}</div>
+            <div v-if="mep.overview" class="text-xs text-ink-muted line-clamp-2">{{ mep.overview }}</div>
           </div>
         </div>
       </section>
@@ -544,8 +544,28 @@ const activeSourceId = ref('')
 const externalPlay = ref<any>(null)
 const showMetaEditor = ref(false)
 const showAllPeople = ref(false)
+interface MissingEpisodeItem {
+  seasonNumber: number
+  episodeNumber: number
+  name: string
+  premiereDate: string
+  overview: string
+}
+
+function normalizeMissingEpisode(raw: any): MissingEpisodeItem {
+  const seasonNum = Number(raw?.season_number ?? raw?.ParentIndexNumber ?? 0)
+  const episodeNum = Number(raw?.episode_number ?? raw?.IndexNumber ?? 0)
+  return {
+    seasonNumber: Number.isFinite(seasonNum) ? Math.trunc(seasonNum) : 0,
+    episodeNumber: Number.isFinite(episodeNum) ? Math.trunc(episodeNum) : 0,
+    name: String(raw?.name ?? raw?.Name ?? '').trim(),
+    premiereDate: String(raw?.premiere_date ?? raw?.PremiereDate ?? '').trim(),
+    overview: String(raw?.overview ?? raw?.Overview ?? '').trim(),
+  }
+}
+
 const introData = ref<any>(null)
-const missingEpisodes = ref<any[]>([])
+const missingEpisodes = ref<MissingEpisodeItem[]>([])
 const showMissingEpisodes = ref(false)
 
 const adminActionBusy = ref(false)
@@ -949,7 +969,12 @@ async function load() {
         getItemMissingEpisodes(id).catch(() => ({ items: [] })),
       ])
       seasons.value = sRes?.Items || []
-      missingEpisodes.value = missRes?.items || missRes?.Items || []
+      const rawMissing = Array.isArray(missRes?.items)
+        ? missRes.items
+        : Array.isArray(missRes?.Items)
+          ? missRes.Items
+          : []
+      missingEpisodes.value = rawMissing.map(normalizeMissingEpisode)
       if (seasons.value.length > 0) {
         await selectSeason(seasons.value[0].Id)
       }
