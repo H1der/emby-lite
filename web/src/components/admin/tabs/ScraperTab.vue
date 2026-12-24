@@ -169,8 +169,6 @@
       </n-card>
     </div>
 
-    <!-- MediaInfo Persistence, Prefetch & Blu-ray Probing -->
-    <AdminMediaInfoCard ref="mediaInfoRef" />
 
     <!-- Manual TMDB Search Modal -->
     <n-modal v-model:show="showManualSearchModal" preset="card" :title="`手动搜索 TMDB：${manualSearchTarget?.item_name || ''}`" class="max-w-xl">
@@ -217,11 +215,9 @@ import {
   updateScraperEnhanceConfig,
 } from '../../../api/client'
 import { useAdminData } from '../../../composables/useAdminData'
-import AdminMediaInfoCard from './AdminMediaInfoCard.vue'
 
 const message = useMessage()
 const { matchQueue, libraryOptions, tmdbStatus, tmdbForm, scraperEnh, recentRefresh } = useAdminData()
-const mediaInfoRef = ref<InstanceType<typeof AdminMediaInfoCard> | null>(null)
 
 const testingTMDB = ref(false)
 const savingScraperEnh = ref(false)
@@ -359,9 +355,4 @@ async function ignoreMatch(itemId: string) {
   await loadMatchQueue()
 }
 
-async function load() {
-  await mediaInfoRef.value?.load()
-}
-
-defineExpose({ load })
 </script>

@@ -103,7 +103,7 @@ async function ensureSectionLoaded(sectionKey: AdminSectionKey, force = false) {
       break
     case 'media-files':
     case 'playback-display':
-    case 'playback-danmaku':
+    case 'plugins':
     case 'access-sessions':
     case 'access-api-keys':
     case 'ops-logs':
@@ -111,9 +111,6 @@ async function ensureSectionLoaded(sectionKey: AdminSectionKey, force = false) {
     case 'ops-migration':
     case 'settings-network':
       if (force) await activePanelRef.value?.load?.()
-      break
-    case 'playback-strm302':
-      if (force) await activePanelRef.value?.loadConfig?.()
       break
     case 'access-users':
       await adminData.loadUsersTab()

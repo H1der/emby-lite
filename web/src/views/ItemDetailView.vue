@@ -511,9 +511,11 @@ import {
   deleteItemMediaInfoJSON,
   diagnoseItemMediaInfo,
   extractItemMediaInfo,
+  getEnabledPlugins,
   getItemMissingEpisodes,
   getToken,
   invalidateApiCache,
+  isPluginDisabledError,
   itemImageUrl,
   scanIntroSkip,
   scrapeSeriesEpisodes,
@@ -532,6 +534,21 @@ const auth = useAuthStore()
 const message = useMessage()
 const { confirmCatastrophic } = useConfirm()
 
+const mediainfoPluginEnabled = ref(false)
+
+let pluginEnabledSeq = 0
+async function refreshPluginEnabled() {
+  const seq = ++pluginEnabledSeq
+  try {
+    const res = await getEnabledPlugins()
+    if (seq !== pluginEnabledSeq) return
+    const ids = Array.isArray(res?.enabled) ? res.enabled : []
+    mediainfoPluginEnabled.value = ids.includes('mediainfo-keeper')
+  } catch {
+    if (seq !== pluginEnabledSeq) return
+    mediainfoPluginEnabled.value = false
+  }
+}
 const loading = ref(true)
 const loadError = ref('')
 const item = ref<any>(null)
@@ -610,9 +627,21 @@ const adminMenuOptions = computed(() => {
   const t = item.value?.Type
   if (t === 'Movie' || t === 'Episode') {
     opts.push(
-      { label: '⚡ 提取并持久化 MediaInfo', key: 'extract_mi' },
+      {
+        label: mediainfoPluginEnabled.value
+          ? '⚡ 提取并持久化 MediaInfo'
+          : '⚡ 提取并持久化 MediaInfo（需启用 MediaInfoKeeper 插件）',
+        key: 'extract_mi',
+        disabled: !mediainfoPluginEnabled.value,
+      },
       { label: '🩺 MediaInfo 诊断', key: 'diagnose_mi' },
-      { label: '🗑 删除持久化 JSON', key: 'delete_mi_json' },
+      {
+        label: mediainfoPluginEnabled.value
+          ? '🗑 删除持久化 JSON'
+          : '🗑 删除持久化 JSON（需启用 MediaInfoKeeper 插件）',
+        key: 'delete_mi_json',
+        disabled: !mediainfoPluginEnabled.value,
+      },
       { type: 'divider', key: 'd1' },
       { label: '⏱ 手动设置 / 清除片头片尾', key: 'edit_intro' },
     )
@@ -657,6 +686,10 @@ async function onAdminMenuSelect(key: string) {
     showDeleteModal.value = true
     return
   }
+  if ((key === 'extract_mi' || key === 'delete_mi_json') && !mediainfoPluginEnabled.value) {
+    message.warning('请先启用 MediaInfoKeeper 插件')
+    return
+  }
   adminActionBusy.value = true
   try {
     if (key === 'extract_mi') {
@@ -681,7 +714,12 @@ async function onAdminMenuSelect(key: string) {
       await load()
     }
   } catch (e: any) {
-    message.error(e.message || '操作失败')
+    if (isPluginDisabledError(e)) {
+      mediainfoPluginEnabled.value = false
+      message.warning('请先启用 MediaInfoKeeper 插件')
+    } else {
+      message.error(e.message || '操作失败')
+    }
   } finally {
     adminActionBusy.value = false
   }
@@ -1032,6 +1070,12 @@ function onMetadataSaved() {
   load()
 }
 
-watch(() => route.params.id, load)
-onMounted(load)
+watch(() => route.params.id, () => {
+  load()
+  refreshPluginEnabled()
+})
+onMounted(() => {
+  load()
+  refreshPluginEnabled()
+})
 </script>

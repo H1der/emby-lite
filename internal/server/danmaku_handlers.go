@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -28,12 +29,22 @@ func (a *AdminHandler) UpdateDanmakuConfig(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "danmaku service unavailable"})
 		return
 	}
-	var body danmaku.PublicConfig
-	if err := c.ShouldBindJSON(&body); err != nil {
+	rawBody, err := c.GetRawData()
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	patch, enabled, err := decodeOptionalEnabledPatch(rawBody)
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	saved, err := a.danmaku.SavePublicConfig(body)
+	var body danmaku.PublicConfig
+	if err := json.Unmarshal(patch, &body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	saved, err := a.danmaku.SavePublicConfigWithEnabled(body, enabled)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

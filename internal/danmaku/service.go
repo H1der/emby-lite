@@ -94,8 +94,12 @@ type Service struct {
 	netProxy *netproxy.Manager
 	cacheDir string
 
-	mu  sync.RWMutex
-	cfg Config
+	// persistMu serializes the whole read→merge→persist→publish cycle of config
+	// writes so a concurrent save and enable/disable toggle cannot interleave and
+	// let a stale snapshot overwrite the other one.
+	persistMu sync.Mutex
+	mu        sync.RWMutex
+	cfg       Config
 
 	bangumiMu    sync.RWMutex
 	bangumiCache map[int64]bangumiCacheEntry
@@ -140,9 +144,23 @@ func (s *Service) GetPublicConfig() PublicConfig {
 }
 
 func (s *Service) SavePublicConfig(in PublicConfig) (PublicConfig, error) {
+	return s.SavePublicConfigWithEnabled(in, &in.Enabled)
+}
+
+// SavePublicConfigWithEnabled persists in and optionally overrides the plugin
+// master switch under the same lock, so a partial save that omits `enabled`
+// can never silently disable the plugin, while an explicit flip goes through
+// the exact same commit path as SetEnabled.
+func (s *Service) SavePublicConfigWithEnabled(in PublicConfig, enabled *bool) (PublicConfig, error) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	cur := s.GetConfig()
+	nextEnabled := cur.Enabled
+	if enabled != nil {
+		nextEnabled = *enabled
+	}
 	next := Config{
-		Enabled:       in.Enabled,
+		Enabled:       nextEnabled,
 		APIURL:        in.APIURL,
 		AppID:         in.AppID,
 		AppSecret:     cur.AppSecret,
@@ -160,19 +178,28 @@ func (s *Service) SavePublicConfig(in PublicConfig) (PublicConfig, error) {
 	if err != nil {
 		return PublicConfig{}, err
 	}
+	if err := s.commitConfigLocked(norm); err != nil {
+		return PublicConfig{}, err
+	}
+	return norm.ToPublic(), nil
+}
+
+// commitConfigLocked persists and publishes norm. Callers must hold persistMu so
+// the DB row and the in-memory snapshot can never be written from a stale read.
+func (s *Service) commitConfigLocked(norm Config) error {
 	if s.db != nil {
 		raw, err := json.Marshal(norm)
 		if err != nil {
-			return PublicConfig{}, err
+			return err
 		}
 		if err := s.db.SetSetting(SettingConfigKey, string(raw), true); err != nil {
-			return PublicConfig{}, err
+			return err
 		}
 	}
 	s.mu.Lock()
 	s.cfg = norm
 	s.mu.Unlock()
-	return norm.ToPublic(), nil
+	return nil
 }
 
 func (s *Service) httpClient(useProxy bool) *http.Client {

@@ -57,7 +57,14 @@ export async function apiFetch<T = any>(path: string, init: RequestInit = {}): P
   }
   if (!res.ok) {
     const msg = (data && (data.error || data.Message)) || `HTTP ${res.status}`
-    throw new Error(msg)
+    const err = new Error(msg) as Error & { status?: number; reason?: string; pluginId?: string; body?: any }
+    err.status = res.status
+    err.body = data
+    if (data && typeof data === 'object') {
+      if (typeof data.reason === 'string') err.reason = data.reason
+      if (typeof data.plugin_id === 'string') err.pluginId = data.plugin_id
+    }
+    throw err
   }
   return data as T
 }
@@ -168,13 +175,15 @@ export const exportMediaInfo = (body?: any) =>
 export const restoreMediaInfo = (body?: any) =>
   apiFetch('/api/admin/mediainfo/restore', { method: 'POST', body: JSON.stringify(body || {}) })
 export const extractItemMediaInfo = (id: string, force = true) =>
-  apiFetch(`/api/admin/items/${encodeURIComponent(id)}/mediainfo/extract?force=${force ? 'true' : 'false'}`, {
+  apiFetch(`/api/admin/items/${encodeURIComponent(id)}/mediainfo/extract`, {
     method: 'POST',
+    body: JSON.stringify({ force }),
   })
 export const deleteItemMediaInfoJSON = (id: string) =>
   apiFetch(`/api/admin/items/${encodeURIComponent(id)}/mediainfo/json`, { method: 'DELETE' })
 export const diagnoseItemMediaInfo = (id: string) =>
   apiFetch(`/api/admin/items/${encodeURIComponent(id)}/mediainfo/diagnose`)
+export const clearStrm302Cache = () => apiFetch('/api/admin/strm302/cache', { method: 'DELETE' })
 
 export const getIntroSkipConfig = () => apiFetch('/api/admin/introskip/config')
 export const updateIntroSkipConfig = (body: any) =>
@@ -295,3 +304,62 @@ export const deleteDanmakuBinding = (itemId: string, clearSeason = true) =>
     { method: 'DELETE' },
   )
 
+
+// --- Plugin Manager APIs ---
+
+export interface PluginInfo {
+  id: string
+  name: string
+  description: string
+  version: string
+  category: string
+  built_in: boolean
+  config_setting_key?: string
+  order?: number
+  capabilities?: string[]
+  enabled: boolean
+  status: string
+  enabled_key?: string
+  self_managed?: boolean
+}
+
+export interface PluginListResponse {
+  plugins: PluginInfo[]
+  total: number
+}
+
+export interface PluginToggleResponse {
+  plugin: PluginInfo
+  warning?: string
+  cache_invalidation_pending?: boolean
+}
+
+export interface EnabledPluginsResponse {
+  enabled: string[]
+}
+
+export const getPlugins = () => apiFetch<PluginListResponse>('/api/admin/plugins')
+
+export const getPlugin = (id: string) => apiFetch<PluginInfo>(`/api/admin/plugins/${encodeURIComponent(id)}`)
+
+export const setPluginEnabled = (id: string, enabled: boolean) =>
+  apiFetch<PluginInfo | PluginToggleResponse>(`/api/admin/plugins/${encodeURIComponent(id)}/enabled`, {
+    method: 'PUT',
+    body: JSON.stringify({ enabled }),
+  })
+
+export const getEnabledPlugins = () => apiFetch<EnabledPluginsResponse>('/api/web/plugins/enabled')
+
+/** Normalizes the two success shapes of PUT /enabled (plain Info or committed-warning envelope). */
+export function unwrapPluginToggle(res: PluginInfo | PluginToggleResponse): PluginToggleResponse {
+  if (res && typeof res === 'object' && 'plugin' in res) return res as PluginToggleResponse
+  return { plugin: res as PluginInfo }
+}
+
+/** True when the request was rejected because the owning plugin is switched off. */
+export function isPluginDisabledError(e: unknown): boolean {
+  const err = e as { status?: number; reason?: string; message?: string } | null
+  if (!err) return false
+  if (err.reason === 'plugin_disabled') return true
+  return err.status === 503 && typeof err.message === 'string' && err.message.includes('plugin disabled')
+}

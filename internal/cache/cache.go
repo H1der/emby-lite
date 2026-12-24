@@ -238,17 +238,29 @@ func (r *RedisStore) Delete(ctx context.Context, key string) error {
 func (r *RedisStore) DeletePrefix(ctx context.Context, prefix string) error {
 	iter := r.client.Scan(ctx, 0, r.k(prefix)+"*", 200).Iterator()
 	var batch []string
+	var delErr error
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		// Keep the first DEL failure: swallowing it would report a successful
+		// invalidation while stale keys stay reachable in Redis.
+		if err := r.client.Del(ctx, batch...).Err(); err != nil && delErr == nil {
+			delErr = err
+		}
+		batch = batch[:0]
+	}
 	for iter.Next(ctx) {
 		batch = append(batch, iter.Val())
 		if len(batch) >= 100 {
-			_ = r.client.Del(ctx, batch...).Err()
-			batch = batch[:0]
+			flush()
 		}
 	}
-	if len(batch) > 0 {
-		_ = r.client.Del(ctx, batch...).Err()
+	flush()
+	if err := iter.Err(); err != nil {
+		return err
 	}
-	return iter.Err()
+	return delErr
 }
 
 func (r *RedisStore) IncrWithTTL(ctx context.Context, key string, ttl time.Duration) (int64, error) {

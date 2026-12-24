@@ -1,4 +1,6 @@
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
+import { writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import vue from '@vitejs/plugin-vue'
 import AutoImport from 'unplugin-auto-import/vite'
 import Components from 'unplugin-vue-components/vite'
@@ -6,8 +8,18 @@ import { NaiveUiResolver } from 'unplugin-vue-components/resolvers'
 import Icons from 'unplugin-icons/vite'
 import IconsResolver from 'unplugin-icons/resolver'
 import { mockPlugin } from './mock/plugin'
-
 const backend = 'http://127.0.0.1:8096'
+
+// `emptyOutDir: true` wipes dist, but Go embeds `///go:embed all:dist` and a clean
+// checkout tracks web/dist/.gitkeep. Restore the placeholder after every build.
+function keepDistGitkeep(): Plugin {
+  return {
+    name: 'keep-dist-gitkeep',
+    closeBundle() {
+      writeFileSync(resolve(__dirname, 'dist/.gitkeep'), '')
+    },
+  }
+}
 
 // Injected from package.json so the client version header can never drift.
 import pkg from './package.json'
@@ -32,6 +44,7 @@ export default defineConfig(({ command }) => {
       __APP_VERSION__: JSON.stringify(pkg.version),
     },
     plugins: [
+      keepDistGitkeep(),
       vue(),
       AutoImport({
         imports: [

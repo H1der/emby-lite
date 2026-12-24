@@ -2,11 +2,39 @@
   <n-card size="small" title="MediaInfo 持久化、预加载与蓝光探测">
     <template #header-extra>
       <div class="flex items-center gap-1.5">
-        <n-button size="tiny" secondary :loading="miExporting" @click="runMediaInfoExport">批量备份 JSON</n-button>
-        <n-button size="tiny" secondary :loading="miRestoring" @click="runMediaInfoRestore">批量恢复 JSON</n-button>
-        <n-button size="tiny" type="primary" :loading="miSaving" @click="saveMediaInfoCfg">保存</n-button>
+        <n-button
+          size="tiny"
+          secondary
+          :loading="miExporting"
+          :disabled="pluginEnabled === false"
+          :title="pluginEnabled === false ? '请先启用 MediaInfoKeeper 插件' : undefined"
+          @click="runMediaInfoExport"
+        >
+          批量备份 JSON
+        </n-button>
+        <n-button
+          size="tiny"
+          secondary
+          :loading="miRestoring"
+          :disabled="pluginEnabled === false"
+          :title="pluginEnabled === false ? '请先启用 MediaInfoKeeper 插件' : undefined"
+          @click="runMediaInfoRestore"
+        >
+          批量恢复 JSON
+        </n-button>
+        <n-button size="tiny" type="primary" :loading="miSaving" :disabled="!loaded" @click="saveMediaInfoCfg">保存</n-button>
       </div>
     </template>
+    <div
+      v-if="loadError"
+      class="mb-3 rounded-xl neu-inset px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
+    >
+      <span>{{ loadError }}</span>
+      <n-button size="tiny" secondary @click="load">重试</n-button>
+    </div>
+    <div v-if="pluginEnabled === false" class="mb-3 rounded-lg neu-inset px-3 py-2 text-xs text-ink-muted">
+      插件当前处于禁用状态：仍可查看并保存配置；批量备份 / 恢复等操作需先启用 MediaInfoKeeper 插件。
+    </div>
     <n-form label-placement="top" size="small" class="space-y-1">
       <n-form-item label="MediaInfo JSON 根路径 / 模板（支持 {Path} / {Library} / {TMDB}；只读目录自动回退 DATA_DIR/mediainfo/fallback）">
         <div class="flex gap-2 w-full">
@@ -66,7 +94,10 @@ import {
 } from '../../../api/client'
 import DirectoryPicker from '../../DirectoryPicker.vue'
 
+const props = withDefaults(defineProps<{ pluginEnabled?: boolean }>(), { pluginEnabled: true })
 const message = useMessage()
+const loaded = ref(false)
+const loadError = ref('')
 const pickerOpen = ref(false)
 const miSaving = ref(false)
 const miExporting = ref(false)
@@ -87,14 +118,29 @@ function onPickerSelect(path: string) {
 }
 
 async function load() {
-  const mi = await getMediaInfoConfig().catch(() => null)
-  if (mi) Object.assign(miCfg, mi)
+  loadError.value = ''
+  try {
+    const mi = await getMediaInfoConfig()
+    Object.assign(miCfg, mi)
+    loaded.value = true
+  } catch (e: any) {
+    loadError.value = e?.message || '加载 MediaInfo 配置失败'
+    message.error(loadError.value)
+  }
 }
 
 async function saveMediaInfoCfg() {
+  if (!loaded.value) {
+    message.warning('配置尚未加载成功，暂不能保存')
+    return
+  }
   miSaving.value = true
   try {
-    const saved = await updateMediaInfoConfig(miCfg)
+    // `enabled` is owned by the plugin master switch; omit it so a stale form
+    // snapshot can never flip the switch while saving sibling options.
+    const payload: Record<string, any> = { ...miCfg }
+    delete payload.enabled
+    const saved = await updateMediaInfoConfig(payload)
     Object.assign(miCfg, saved)
     message.success('MediaInfo 持久化配置已保存')
   } catch (e: any) {
@@ -105,6 +151,10 @@ async function saveMediaInfoCfg() {
 }
 
 async function runMediaInfoExport() {
+  if (props.pluginEnabled === false) {
+    message.warning('请先启用 MediaInfoKeeper 插件')
+    return
+  }
   miExporting.value = true
   try {
     await exportMediaInfo({})
@@ -117,6 +167,10 @@ async function runMediaInfoExport() {
 }
 
 async function runMediaInfoRestore() {
+  if (props.pluginEnabled === false) {
+    message.warning('请先启用 MediaInfoKeeper 插件')
+    return
+  }
   miRestoring.value = true
   try {
     await restoreMediaInfo({})

@@ -827,7 +827,10 @@ func (s *Service) Stream(w http.ResponseWriter, r *http.Request, p *auth.Princip
 	// STRM / remote redirect branch.
 	if src.SourceType == "strm" {
 		target := strings.TrimSpace(src.StrmURL)
-		if s.strm302 != nil && s.strm302.ReadDiskOnPlay() && src.Path != "" && s.isAllowedPath(src.Path) {
+		// The STRM 302 plugin owns this branch: when its master switch is off the
+		// whole pipeline (disk re-read, redirect, proxy) is skipped and the raw
+		// STRM target falls through to the generic resolvers below.
+		if s.strm302 != nil && s.strm302.Enabled() && s.strm302.ReadDiskOnPlay() && src.Path != "" && s.isAllowedPath(src.Path) {
 			if fresh := readSTRMTargetFromDisk(src.Path); fresh != "" && fresh != target {
 				target = fresh
 				src.StrmURL = fresh
@@ -841,7 +844,7 @@ func (s *Service) Stream(w http.ResponseWriter, r *http.Request, p *auth.Princip
 				return
 			}
 		}
-		if s.strm302 != nil && target != "" {
+		if s.strm302 != nil && s.strm302.Enabled() && target != "" {
 			res, err := s.strm302.Resolve(r.Context(), r, target)
 			if err != nil {
 				writeErr(w, http.StatusBadGateway, "failed to resolve strm source: "+err.Error())

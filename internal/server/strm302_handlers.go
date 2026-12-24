@@ -1,6 +1,8 @@
 package server
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -10,6 +12,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+// strm302UpdateWarning is returned when the configuration was persisted and
+// published but cache invalidation failed and needs a retry.
+type strm302UpdateWarning struct {
+	strm302.PublicConfig
+	Warning                  string `json:"warning"`
+	CacheInvalidationPending bool   `json:"cache_invalidation_pending"`
+}
 
 func (a *AdminHandler) GetSTRM302Config(c *gin.Context) {
 	if a.strm302 == nil {
@@ -24,19 +34,48 @@ func (a *AdminHandler) UpdateSTRM302Config(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "strm302 service unavailable"})
 		return
 	}
-	var body strm302.PublicConfig
-	if err := c.ShouldBindJSON(&body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	rawBody, err := c.GetRawData()
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
-	saved, err := a.strm302.SavePublicConfig(c.Request.Context(), body)
+	patch, enabled, err := decodeOptionalEnabledPatch(rawBody)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	var body strm302.PublicConfig
+	if err := json.Unmarshal(patch, &body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	saved, err := a.strm302.SavePublicConfigWithEnabled(c.Request.Context(), body, enabled)
+	if err != nil {
+		var cacheErr *strm302.CacheInvalidationError
+		if !errors.As(err, &cacheErr) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		// The new configuration is already persisted and live. Report success
+		// with an explicit, retryable warning rather than claiming the save was
+		// lost or hiding the failed purge from the audit log.
+		a.recordAudit(c, "strm302.update", "settings", "strm302.config", map[string]any{
+			"enabled":           saved.Enabled,
+			"rules_count":       len(saved.Rules),
+			"cache_invalidated": false,
+			"warning":           cacheErr.Error(),
+		})
+		c.JSON(http.StatusOK, strm302UpdateWarning{
+			PublicConfig:             saved,
+			Warning:                  cacheErr.Error(),
+			CacheInvalidationPending: true,
+		})
+		return
+	}
 	a.recordAudit(c, "strm302.update", "settings", "strm302.config", map[string]any{
-		"enabled":     saved.Enabled,
-		"rules_count": len(saved.Rules),
+		"enabled":           saved.Enabled,
+		"rules_count":       len(saved.Rules),
+		"cache_invalidated": true,
 	})
 	c.JSON(http.StatusOK, saved)
 }

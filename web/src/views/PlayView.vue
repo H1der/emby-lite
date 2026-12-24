@@ -213,6 +213,7 @@
       @select="onSelectDanmakuBinding"
       @clear-binding="onClearDanmakuBinding"
       @refresh="onRefreshDanmaku"
+      @plugin-disabled="onDanmakuPluginDisabled"
     />
   </div>
 </template>
@@ -225,7 +226,9 @@ import {
   apiFetch,
   clearItemIntro,
   deleteDanmakuBinding,
+  getEnabledPlugins,
   getItemDanmaku,
+  isPluginDisabledError,
   invalidateApiCache,
   itemImageUrl,
   saveDanmakuBinding,
@@ -275,6 +278,35 @@ const danmakuBindingScope = ref('')
 const danmakuComments = ref<DanmakuComment[]>([])
 const showDanmakuModal = ref(false)
 let danmakuGeneration = 0
+// Fresh check per load/switch: the plugin can be toggled from admin at any time,
+// so never cache a stale answer across episodes. Fail closed on errors.
+async function isDanmakuPluginEnabled(): Promise<boolean> {
+  try {
+    const res = await getEnabledPlugins()
+    const ids = Array.isArray(res?.enabled) ? res.enabled : []
+    return ids.includes('danmaku')
+  } catch {
+    return false
+  }
+}
+
+function clearDanmakuState() {
+  danmakuMatched.value = false
+  danmakuAnimeTitle.value = ''
+  danmakuEpisodeId.value = 0
+  danmakuEpisodeTitle.value = ''
+  danmakuBindingScope.value = ''
+  danmakuComments.value = []
+}
+
+function applyDanmakuPluginDisabled() {
+  danmakuGeneration += 1
+  danmakuEnabled.value = false
+  danmakuLoading.value = false
+  showDanmakuModal.value = false
+  clearDanmakuState()
+}
+
 
 // Episode sidebar state
 const seasons = ref<any[]>([])
@@ -642,10 +674,17 @@ async function onAdminClearIntro() {
 async function fetchItemDanmaku(id: string, opts?: { refresh?: boolean }) {
   if (!id) return
   const gen = ++danmakuGeneration
+  const isStale = () => gen !== danmakuGeneration || currentItemId.value !== id
+  const pluginOn = await isDanmakuPluginEnabled()
+  if (isStale()) return
+  if (!pluginOn) {
+    applyDanmakuPluginDisabled()
+    return
+  }
   danmakuLoading.value = true
   try {
     const res = await getItemDanmaku(id, { refresh: opts?.refresh })
-    if (gen !== danmakuGeneration) return
+    if (isStale()) return
     danmakuEnabled.value = Boolean(res?.enabled)
     danmakuMatched.value = Boolean(res?.matched)
     danmakuAnimeTitle.value = String(res?.anime_title || '')
@@ -653,12 +692,17 @@ async function fetchItemDanmaku(id: string, opts?: { refresh?: boolean }) {
     danmakuEpisodeTitle.value = String(res?.episode_title || '')
     danmakuBindingScope.value = String(res?.binding_scope || '')
     danmakuComments.value = Array.isArray(res?.comments) ? res.comments : []
-  } catch {
-    if (gen !== danmakuGeneration) return
+  } catch (e: any) {
+    if (isStale()) return
+    if (isPluginDisabledError(e)) {
+      // Plugin was disabled mid-session: degrade quietly and hide all danmaku UI.
+      applyDanmakuPluginDisabled()
+      return
+    }
     danmakuMatched.value = false
     danmakuComments.value = []
   } finally {
-    if (gen === danmakuGeneration) {
+    if (!isStale()) {
       danmakuLoading.value = false
     }
   }
@@ -673,16 +717,25 @@ async function onSelectDanmakuBinding(payload: {
 }) {
   const id = currentItemId.value
   if (!id) return
+  const gen = danmakuGeneration
   danmakuLoading.value = true
   try {
     await saveDanmakuBinding(id, payload)
+    if (gen !== danmakuGeneration || currentItemId.value !== id) return
     showDanmakuModal.value = false
     await fetchItemDanmaku(id)
-    message.success(
-      payload.scope === 'season' ? '已绑定本季弹幕并加载完成' : '已切换弹幕并记住当前条目绑定',
-    )
+    if (currentItemId.value === id && danmakuGeneration === gen + 1) {
+      message.success(
+        payload.scope === 'season' ? '已绑定本季弹幕并加载完成' : '已切换弹幕并记住当前条目绑定',
+      )
+    }
   } catch (e: any) {
+    if (gen !== danmakuGeneration || currentItemId.value !== id) return
     danmakuLoading.value = false
+    if (isPluginDisabledError(e)) {
+      applyDanmakuPluginDisabled()
+      return
+    }
     message.error(e?.message || '保存弹幕绑定失败')
   }
 }
@@ -690,13 +743,22 @@ async function onSelectDanmakuBinding(payload: {
 async function onClearDanmakuBinding() {
   const id = currentItemId.value
   if (!id) return
+  const gen = danmakuGeneration
   danmakuLoading.value = true
   try {
     await deleteDanmakuBinding(id, true)
+    if (gen !== danmakuGeneration || currentItemId.value !== id) return
     await fetchItemDanmaku(id)
-    message.success('已清除自定义绑定并重新自动匹配')
+    if (currentItemId.value === id && danmakuGeneration === gen + 1) {
+      message.success('已清除自定义绑定并重新自动匹配')
+    }
   } catch (e: any) {
+    if (gen !== danmakuGeneration || currentItemId.value !== id) return
     danmakuLoading.value = false
+    if (isPluginDisabledError(e)) {
+      applyDanmakuPluginDisabled()
+      return
+    }
     message.error(e?.message || '清除绑定失败')
   }
 }
@@ -709,6 +771,9 @@ async function onRefreshDanmaku() {
     message.success(`已重新拉取 ${danmakuComments.value.length} 条弹幕`)
   }
 }
+function onDanmakuPluginDisabled() {
+  applyDanmakuPluginDisabled()
+}
 
 async function loadItem(id: string) {
   const uid = auth.user?.Id
@@ -716,23 +781,24 @@ async function loadItem(id: string) {
 
   clearAutoNextTimer()
   const gen = ++loadGeneration
+  // Invalidate any in-flight danmaku and player loads for the previous item immediately.
+  danmakuGeneration += 1
+  danmakuEnabled.value = false
+  danmakuLoading.value = false
+  showDanmakuModal.value = false
+  clearDanmakuState()
 
   if (activeItemIdForReport && activeItemIdForReport !== id) {
     await report('stop', activeItemIdForReport)
+    if (gen !== loadGeneration || currentItemId.value !== id) return
   }
+  if (gen !== loadGeneration || currentItemId.value !== id) return
 
   playbackError.value = false
   showSkipIntro.value = false
   inCredits.value = false
-  danmakuMatched.value = false
-  danmakuAnimeTitle.value = ''
-  danmakuEpisodeId.value = 0
-  danmakuEpisodeTitle.value = ''
-  danmakuBindingScope.value = ''
-  danmakuComments.value = []
   playerLoadingText.value = '视频加载中...'
   streamUrl.value = ''
-
   const querySourceId = typeof route.query.source === 'string' ? route.query.source : ''
   const [detail, pb, ext, intro] = await Promise.all([
     apiFetch(`/emby/Users/${uid}/Items/${id}`),
@@ -810,6 +876,11 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  loadGeneration += 1
+  danmakuGeneration += 1
+  showDanmakuModal.value = false
+  danmakuLoading.value = false
+  clearDanmakuState()
   clearAutoNextTimer()
   if (progressTimer) window.clearInterval(progressTimer)
   document.removeEventListener('visibilitychange', handleVisibilitySave)

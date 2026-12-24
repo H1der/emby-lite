@@ -21,13 +21,13 @@
   - **MediaInfo 持久化与蓝光探测**：兼容 `-mediainfo.json` 无损读写（支持路径模板与 `:ro` 只读目录回退 `<DATA_DIR>/mediainfo/fallback`）、纯 Go 蓝光 ISO UDF+MPLS+HTTP Range 探测（TrueHD+AC3 去重、MPLS 语言/章节覆盖与双层 HEVC DV P7 识别）、播放下一集 5s 预加载、详情页按需提取、`.strm` 内容变更重提、移除联动删 JSON、批量导出/恢复与单条诊断；STRM 302 新增全局与规则级客户端黑名单（`client_blacklist`）；全局按域名分流 HTTP 代理（`internal/netproxy`，含 `generate_204` 延迟测试）。
   - **完整片头片尾跳过体系**：内嵌章节 OP/ED 多语言映射与普通章节（`Chapter 01/02`）过滤；IntroDB / TheIntroDB 在线查询（6h `provider_cache`）与去重定时共享；播放快进行为自动打标与同季传播（`CurrentOnly`/`FillMissing`/`Overwrite`，严格保护手动与指纹标记，联动 `introskip.update` Webhook）；基于 `ffmpeg` + 纯 Go 32-bit 频谱差分指纹的同季音频指纹片头比对引擎（`<DATA_DIR>/fingerprints/*.fp` 缓存）及收藏/入库触发扫描。
   - **TMDB 刮削增强与豆瓣中文角色名**：中文回退链（`zh-CN → zh-SG → zh-HK → zh-TW`）、占位剧集名补全、屏蔽非备选语言英文简介、优先原语言海报、TMDB 剧集组（`TmdbEg`）与本地 `episodegroup.json`、缺失剧集查询（`GET /Shows/Missing` 与 Web 详情页）、豆瓣中文角色名补全（Frodo 签名 + IMDb 映射 + 7 天缓存 + 静默降级）、「刷新最近入库元数据」后台任务与 `ProviderIds` 在线编辑。
-  - **浏览展示增强、运维治理与混合模式后台**：播放源名美化（`4K DV P7 - 82 Mbps`）、非播放态详情片头/片尾流卡片、单集缺图回退剧集背景图与 16:9 比例、隐藏无图/非演员演职人员、拼音 `SortName`、剧集总集数展示、强制统一主管理员库顺序、搜索排除原标题与默认范围、电影 `folder` 合并范围与查询态非破坏性跨库虚拟多版本聚合（严守用户库权限隔离）；默认关闭的受控白名单深度删除（`EvalSymlinks` 防逃逸 + 审计日志 + `deep.delete` Webhook）、一键数据库维护（重算排序/FTS5/清理失效本地图/按 TMDB ID 合并重复演职员）、收藏剧集更新通知（`favorites.update` 与接管 `library.new`）、4000 条环形日志缓冲与倒序 `/System/Logs`、Emby UDP `7359` 局域网发现（支持自定义地址与 `BLOCKED`）；管理后台以混合模式融入各核心页签并新增独立「增强体验」页签，Web 详情页集成管理员增强操作菜单、片头片尾徽章与缺失剧集面板。
+  - **浏览展示增强、运维治理与管理控制台**：播放源名美化（`4K DV P7 - 82 Mbps`）、非播放态详情片头/片尾流卡片、单集缺图回退剧集背景图与 16:9 比例、隐藏无图/非演员演职人员、拼音 `SortName`、剧集总集数展示、强制统一主管理员库顺序、搜索排除原标题与默认范围、电影 `folder` 合并范围与查询态非破坏性跨库虚拟多版本聚合（严守用户库权限隔离）；默认关闭的受控白名单深度删除（`EvalSymlinks` 防逃逸 + 审计日志 + `deep.delete` Webhook）、一键数据库维护（重算排序/FTS5/清理失效本地图/按 TMDB ID 合并重复演职员）、收藏剧集更新通知（`favorites.update` 与接管 `library.new`）、4000 条环形日志缓冲与倒序 `/System/Logs`、Emby UDP `7359` 局域网发现（支持自定义地址与 `BLOCKED`）；管理控制台按七大一级领域（含独立「插件管理」）组织二级页面（早期分类见 [ADR 0001](docs/adr/0001-frozen-admin-taxonomy.md)），Web 详情页集成管理员增强操作菜单、片头片尾徽章与缺失剧集面板。
 - **合集（BoxSet）管理与自动归类（v0.3.48+）**：对齐 Emby / Jellyfin 的合集模型——合集库是 `boxsets` 类型的虚拟库，**无需添加目录扫描**，首次创建合集时按需自动建立。
   - **手动管理**：`POST /emby/Collections?Name=xxx&Ids=id1,id2` 创建合集，`POST|DELETE /emby/Collections/:id/Items?Ids=...` 增删成员（管理员或 API Key；添加幂等）。
   - **自动归类**：扫描时解析 NFO 的 `<set><name>…</name></set>`（Kodi 新格式）与 `<set>…</set>`（旧格式）及 `<collectionnumber>`，TMDB 刮削时读取 `belongs_to_collection`；在电影库「编辑媒体库」中勾选「自动将同系列电影归入合集」（`metadata_options.auto_add_to_collection`）后，扫描/刮削完成会自动归类，同一系列至少 2 部才会建合集（与 Jellyfin 一致），开启选项时立即补跑一次。
   - **合集元数据**：自动建好的合集通过 TMDB `/collection/{id}`（或按名称搜索）补全简介与海报。
   - **首页折叠**：`GET /Users/:id/Items?CollapseBoxSetItems=true` 会把属于可见合集的电影折叠为合集条目。
-完整架构设计与细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+[项目文档索引](docs/README.md) · [架构设计](docs/ARCHITECTURE.md) · [架构契约](docs/architecture-contracts.md) · [术语表](GLOSSARY.md) · [发布记录](docs/research/emby-lite-docker-release.md)
 
 ## 快速开始
 

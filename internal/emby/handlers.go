@@ -3653,7 +3653,7 @@ func (h *Handler) SetFavorite(fav bool) gin.HandlerFunc {
 						_, _, _ = h.tasks.Enqueue("scan_intro", 4, map[string]any{"series_id": item.SeriesID, "season_num": item.SeasonNum}, "收藏季扫描片头："+item.Name)
 					case "Episode":
 						_, _, _ = h.tasks.Enqueue("scan_intro", 4, map[string]any{"series_id": item.SeriesID, "season_num": item.SeasonNum}, "收藏剧集扫描片头："+item.Name)
-						if h.mediainfo != nil && !h.mediainfo.HasValidMediaInfo(item.ID) {
+						if h.mediainfo != nil && h.mediainfo.Enabled() && !h.mediainfo.HasValidMediaInfo(item.ID) {
 							h.mediainfo.EnqueueExtractItem(item.ID, "favorite", false)
 						}
 					}

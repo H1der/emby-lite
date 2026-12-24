@@ -153,7 +153,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { NButton, NCheckbox, NInput, NModal } from 'naive-ui'
-import { getDanmakuBangumi, searchDanmaku } from '../api/client'
+import { getDanmakuBangumi, isPluginDisabledError, searchDanmaku } from '../api/client'
 
 export interface DanmakuSearchEpisode {
   episode_id: number
@@ -196,6 +196,7 @@ const emit = defineEmits<{
   ): void
   (e: 'clear-binding'): void
   (e: 'refresh'): void
+  (e: 'plugin-disabled'): void
 }>()
 
 const keyword = ref('')
@@ -226,8 +227,13 @@ async function runSearch() {
       expandedAnimeId.value = results.value[0].anime_id
     }
   } catch (e: any) {
-    searchError.value = e?.message || '弹幕搜索失败'
     results.value = []
+    if (isPluginDisabledError(e)) {
+      searchError.value = '弹幕插件当前已禁用，请先在管理后台「插件管理」中启用 Web 弹幕'
+      emit('plugin-disabled')
+      return
+    }
+    searchError.value = e?.message || '弹幕搜索失败'
   } finally {
     searching.value = false
   }
@@ -249,8 +255,12 @@ async function toggleExpand(anime: DanmakuSearchAnime) {
           [anime.anime_id]: detail.episodes,
         }
       }
-    } catch {
-      // keep fallback list
+    } catch (e: any) {
+      if (isPluginDisabledError(e)) {
+        emit('plugin-disabled')
+        return
+      }
+      // keep fallback list for other errors; plugin disable is surfaced to parent
     } finally {
       loadingBangumiId.value = null
     }

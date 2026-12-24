@@ -10,10 +10,9 @@ import IconGlobe from '~icons/lucide/globe'
 import IconKeyRound from '~icons/lucide/key-round'
 import IconLayoutDashboard from '~icons/lucide/layout-dashboard'
 import IconLibrary from '~icons/lucide/library'
-import IconMessageSquareText from '~icons/lucide/message-square-text'
 import IconMonitorSmartphone from '~icons/lucide/monitor-smartphone'
 import IconPalette from '~icons/lucide/palette'
-import IconRocket from '~icons/lucide/rocket'
+import IconPuzzle from '~icons/lucide/puzzle'
 import IconScrollText from '~icons/lucide/scroll-text'
 import IconSearchCheck from '~icons/lucide/search-check'
 import IconSettings from '~icons/lucide/settings'
@@ -25,7 +24,8 @@ import IconUser from '~icons/lucide/user'
 import IconUsers from '~icons/lucide/users'
 import IconZap from '~icons/lucide/zap'
 
-export type AdminGroupKey = 'overview' | 'media' | 'playback' | 'access' | 'ops' | 'settings'
+type AdminDomains = readonly ['overview', 'media', 'playback', 'access', 'ops', 'plugins', 'settings']
+export type AdminGroupKey = AdminDomains[number]
 
 export type AdminSectionKey =
   | 'overview'
@@ -33,10 +33,9 @@ export type AdminSectionKey =
   | 'media-virtual'
   | 'media-metadata'
   | 'media-files'
-  | 'playback-strm302'
+  | 'plugins'
   | 'playback-intro'
   | 'playback-display'
-  | 'playback-danmaku'
   | 'access-users'
   | 'access-groups'
   | 'access-sessions'
@@ -51,31 +50,32 @@ export type AdminSectionKey =
 
 export type AdminBadgeKey = 'matchQueue' | 'runningTasks'
 
-export interface AdminMenuItem {
-  key: AdminSectionKey
-  routeName: string
-  path: string
-  label: string
-  description: string
-  icon: Component
-  badgeKey?: AdminBadgeKey
-}
+export type AdminMenuItem<K extends AdminSectionKey = AdminSectionKey> = {
+  [S in K]: {
+    key: S
+    routeName: `admin-${S}`
+    path: S extends 'plugins' ? '/admin/plugins' : S extends `${infer Group}-${infer Section}` ? `/admin/${Group}/${Section}` : '/admin/overview'
+    label: string
+    description: string
+    icon: Component
+    badgeKey?: AdminBadgeKey
+  }
+}[K]
 
-export interface AdminMenuGroup {
-  key: AdminGroupKey
+type Group<K extends AdminGroupKey> = {
+  key: K
   label: string
   icon: Component
-  /** Standalone first-level entry (no 2nd-level children). */
-  direct?: AdminMenuItem
-  children?: AdminMenuItem[]
-}
+} & (K extends 'overview' | 'plugins'
+  ? { direct: AdminMenuItem<K>; children?: never }
+  : { direct?: never; children: AdminMenuItem<Extract<AdminSectionKey, `${K}-${string}`>>[] })
 
-/**
- * Frozen 6-domain admin taxonomy (see docs/adr/0001-frozen-admin-taxonomy.md).
- * New admin capabilities must be added as 2nd-level items under one of these 6 groups
- * or as sections inside an existing 2nd-level page; do not add a 7th top-level group.
- */
-export const ADMIN_MENU_GROUPS: readonly AdminMenuGroup[] = [
+type Menu<Keys extends readonly AdminGroupKey[]> = {
+  [I in keyof Keys]: Group<Keys[I]>
+}
+export type AdminMenuGroup = Menu<AdminDomains>[number]
+
+export const ADMIN_MENU_GROUPS: Menu<AdminDomains> = [
   {
     key: 'overview',
     label: '概览',
@@ -115,7 +115,7 @@ export const ADMIN_MENU_GROUPS: readonly AdminMenuGroup[] = [
         routeName: 'admin-media-metadata',
         path: '/admin/media/metadata',
         label: '刮削与元数据',
-        description: 'TMDB 刮削、待人工匹配队列、中文回退/豆瓣增强与 MediaInfo 持久化',
+        description: 'TMDB 刮削、待人工匹配队列、中文回退与豆瓣增强',
         icon: IconSearchCheck,
         badgeKey: 'matchQueue',
       },
@@ -135,14 +135,6 @@ export const ADMIN_MENU_GROUPS: readonly AdminMenuGroup[] = [
     icon: IconCirclePlay,
     children: [
       {
-        key: 'playback-strm302',
-        routeName: 'admin-playback-strm302',
-        path: '/admin/playback/strm302',
-        label: 'STRM 302',
-        description: 'STRM 302 直链解析管线、匹配规则与在线追踪测试',
-        icon: IconRocket,
-      },
-      {
         key: 'playback-intro',
         routeName: 'admin-playback-intro',
         path: '/admin/playback/intro',
@@ -157,14 +149,6 @@ export const ADMIN_MENU_GROUPS: readonly AdminMenuGroup[] = [
         label: '展示与搜索',
         description: '播放源美化、详情展示增强、拼音排序、搜索范围与跨库虚拟多版本',
         icon: IconPalette,
-      },
-      {
-        key: 'playback-danmaku',
-        routeName: 'admin-playback-danmaku',
-        path: '/admin/playback/danmaku',
-        label: 'Web 弹幕',
-        description: 'Web 播放器弹幕服务对接、简繁转换与缓存管理',
-        icon: IconMessageSquareText,
       },
     ],
   },
@@ -248,6 +232,19 @@ export const ADMIN_MENU_GROUPS: readonly AdminMenuGroup[] = [
     ],
   },
   {
+    key: 'plugins',
+    label: '插件管理',
+    icon: IconPuzzle,
+    direct: {
+      key: 'plugins',
+      routeName: 'admin-plugins',
+      path: '/admin/plugins',
+      label: '插件管理',
+      description: '统一管理内置插件的启用状态、配置入口与联动开关',
+      icon: IconPuzzle,
+    },
+  },
+  {
     key: 'settings',
     label: '系统设置',
     icon: IconSettings,
@@ -280,26 +277,31 @@ export const ADMIN_MENU_GROUPS: readonly AdminMenuGroup[] = [
   },
 ] as const
 
-export const LEGACY_TAB_REDIRECTS: Record<string, string> = {
-  dashboard: '/admin/overview',
-  libraries: '/admin/media/libraries',
-  virtual: '/admin/media/virtual',
-  enhance: '/admin/playback/display',
-  strm302: '/admin/playback/strm302',
-  scraper: '/admin/media/metadata',
-  tasks: '/admin/ops/tasks',
-  users: '/admin/access/users',
-  files: '/admin/media/files',
-  webhooks: '/admin/settings/notifications',
-  ops: '/admin/ops/backup',
-  settings: '/admin/settings/general',
+const legacySections: Readonly<Record<string, AdminSectionKey>> = {
+  dashboard: 'overview',
+  libraries: 'media-libraries',
+  virtual: 'media-virtual',
+  enhance: 'playback-display',
+  strm302: 'plugins',
+  danmaku: 'plugins',
+  scraper: 'media-metadata',
+  tasks: 'ops-tasks',
+  users: 'access-users',
+  files: 'media-files',
+  webhooks: 'settings-notifications',
+  ops: 'ops-backup',
+  settings: 'settings-general',
+}
+
+const legacyPluginPaths: Readonly<Record<string, string>> = {
+  strm302: '/admin/plugins/strm302',
+  danmaku: '/admin/plugins/danmaku',
 }
 
 export function resolveLegacyAdminTab(tab?: unknown): string {
-  if (typeof tab === 'string' && tab in LEGACY_TAB_REDIRECTS) {
-    return LEGACY_TAB_REDIRECTS[tab]
-  }
-  return '/admin/overview'
+  if (typeof tab === 'string' && Object.hasOwn(legacyPluginPaths, tab)) return legacyPluginPaths[tab]
+  const key = typeof tab === 'string' && Object.hasOwn(legacySections, tab) ? legacySections[tab] : 'overview'
+  return findAdminSection(key).item.path
 }
 
 export interface ResolvedAdminSection {

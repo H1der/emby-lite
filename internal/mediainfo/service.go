@@ -23,6 +23,9 @@ import (
 const (
 	nextEpisodePrefetchDelay = 5 * time.Second
 	playbackProbeCooldown    = 10 * time.Minute
+	// maxConcurrentLimit caps the extraction worker slots so a stray config value
+	// cannot spawn an unbounded number of ffprobe processes.
+	maxConcurrentLimit = 20
 )
 
 // STRMResolveFunc resolves a STRM media source into an HTTP(S) direct target URL + UA.
@@ -93,6 +96,16 @@ type extractJob struct {
 	itemID string
 	source string
 	force  bool
+	// generation is the configuration epoch the job was enqueued in.
+	generation uint64
+}
+
+// prefetchEntry tracks one debounced prefetch timer. The pointer is the timer's
+// identity: a goroutine only removes its own entry, so it can never delete a
+// newer timer scheduled for the same playback session.
+type prefetchEntry struct {
+	gen    uint64
+	cancel context.CancelFunc
 }
 
 // Service coordinates MediaInfo JSON persistence, concurrent extraction with retry,
@@ -102,6 +115,10 @@ type Service struct {
 	prober  *nativeprobe.Prober
 	dataDir string
 
+	// persistMu serializes the whole read→merge→persist→publish→cleanup cycle of
+	// configuration writes, so a concurrent save and enable/disable toggle can
+	// never interleave and let a stale snapshot overwrite the other one.
+	persistMu         sync.Mutex
 	mu                sync.RWMutex
 	cfg               Config
 	strmResolver      STRMResolveFunc
@@ -112,19 +129,36 @@ type Service struct {
 	cancel           context.CancelFunc
 	wg               sync.WaitGroup
 	queueMu          sync.Mutex
-	inFlight         map[string]struct{}
+	inFlight         map[string]uint64
 	playbackProbedAt map[string]time.Time
 	queue            []extractJob
-	queueCond     *sync.Cond
-	runningCount  atomic.Int32
-	waitingCount  atomic.Int32
-	workerStopCh  chan struct{}
-	workerStarted bool
-	sem           chan struct{}
+	queueCond        *sync.Cond
+	runningCount     atomic.Int32
+	waitingCount     atomic.Int32
+	workerStopCh     chan struct{}
+	workerStarted    bool
+
+	// generation identifies the current configuration epoch. Every enqueued job
+	// carries the generation it was created in, so a quick disable/enable cycle
+	// can drop jobs and dedup marks from the older epoch without re-creating the
+	// worker pool or clearing marks that belong to live work.
+	generation atomic.Uint64
+	// genMu guards genCtx/genCancel, the cancellable context bound to the current
+	// generation. Rotating and cancelling it on a generation switch aborts
+	// in-flight probes and writes of the old epoch immediately.
+	genMu     sync.Mutex
+	genCtx    context.Context
+	genCancel context.CancelFunc
+
+	// gateMu guards gateUsed, the live number of running extractions. It replaces
+	// a channel semaphore so changing MaxConcurrentCount never strands workers.
+	gateMu   sync.Mutex
+	gateCond *sync.Cond
+	gateUsed int
 
 	// Prefetch timer tracking per PlaySessionId
 	prefetchMu       sync.Mutex
-	prefetchSessions map[string]context.CancelFunc
+	prefetchSessions map[string]*prefetchEntry
 	prefetchDelay    time.Duration
 }
 
@@ -138,13 +172,16 @@ func NewService(db *database.DB, prober *nativeprobe.Prober, dataDir string) *Se
 		cfg:              DefaultConfig(dataDir),
 		ctx:              ctx,
 		cancel:           cancel,
-		inFlight:         make(map[string]struct{}),
+		inFlight:         make(map[string]uint64),
 		playbackProbedAt: make(map[string]time.Time),
-		prefetchSessions: make(map[string]context.CancelFunc),
+		prefetchSessions: make(map[string]*prefetchEntry),
 		prefetchDelay:    nextEpisodePrefetchDelay,
 		workerStopCh:     make(chan struct{}),
 	}
+	s.generation.Store(1)
+	s.genCtx, s.genCancel = context.WithCancel(ctx)
 	s.queueCond = sync.NewCond(&s.queueMu)
+	s.gateCond = sync.NewCond(&s.gateMu)
 	s.Reload()
 	s.startDispatcher()
 	return s
@@ -156,8 +193,8 @@ func (s *Service) Close() {
 		s.cancel()
 	}
 	s.prefetchMu.Lock()
-	for id, cancel := range s.prefetchSessions {
-		cancel()
+	for id, entry := range s.prefetchSessions {
+		entry.cancel()
 		delete(s.prefetchSessions, id)
 	}
 	s.prefetchMu.Unlock()
@@ -171,6 +208,9 @@ func (s *Service) Close() {
 	s.queueCond.Broadcast()
 	s.queueMu.Unlock()
 
+	s.gateMu.Lock()
+	s.gateCond.Broadcast()
+	s.gateMu.Unlock()
 	s.wg.Wait()
 }
 
@@ -195,7 +235,8 @@ func (s *Service) SetPrefetchDelayForTesting(d time.Duration) {
 	s.prefetchMu.Unlock()
 }
 
-// Reload reads mediainfo.config from the settings table.
+// Reload reads mediainfo.config from the settings table and re-applies the
+// concurrency limit. It never tears the worker pool down.
 func (s *Service) Reload() {
 	raw := ""
 	if s.db != nil {
@@ -204,8 +245,8 @@ func (s *Service) Reload() {
 	cfg := unmarshalConfig(raw, s.dataDir)
 	s.mu.Lock()
 	s.cfg = cfg
-	s.sem = make(chan struct{}, cfg.MaxConcurrentCount)
 	s.mu.Unlock()
+	s.refreshGate()
 }
 
 // GetConfig returns the active configuration.
@@ -216,7 +257,34 @@ func (s *Service) GetConfig() Config {
 }
 
 // SaveConfig validates, persists, and hot-applies MediaInfo settings.
+//
+// The whole read→merge→persist→publish→cleanup cycle runs under persistMu, so a
+// concurrent save and enable/disable toggle cannot interleave and let a stale
+// snapshot resurrect the plugin switch or overwrite sibling options. Explicitly
+// flipping `enabled` off here goes through the same teardown as SetEnabled(false).
 func (s *Service) SaveConfig(in Config) (Config, error) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	return s.saveConfigLocked(in)
+}
+
+// UpdateConfig applies mutate to the live configuration inside the same
+// persistMu critical section as SaveConfig/SetEnabled, then persists and hot
+// applies the result. Callers patch the *current* snapshot instead of one read
+// before acquiring the lock, so a concurrent enable/disable toggle can never be
+// overwritten by a stale POST body.
+func (s *Service) UpdateConfig(mutate func(cfg *Config) error) (Config, error) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	next := s.GetConfig()
+	if err := mutate(&next); err != nil {
+		return Config{}, err
+	}
+	return s.saveConfigLocked(next)
+}
+
+// saveConfigLocked persists and hot-applies cfg. Callers must hold persistMu.
+func (s *Service) saveConfigLocked(in Config) (Config, error) {
 	norm := in.Normalize()
 	raw, err := json.Marshal(norm)
 	if err != nil {
@@ -227,10 +295,14 @@ func (s *Service) SaveConfig(in Config) (Config, error) {
 			return Config{}, err
 		}
 	}
+	wasEnabled := s.Enabled()
 	s.mu.Lock()
 	s.cfg = norm
-	s.sem = make(chan struct{}, norm.MaxConcurrentCount)
 	s.mu.Unlock()
+	s.refreshGate()
+	if wasEnabled && !norm.Enabled {
+		s.stopAllWork()
+	}
 	return norm, nil
 }
 
@@ -244,6 +316,8 @@ func (s *Service) QueueStats() QueueStats {
 	}
 }
 
+// startDispatcher launches the single queue consumer that hands jobs to workers
+// while respecting the currently configured concurrency limit.
 func (s *Service) startDispatcher() {
 	s.queueMu.Lock()
 	if s.workerStarted {
@@ -252,8 +326,13 @@ func (s *Service) startDispatcher() {
 	}
 	s.workerStarted = true
 	s.queueMu.Unlock()
+	// Count the dispatcher before launching it so Close's wg.Wait can never
+	// return early, and so the worker Add calls below always run while the
+	// counter is non-zero.
+	s.wg.Add(1)
 
 	go func() {
+		defer s.wg.Done()
 		for {
 			s.queueMu.Lock()
 			for len(s.queue) == 0 {
@@ -276,31 +355,42 @@ func (s *Service) startDispatcher() {
 			s.waitingCount.Add(-1)
 			s.queueMu.Unlock()
 
-			s.mu.RLock()
-			sem := s.sem
-			s.mu.RUnlock()
+			// A job enqueued before the plugin was toggled belongs to an older
+			// generation and must not run against the new configuration.
+			if job.generation != s.currentGeneration() || !s.active() {
+				s.forgetInFlight(job.itemID, job.generation)
+				continue
+			}
 
-			select {
-			case sem <- struct{}{}:
-			case <-s.workerStopCh:
-				s.releaseInFlight(job.itemID)
+			if !s.acquireSlot(s.workerStopCh) {
+				s.forgetInFlight(job.itemID, job.generation)
 				return
+			}
+
+			// Re-check the generation *after* acquiring a slot: a job that sat in
+			// the gate while the plugin was disabled and re-enabled must not
+			// revive as work of the new epoch.
+			baseCtx, ok := s.generationContext(job.generation)
+			if !ok {
+				s.releaseSlot()
+				s.forgetInFlight(job.itemID, job.generation)
+				continue
 			}
 
 			s.runningCount.Add(1)
 			s.wg.Add(1)
-			go func(j extractJob, slot chan struct{}) {
+			go func(j extractJob, base context.Context) {
 				defer func() {
-					<-slot
+					s.releaseSlot()
 					s.runningCount.Add(-1)
-					s.releaseInFlight(j.itemID)
+					s.forgetInFlight(j.itemID, j.generation)
 					s.wg.Done()
 				}()
-				ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
+				ctx, cancel := context.WithTimeout(withGeneration(base, j.generation), 2*time.Minute)
 				defer cancel()
 				outcome, err := s.ExtractItem(ctx, j.itemID, j.force)
 				if err != nil {
-					if !errors.Is(err, context.Canceled) {
+					if !errors.Is(err, context.Canceled) && !errors.Is(err, ErrPluginDisabled) {
 						slog.Warn("background mediainfo extraction failed", "source", j.source, "item_id", j.itemID, "err", err)
 					}
 					return
@@ -308,43 +398,184 @@ func (s *Service) startDispatcher() {
 				slog.Info("background mediainfo extraction finished",
 					"source", j.source, "item_id", j.itemID,
 					"restored", outcome.RestoredJSON, "probed", outcome.ProbedFresh, "written", outcome.WrittenJSON)
-			}(job, sem)
+			}(job, baseCtx)
 		}
 	}()
 }
 
-func (s *Service) releaseInFlight(itemID string) {
+// acquireSlot blocks until a worker slot under the current limit is free.
+func (s *Service) acquireSlot(stop <-chan struct{}) bool {
+	s.gateMu.Lock()
+	defer s.gateMu.Unlock()
+	for {
+		select {
+		case <-stop:
+			return false
+		default:
+		}
+		if s.gateUsed < s.maxConcurrent() {
+			s.gateUsed++
+			return true
+		}
+		s.gateCond.Wait()
+	}
+}
+
+// releaseSlot returns a worker slot and wakes any waiting dispatcher.
+func (s *Service) releaseSlot() {
+	s.gateMu.Lock()
+	if s.gateUsed > 0 {
+		s.gateUsed--
+	}
+	s.gateCond.Broadcast()
+	s.gateMu.Unlock()
+}
+
+// maxConcurrent reads the configured limit under the config lock.
+func (s *Service) maxConcurrent() int {
+	s.mu.RLock()
+	n := s.cfg.MaxConcurrentCount
+	s.mu.RUnlock()
+	if n < 1 {
+		n = 1
+	}
+	if n > maxConcurrentLimit {
+		n = maxConcurrentLimit
+	}
+	return n
+}
+
+// refreshGate wakes workers so a changed limit takes effect immediately.
+func (s *Service) refreshGate() {
+	s.gateMu.Lock()
+	s.gateCond.Broadcast()
+	s.gateMu.Unlock()
+}
+
+// forgetInFlight drops the dedup mark only when it still belongs to gen, so a
+// worker from an older generation can never delete a newer mark.
+func (s *Service) forgetInFlight(itemID string, gen uint64) {
 	s.queueMu.Lock()
-	delete(s.inFlight, itemID)
+	if cur, ok := s.inFlight[itemID]; ok && cur == gen {
+		delete(s.inFlight, itemID)
+	}
 	s.queueMu.Unlock()
+}
+
+// currentGeneration returns the active configuration generation.
+func (s *Service) currentGeneration() uint64 {
+	return s.generation.Load()
+}
+
+// generationContext returns the cancellable context bound to gen when gen is
+// still the active generation and the plugin is enabled.
+func (s *Service) generationContext(gen uint64) (context.Context, bool) {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	if gen != s.generation.Load() || !s.active() {
+		return nil, false
+	}
+	return s.genCtx, true
+}
+
+type generationCtxKey struct{}
+
+// withGeneration tags ctx with the generation that launched the work so write
+// paths can abort once that epoch has been retired.
+func withGeneration(ctx context.Context, gen uint64) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, generationCtxKey{}, gen)
+}
+
+// checkGeneration aborts work whose context belongs to a retired generation or
+// whose context has been cancelled (e.g. the generation teardown on disable).
+func (s *Service) checkGeneration(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	if gen, ok := ctx.Value(generationCtxKey{}).(uint64); ok {
+		if gen != s.generation.Load() || !s.active() {
+			return fmt.Errorf("%w: mediainfo generation changed", context.Canceled)
+		}
+	}
+	return ctx.Err()
 }
 
 // EnqueueExtractItem schedules background MediaInfo extraction with item-level deduplication.
 func (s *Service) EnqueueExtractItem(itemID, source string, force bool) bool {
+	return s.enqueueExtractItemAt(itemID, source, force, 0)
+}
+
+// enqueueExtractItemAt enqueues a job, optionally requiring that expectGen (when
+// non-zero) is still the live generation, so a prefetch timer that fired across
+// a disable/enable boundary cannot schedule work into the new epoch.
+func (s *Service) enqueueExtractItemAt(itemID, source string, force bool, expectGen uint64) bool {
+	if !s.active() {
+		return false
+	}
 	itemID = strings.TrimSpace(itemID)
 	if itemID == "" {
 		return false
 	}
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
+	// Re-check inside the lock: a disable/teardown may have published while this
+	// call waited, and enqueueing under a stale generation would resurrect work.
+	if !s.active() {
+		return false
+	}
+	gen := s.currentGeneration()
+	if expectGen != 0 && gen != expectGen {
+		return false
+	}
 	select {
 	case <-s.workerStopCh:
 		return false
 	default:
 	}
-	if _, exists := s.inFlight[itemID]; exists {
+	// Only a mark from the current generation dedupes; a stale one is replaced.
+	if cur, exists := s.inFlight[itemID]; exists && cur == gen {
 		return false
 	}
-	s.inFlight[itemID] = struct{}{}
-	s.queue = append(s.queue, extractJob{itemID: itemID, source: source, force: force})
+	if cur, exists := s.inFlight[itemID]; exists && cur != gen {
+		s.dequeueStaleLocked(cur)
+	}
+	s.inFlight[itemID] = gen
+	s.queue = append(s.queue, extractJob{itemID: itemID, source: source, force: force, generation: gen})
 	s.waitingCount.Add(1)
 	s.queueCond.Signal()
 	return true
 }
 
+// dequeueStaleLocked removes queued jobs that belong to an obsolete generation
+// and drops their dedup marks. Callers must hold queueMu.
+func (s *Service) dequeueStaleLocked(gen uint64) {
+	if len(s.queue) == 0 {
+		return
+	}
+	kept := s.queue[:0]
+	for _, job := range s.queue {
+		if job.generation == gen {
+			delete(s.inFlight, job.itemID)
+			continue
+		}
+		kept = append(kept, job)
+	}
+	dropped := len(s.queue) - len(kept)
+	s.queue = kept
+	if dropped > 0 {
+		s.waitingCount.Add(int32(-dropped))
+	}
+}
+
 // TryRestoreFromJSON attempts to read an existing -mediainfo.json for a media file path.
 // Designed to be invoked during library scanning for zero-I/O-probe fast ingest.
 func (s *Service) TryRestoreFromJSON(in PathInput) (*nativeprobe.Result, string, bool) {
+	if !s.active() {
+		return nil, "", false
+	}
 	cfg := s.GetConfig()
 	doc, path, err := ReadDocument(in, cfg.MediaInfoJsonRootFolder, s.dataDir)
 	if err != nil || doc == nil {
@@ -376,7 +607,7 @@ func (s *Service) HasValidMediaInfo(itemID string) bool {
 
 // OnItemDetailViewed triggers background MediaInfo extraction when enabled and the video item lacks streams.
 func (s *Service) OnItemDetailViewed(item *model.Item) {
-	if item == nil || (item.Type != "Movie" && item.Type != "Episode") {
+	if !s.active() || item == nil || (item.Type != "Movie" && item.Type != "Episode") {
 		return
 	}
 	if !s.GetConfig().ExtractMediaInfoOnItemDetail {
@@ -394,7 +625,7 @@ func (s *Service) OnItemDetailViewed(item *model.Item) {
 // immediately, otherwise it schedules a deduplicated, cooldown-guarded background probe so
 // runtime_ticks and streams are populated before playback finishes.
 func (s *Service) EnsurePlaybackMediaInfo(item *model.Item, source string) bool {
-	if s == nil || s.db == nil || item == nil || (item.Type != "Movie" && item.Type != "Episode") {
+	if !s.active() || s.db == nil || item == nil || (item.Type != "Movie" && item.Type != "Episode") {
 		return false
 	}
 	var sources []model.MediaSource
@@ -440,7 +671,7 @@ func (s *Service) EnsurePlaybackMediaInfo(item *model.Item, source string) bool 
 // Jellyfin's playback-time remote probe for .strm) and schedules a 5-second debounced
 // prefetch of the next episode's MediaInfo.
 func (s *Service) OnPlaybackStarted(playSessionID string, item *model.Item) {
-	if item == nil {
+	if !s.active() || item == nil {
 		return
 	}
 	s.EnsurePlaybackMediaInfo(item, "playback_start")
@@ -460,20 +691,36 @@ func (s *Service) OnPlaybackStarted(playSessionID string, item *model.Item) {
 		sessionKey = "ep:" + item.ID
 	}
 
-	s.prefetchMu.Lock()
-	if oldCancel, exists := s.prefetchSessions[sessionKey]; exists {
-		oldCancel()
+	gen := s.currentGeneration()
+	baseCtx, ok := s.generationContext(gen)
+	if !ok {
+		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s.prefetchSessions[sessionKey] = cancel
+
+	s.prefetchMu.Lock()
+	if s.currentGeneration() != gen {
+		s.prefetchMu.Unlock()
+		return
+	}
+	if old, exists := s.prefetchSessions[sessionKey]; exists {
+		old.cancel()
+	}
+	ctx, cancel := context.WithCancel(baseCtx)
+	entry := &prefetchEntry{gen: gen, cancel: cancel}
+	s.prefetchSessions[sessionKey] = entry
 	delay := s.prefetchDelay
 	s.prefetchMu.Unlock()
 
-	go func(targetID, key string) {
+	go func(targetID, key string, entry *prefetchEntry) {
 		defer func() {
 			s.prefetchMu.Lock()
-			delete(s.prefetchSessions, key)
+			// Match on this exact timer instance: a newer timer scheduled for the
+			// same session key must never be removed by an older goroutine.
+			if cur, ok := s.prefetchSessions[key]; ok && cur == entry {
+				delete(s.prefetchSessions, key)
+			}
 			s.prefetchMu.Unlock()
+			entry.cancel()
 		}()
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
@@ -481,11 +728,20 @@ func (s *Service) OnPlaybackStarted(playSessionID string, item *model.Item) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			if !s.HasValidMediaInfo(targetID) {
-				s.EnqueueExtractItem(targetID, "next_episode_prefetch", false)
-			}
 		}
-	}(nextEp.ID, sessionKey)
+		// Re-check inside the prefetch lock: the generation may have been
+		// retired while this timer was firing, and a fresh epoch must not be
+		// polluted by an old-session prefetch.
+		s.prefetchMu.Lock()
+		live := s.currentGeneration() == entry.gen && s.active()
+		s.prefetchMu.Unlock()
+		if !live {
+			return
+		}
+		if !s.HasValidMediaInfo(targetID) {
+			s.enqueueExtractItemAt(targetID, "next_episode_prefetch", false, entry.gen)
+		}
+	}(nextEp.ID, sessionKey, entry)
 }
 
 // OnPlaybackStopped cancels any pending next-episode prefetch timer for the session.
@@ -495,8 +751,8 @@ func (s *Service) OnPlaybackStopped(playSessionID string) {
 		return
 	}
 	s.prefetchMu.Lock()
-	if cancel, ok := s.prefetchSessions[sessionKey]; ok {
-		cancel()
+	if entry, ok := s.prefetchSessions[sessionKey]; ok {
+		entry.cancel()
 		delete(s.prefetchSessions, sessionKey)
 	}
 	s.prefetchMu.Unlock()
@@ -504,7 +760,7 @@ func (s *Service) OnPlaybackStopped(playSessionID string) {
 
 // OnItemRemoved removes persisted -mediainfo.json files when DeleteMediaInfoJsonOnRemove is enabled.
 func (s *Service) OnItemRemoved(item *model.Item, mediaPaths []string) {
-	if item == nil || !s.GetConfig().DeleteMediaInfoJsonOnRemove {
+	if !s.active() || item == nil || !s.GetConfig().DeleteMediaInfoJsonOnRemove {
 		return
 	}
 	cfg := s.GetConfig()
@@ -524,7 +780,7 @@ func (s *Service) OnItemRemoved(item *model.Item, mediaPaths []string) {
 // OnStrmPathChanged invalidates cached probe state and re-extracts MediaInfo when a .strm file's
 // target URL changed on disk.
 func (s *Service) OnStrmPathChanged(strmPath string) {
-	if s.db == nil || !s.GetConfig().WatchStrmContentChanges {
+	if !s.active() || s.db == nil || !s.GetConfig().WatchStrmContentChanges {
 		return
 	}
 	var src model.MediaSource
@@ -540,6 +796,12 @@ func (s *Service) OnStrmPathChanged(strmPath string) {
 
 // ExtractItem extracts or restores MediaInfo for all MediaSources of an Item, writing -mediainfo.json.
 func (s *Service) ExtractItem(ctx context.Context, itemID string, force bool) (*ExtractOutcome, error) {
+	if err := s.checkGeneration(ctx); err != nil {
+		return nil, err
+	}
+	if !s.active() {
+		return nil, ErrPluginDisabled
+	}
 	if s.db == nil {
 		return nil, errors.New("database unavailable")
 	}
@@ -571,6 +833,9 @@ func (s *Service) ExtractItem(ctx context.Context, itemID string, force bool) (*
 		// 1. Unless forced, try restoring from existing -mediainfo.json first.
 		if !force {
 			if res, jsonPath, ok := s.TryRestoreFromJSON(pathIn); ok {
+				if err := s.checkGeneration(ctx); err != nil {
+					return outcome, err
+				}
 				if err := s.applyProbeResultToDB(&item, src, res); err == nil {
 					outcome.RestoredJSON++
 					outcome.JSONPaths = append(outcome.JSONPaths, jsonPath)
@@ -589,8 +854,8 @@ func (s *Service) ExtractItem(ctx context.Context, itemID string, force bool) (*
 		var res *nativeprobe.Result
 		var lastErr error
 		for attempt := 1; attempt <= cfg.ExtractMediaInfoAttemptCount; attempt++ {
-			if ctx.Err() != nil {
-				return outcome, ctx.Err()
+			if err := s.checkGeneration(ctx); err != nil {
+				return outcome, err
 			}
 			res, lastErr = s.probeSingleSource(ctx, src)
 			if lastErr == nil && res != nil && hasVideoOrAudioStream(res.Streams) {
@@ -611,6 +876,9 @@ func (s *Service) ExtractItem(ctx context.Context, itemID string, force bool) (*
 			continue
 		}
 
+		if err := s.checkGeneration(ctx); err != nil {
+			return outcome, err
+		}
 		if err := s.applyProbeResultToDB(&item, src, res); err != nil {
 			outcome.FailedSources++
 			continue
@@ -618,6 +886,9 @@ func (s *Service) ExtractItem(ctx context.Context, itemID string, force bool) (*
 		outcome.ProbedFresh++
 		changed = true
 
+		if err := s.checkGeneration(ctx); err != nil {
+			return outcome, err
+		}
 		doc := FromProbeResult(src, res)
 		if writtenPath, usedFB, err := WriteDocument(pathIn, doc, cfg.MediaInfoJsonRootFolder, s.dataDir); err == nil {
 			outcome.WrittenJSON++
@@ -631,6 +902,9 @@ func (s *Service) ExtractItem(ctx context.Context, itemID string, force bool) (*
 	}
 
 	if changed {
+		if err := s.checkGeneration(ctx); err != nil {
+			return outcome, err
+		}
 		s.db.BumpLibraryRevision()
 	}
 	return outcome, nil
@@ -638,6 +912,9 @@ func (s *Service) ExtractItem(ctx context.Context, itemID string, force bool) (*
 
 // DeleteItemPersistedJSON deletes all persisted -mediainfo.json files for an item.
 func (s *Service) DeleteItemPersistedJSON(itemID string) ([]string, error) {
+	if !s.active() {
+		return nil, ErrPluginDisabled
+	}
 	if s.db == nil {
 		return nil, errors.New("database unavailable")
 	}
@@ -665,6 +942,9 @@ func (s *Service) DeleteItemPersistedJSON(itemID string) ([]string, error) {
 
 // ExportLibrary exports existing DB MediaInfo of items in libraryIDs (empty = all libraries) to -mediainfo.json.
 func (s *Service) ExportLibrary(ctx context.Context, libraryIDs []string, report ProgressFunc) (*BatchStats, error) {
+	if !s.active() {
+		return nil, ErrPluginDisabled
+	}
 	items, err := s.loadTargetItems(libraryIDs)
 	if err != nil {
 		return nil, err
@@ -716,6 +996,9 @@ func (s *Service) ExportLibrary(ctx context.Context, libraryIDs []string, report
 
 // RestoreLibrary restores MediaInfo from existing -mediainfo.json files into DB (empty libraryIDs = all libraries).
 func (s *Service) RestoreLibrary(ctx context.Context, libraryIDs []string, report ProgressFunc) (*BatchStats, error) {
+	if !s.active() {
+		return nil, ErrPluginDisabled
+	}
 	items, err := s.loadTargetItems(libraryIDs)
 	if err != nil {
 		return nil, err

@@ -2,13 +2,16 @@ package strm302
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"emby-lite/internal/cache"
@@ -20,6 +23,37 @@ const (
 	minCacheTTL    = 15 * time.Second
 	expiryMargin   = 30 * time.Second
 )
+
+// bumpLibraryRevision announces a library DTO revision change. It is a package
+// seam so tests can observe that publication happened before the bump.
+var bumpLibraryRevision = func(db *database.DB) { db.BumpLibraryRevision() }
+
+// CacheInvalidationError reports that a configuration change was persisted and
+// published successfully, but purging cached resolutions failed. Callers must
+// treat the save as committed (the new rules are already live and, thanks to
+// the boot nonce and revision in cache keys, no old entry is reachable) and
+// surface a retryable warning instead of claiming the save failed.
+type CacheInvalidationError struct {
+	Err error
+}
+
+func (e *CacheInvalidationError) Error() string {
+	return "cache invalidation failed after config save: " + e.Err.Error()
+}
+
+func (e *CacheInvalidationError) Unwrap() error { return e.Err }
+
+// Committed reports that the configuration change was persisted and published;
+// only the cache purge failed, so callers must treat the change as committed.
+func (e *CacheInvalidationError) Committed() bool { return true }
+
+// Warning returns a human-readable retry hint for the committed configuration.
+func (e *CacheInvalidationError) Warning() string {
+	return "配置已保存并生效，但旧缓存清理失败，系统将在下次切换或保存时重试清理"
+}
+
+// CacheInvalidationPending reports that the cache purge still needs a retry.
+func (e *CacheInvalidationError) CacheInvalidationPending() bool { return true }
 
 // Action defines how playback should handle a resolved STRM source.
 type Action string
@@ -65,10 +99,26 @@ type Manager struct {
 	db    *database.DB
 	cache cache.Store
 
+	// persistMu serializes the whole read→merge→persist→publish→invalidate
+	// cycle of configuration writes, so a concurrent save and enable/disable
+	// toggle cannot interleave and let a stale snapshot win.
+	persistMu sync.Mutex
+
 	mu              sync.RWMutex
 	cfg             Config
 	compiled        []compiledRule
 	globalBlacklist []string
+	// revision identifies the published configuration generation. Cache keys and
+	// singleflight keys embed it, so entries produced under older rules can never
+	// be served after a config change, even if cache invalidation fails.
+	revision uint64
+	// bootNonce scopes cache keys to this process. After a restart the revision
+	// restarts at 1, so without it a shared Redis cache could serve entries
+	// produced by a previous process under a different rule set.
+	bootNonce string
+	// cacheClearPending records that a purge failed; the next successful
+	// invalidation (config save, toggle or manual clear) resets it.
+	cacheClearPending atomic.Bool
 
 	flightMu sync.Mutex
 	flights  map[string]*flightCall
@@ -77,10 +127,11 @@ type Manager struct {
 // NewManager creates a STRM 302 manager and loads persisted config from settings.
 func NewManager(db *database.DB, cacheStore cache.Store) *Manager {
 	m := &Manager{
-		db:      db,
-		cache:   cacheStore,
-		cfg:     DefaultConfig(),
-		flights: make(map[string]*flightCall),
+		db:        db,
+		cache:     cacheStore,
+		cfg:       DefaultConfig(),
+		bootNonce: newBootNonce(),
+		flights:   make(map[string]*flightCall),
 	}
 	m.Reload()
 	return m
@@ -98,6 +149,9 @@ func (m *Manager) Reload() {
 	if m.db == nil {
 		return
 	}
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	raw := m.db.GetSetting(settingConfigKey, "")
 	cfg, err := unmarshalConfig(raw)
 	if err != nil {
@@ -111,6 +165,9 @@ func (m *Manager) Reload() {
 	m.cfg = cfg
 	m.compiled = compiled
 	m.globalBlacklist = parseBlacklistTokens(cfg.ClientBlacklist)
+	// Reload replaces the published snapshot, so anything cached under the previous
+	// revision must become unreachable as well.
+	m.revision++
 	m.mu.Unlock()
 }
 
@@ -125,6 +182,16 @@ func (m *Manager) GetPublicConfig() PublicConfig {
 // SavePublicConfig validates, encrypts secrets, persists config, reloads rules,
 // invalidates 302 cache entries, and bumps the library DTO revision.
 func (m *Manager) SavePublicConfig(ctx context.Context, in PublicConfig) (PublicConfig, error) {
+	return m.SavePublicConfigWithEnabled(ctx, in, &in.Enabled)
+}
+
+// SavePublicConfigWithEnabled persists and publishes in, optionally overriding
+// the master switch. A nil enabled keeps the current stored switch value so a
+// config save that omits `enabled` cannot accidentally toggle the plugin.
+func (m *Manager) SavePublicConfigWithEnabled(ctx context.Context, in PublicConfig, enabled *bool) (PublicConfig, error) {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.RLock()
 	existing := m.cfg
 	m.mu.RUnlock()
@@ -134,38 +201,103 @@ func (m *Manager) SavePublicConfig(ctx context.Context, in PublicConfig) (Public
 	if err != nil {
 		return PublicConfig{}, err
 	}
+	if enabled != nil {
+		nextCfg.Enabled = *enabled
+	} else {
+		nextCfg.Enabled = existing.Enabled
+	}
+	if err := m.commitConfigLocked(ctx, nextCfg, secret); err != nil {
+		var cacheErr *CacheInvalidationError
+		if errors.As(err, &cacheErr) {
+			// The configuration is persisted and live; return the committed
+			// snapshot alongside the warning so callers audit the real outcome.
+			return toPublicConfig(nextCfg), err
+		}
+		return PublicConfig{}, err
+	}
+	return toPublicConfig(nextCfg), nil
+}
+
+// commitConfigLocked compiles, persists, publishes and invalidates nextCfg.
+// Callers must hold persistMu.
+//
+// Ordering matters: rules are compiled exactly once, the new snapshot is
+// published (bumping the revision that cache and singleflight keys embed) before
+// any cache invalidation is attempted, and a failed invalidation is returned
+// instead of silently leaving stale resolutions reachable under the new
+// revision.
+func (m *Manager) commitConfigLocked(ctx context.Context, nextCfg Config, secret string) error {
 	compiled, err := compileRules(nextCfg, secret)
 	if err != nil {
-		return PublicConfig{}, err
+		return err
 	}
 	encoded, err := marshalConfig(nextCfg)
 	if err != nil {
-		return PublicConfig{}, err
+		return err
 	}
 	if m.db != nil {
 		if err := m.db.SetSetting(settingConfigKey, encoded, true); err != nil {
-			return PublicConfig{}, err
+			return err
 		}
-		m.db.BumpLibraryRevision()
 	}
 
 	m.mu.Lock()
 	m.cfg = nextCfg
 	m.compiled = compiled
 	m.globalBlacklist = parseBlacklistTokens(nextCfg.ClientBlacklist)
+	m.revision++
 	m.mu.Unlock()
 
-	_ = m.ClearCache(ctx)
-	return toPublicConfig(nextCfg), nil
+	// Announce the library DTO revision only after the new snapshot is live, so
+	// readers reacting to the bump already observe the new rules.
+	if m.db != nil {
+		bumpLibraryRevision(m.db)
+	}
+
+	if err := m.ClearCache(ctx); err != nil {
+		return &CacheInvalidationError{Err: err}
+	}
+	return nil
 }
 
-// ClearCache removes all cached STRM 302 resolution results.
+// ClearCache removes all cached STRM 302 resolution results and clears any
+// pending-invalidation marker. A failure leaves the marker set so the next
+// successful call retries the cleanup.
 func (m *Manager) ClearCache(ctx context.Context) error {
 	if m.cache == nil {
 		return nil
 	}
-	return m.cache.DeletePrefix(ctx, cacheKeyPrefix)
+	if err := m.cache.DeletePrefix(ctx, cacheKeyPrefix); err != nil {
+		m.cacheClearPending.Store(true)
+		return err
+	}
+	m.cacheClearPending.Store(false)
+	return nil
 }
+
+// CacheClearPending reports whether the most recent cache invalidation failed
+// and still needs to be retried.
+func (m *Manager) CacheClearPending() bool { return m.cacheClearPending.Load() }
+
+func newBootNonce() string {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	return strconv.FormatInt(time.Now().UnixNano(), 36)
+}
+
+// cacheNamespace scopes all cache entries to this process boot, so a restart
+// can never read entries produced under a previous revision sequence.
+func (m *Manager) cacheNamespace() string {
+	return cacheKeyPrefix + m.bootNonce + ":"
+}
+
+// cacheKey builds the boot- and revision-scoped key for one resolution request.
+func (m *Manager) cacheKey(revision uint64, ruleID, rawURL, userAgent string, forwardUA bool) string {
+	return buildCacheKey(m.cacheNamespace(), revision, ruleID, rawURL, userAgent, forwardUA)
+}
+
 
 // ReadDiskOnPlay reports whether playback should re-read .strm files from disk.
 func (m *Manager) ReadDiskOnPlay() bool {
@@ -175,10 +307,12 @@ func (m *Manager) ReadDiskOnPlay() bool {
 }
 
 // ProbeConcurrency returns the configured max concurrency for remote STRM probing.
+// A disabled plugin reports the default: remote .strm probing must never inherit an
+// operator-tuned value while STRM 302 handling is switched off.
 func (m *Manager) ProbeConcurrency() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.cfg.ProbeConcurrency <= 0 {
+	if !m.cfg.Enabled || m.cfg.ProbeConcurrency <= 0 {
 		return defaultProbeConcurrency
 	}
 	return m.cfg.ProbeConcurrency
@@ -263,6 +397,7 @@ func (m *Manager) resolveInternal(ctx context.Context, rawURL, userAgent, client
 	enabled := m.cfg.Enabled
 	defaultTTL := m.cfg.DefaultTTLSeconds
 	globalBL := m.globalBlacklist
+	revision := m.revision
 	var matched *compiledRule
 	if enabled && !matchesBlacklist(globalBL, clientHints...) {
 		for i := range m.compiled {
@@ -285,7 +420,10 @@ func (m *Manager) resolveInternal(ctx context.Context, rawURL, userAgent, client
 	}
 
 	cacheTTL := computeBaseTTL(matched.rule.CacheTTLSeconds, defaultTTL)
-	cacheKey := buildCacheKey(matched.rule.ID, rawURL, userAgent, matched.rule.ForwardUserAgent)
+	// The revision is part of the key, so a resolution produced under an older
+	// rule set can never be served (and a stale in-flight call can never be
+	// joined) after a config change, even when cache invalidation fails.
+	cacheKey := m.cacheKey(revision, matched.rule.ID, rawURL, userAgent, matched.rule.ForwardUserAgent)
 
 	if !bypassCache && cacheTTL > 0 && m.cache != nil {
 		if cached, ok := m.getCached(ctx, cacheKey); ok {
@@ -442,13 +580,13 @@ func computeEffectiveTTL(baseTTL time.Duration, targetURL string, now time.Time)
 	return baseTTL
 }
 
-func buildCacheKey(ruleID, rawURL, userAgent string, forwardUA bool) string {
+func buildCacheKey(namespace string, revision uint64, ruleID, rawURL, userAgent string, forwardUA bool) string {
 	uaPart := ""
 	if forwardUA {
 		uaPart = strings.TrimSpace(userAgent)
 	}
 	sum := sha256.Sum256([]byte(rawURL + "\x00" + uaPart))
-	return cacheKeyPrefix + ruleID + ":" + hex.EncodeToString(sum[:12])
+	return namespace + strconv.FormatUint(revision, 10) + ":" + ruleID + ":" + hex.EncodeToString(sum[:12])
 }
 
 func (m *Manager) getCached(ctx context.Context, key string) (*Resolution, bool) {

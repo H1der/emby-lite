@@ -35,6 +35,7 @@ import (
 	"emby-lite/internal/nativeprobe"
 	"emby-lite/internal/netproxy"
 	"emby-lite/internal/playback"
+	"emby-lite/internal/plugin"
 	"emby-lite/internal/scanner"
 	"emby-lite/internal/scheduler"
 	"emby-lite/internal/scraper"
@@ -69,6 +70,7 @@ type Server struct {
 	Enhance   *enhance.Service
 	Logging   *logging.Manager
 	Danmaku   *danmaku.Service
+	Plugins   *plugin.Manager
 	Discovery *discovery.Responder
 }
 
@@ -107,6 +109,11 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	pbSvc.SetSTRM302(strmMgr)
 	strmProbeResolve := func(ctx context.Context, src *model.MediaSource) (string, string, error) {
 		const probeUA = "Emby-Lite-Probe/1.0"
+		// Disabled STRM 302 plugin: hand the raw target to the prober unchanged so
+		// probe resolution never depends on a switched-off feature.
+		if !strmMgr.Enabled() {
+			return src.StrmURL, probeUA, nil
+		}
 		res, err := strmMgr.ResolveForProbe(ctx, src.StrmURL, probeUA)
 		if err != nil {
 			return "", probeUA, err
@@ -168,7 +175,9 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 			var lib model.Library
 			if err := db.Read().Select("id, kind, metadata_options_json").Where("id = ?", libraryID).First(&lib).Error; err == nil && lib.Kind != "boxsets" {
 				opts := lib.EffectiveMetadataOptions()
-				if opts.IngestExtractMediaInfo {
+				// A disabled MediaInfoKeeper must not cost one HasValidMediaInfo
+				// query per added item.
+				if opts.IngestExtractMediaInfo && mediaInfoSvc.Enabled() {
 					for _, id := range addedItemIDs {
 						if !mediaInfoSvc.HasValidMediaInfo(id) {
 							mediaInfoSvc.EnqueueExtractItem(id, "ingest", false)
@@ -191,7 +200,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 								Count(&favCount)
 							if favCount > 0 {
 								shouldScan = true
-								if !mediaInfoSvc.HasValidMediaInfo(ep.ID) {
+								if mediaInfoSvc.Enabled() && !mediaInfoSvc.HasValidMediaInfo(ep.ID) {
 									mediaInfoSvc.EnqueueExtractItem(ep.ID, "favorite_ingest", false)
 								}
 							}
@@ -363,32 +372,6 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		})
 		return err
 	})
-	taskQueue.Register("export_mediainfo", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
-		var p struct {
-			LibraryIDs []string `json:"library_ids"`
-		}
-		_ = json.Unmarshal(payload, &p)
-		stats, err := mediaInfoSvc.ExportLibrary(ctx, p.LibraryIDs, func(progress, total int, msg string) {
-			report(progress, total, msg)
-		})
-		if err == nil && stats != nil {
-			report(stats.Total, stats.Total, fmt.Sprintf("媒体信息备份完成：成功 %d，跳过 %d，失败 %d", stats.Succeeded, stats.Skipped, stats.Failed))
-		}
-		return err
-	})
-	taskQueue.Register("restore_mediainfo", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
-		var p struct {
-			LibraryIDs []string `json:"library_ids"`
-		}
-		_ = json.Unmarshal(payload, &p)
-		stats, err := mediaInfoSvc.RestoreLibrary(ctx, p.LibraryIDs, func(progress, total int, msg string) {
-			report(progress, total, msg)
-		})
-		if err == nil && stats != nil {
-			report(stats.Total, stats.Total, fmt.Sprintf("媒体信息恢复完成：成功 %d，跳过 %d，失败 %d", stats.Succeeded, stats.Skipped, stats.Failed))
-		}
-		return err
-	})
 	taskQueue.Register("scan_intro", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
 		var p struct {
 			ItemID    string `json:"item_id"`
@@ -528,7 +511,6 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		}
 		return nil
 	})
-	taskQueue.Start(2)
 
 	libMonitor := monitor.New(db, cfg.Scanner.LibraryMonitorDelay, func(libID string, paths []string) {
 		libName := ""
@@ -575,6 +557,20 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	danmakuSvc := danmaku.NewService(db, netProxyMgr, cfg.Storage.CacheDir)
 	adminHandler.SetDanmaku(danmakuSvc)
 
+	// Plugin framework: every optional feature is registered here, so its enable
+	// state, admin routes, web routes and background tasks are wired through one
+	// manager instead of being assembled ad hoc below.
+	pluginMgr := plugin.NewManager(db)
+	registerPlugin(pluginMgr, withRoutes(mediainfo.NewPlugin(mediaInfoSvc), adminHandler.registerMediaInfoAdminRoutes, nil))
+	registerPlugin(pluginMgr, withRoutes(danmaku.NewPlugin(danmakuSvc), adminHandler.registerDanmakuAdminRoutes, adminHandler.registerDanmakuWebRoutes))
+	registerPlugin(pluginMgr, withRoutes(strm302.NewPlugin(strmMgr), adminHandler.registerSTRM302AdminRoutes, nil))
+	pluginMgr.RegisterTasks(newQueueTaskRegistration(taskQueue))
+	// Start workers only after every task handler (including plugin tasks) is
+	// registered, so recovered pending/running tasks from a previous process can
+	// never race ahead of their handler registration and fail with
+	// "no handler registered".
+	taskQueue.Start(2)
+	adminHandler.SetPlugins(pluginMgr)
 	r := gin.New()
 	r.Use(gin.Recovery())
 	r.Use(corsMiddleware())
@@ -597,16 +593,23 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		webAPI.GET("/external-play/:itemId", adminHandler.ExternalPlay)
 		webAPI.GET("/intro/:itemId", adminHandler.GetItemIntroWeb)
 		webAPI.GET("/items/:itemId/missing-episodes", embyHandler.RequireAuth(), adminHandler.GetItemMissingEpisodesWeb)
-		webAPI.GET("/danmaku/item/:itemId", adminHandler.GetItemDanmakuWeb)
-		webAPI.GET("/danmaku/search", adminHandler.SearchDanmakuWeb)
-		webAPI.GET("/danmaku/bangumi/:animeId", adminHandler.GetDanmakuBangumiWeb)
-		webAPI.PUT("/danmaku/binding/:itemId", adminHandler.SaveDanmakuBindingWeb)
-		webAPI.DELETE("/danmaku/binding/:itemId", adminHandler.DeleteDanmakuBindingWeb)
+		webAPI.GET("/plugins/enabled", embyHandler.RequireAuth(), adminHandler.EnabledPlugins)
+		// Plugin-owned player APIs: authentication runs first, then the plugin
+		// enable state, so an anonymous caller can never probe whether a plugin
+		// is switched on.
+		pluginMgr.SetWebGuards(embyHandler.RequireAuth())
+		pluginMgr.RegisterWebRoutes(webAPI)
 	}
 
 	// Admin console APIs (strictly admin session only)
 	adminAPI := r.Group("/api/admin", adminHandler.RequireAdmin())
 	{
+		// Plugin management lives above the individual feature route groups so the
+		// admin console can toggle a feature even while it is disabled.
+		adminAPI.GET("/plugins", adminHandler.ListPlugins)
+		adminAPI.GET("/plugins/:id", adminHandler.GetPlugin)
+		adminAPI.PUT("/plugins/:id/enabled", adminHandler.SetPluginEnabled)
+
 		adminAPI.GET("/dashboard", adminHandler.Dashboard)
 		adminAPI.GET("/directories", adminHandler.BrowseDirectories)
 		adminAPI.GET("/libraries", adminHandler.ListLibraries)
@@ -702,24 +705,9 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		adminAPI.POST("/webhooks/test", adminHandler.TestWebhook)
 		adminAPI.GET("/webhooks/samples", adminHandler.WebhookSamples)
 
-		adminAPI.GET("/strm302/config", adminHandler.GetSTRM302Config)
-		adminAPI.PUT("/strm302/config", adminHandler.UpdateSTRM302Config)
-		adminAPI.POST("/strm302/test", adminHandler.TestSTRM302)
-		adminAPI.DELETE("/strm302/cache", adminHandler.ClearSTRM302Cache)
-
 		adminAPI.GET("/netproxy/config", adminHandler.GetNetProxyConfig)
 		adminAPI.PUT("/netproxy/config", adminHandler.UpdateNetProxyConfig)
 		adminAPI.POST("/netproxy/test", adminHandler.TestNetProxy)
-
-		adminAPI.GET("/mediainfo/config", adminHandler.GetMediaInfoConfig)
-		adminAPI.PUT("/mediainfo/config", adminHandler.UpdateMediaInfoConfig)
-		adminAPI.GET("/mediainfo/status", adminHandler.GetMediaInfoStatus)
-		adminAPI.POST("/mediainfo/export", adminHandler.ExportMediaInfo)
-		adminAPI.POST("/mediainfo/restore", adminHandler.RestoreMediaInfo)
-		adminAPI.POST("/items/:id/mediainfo/extract", adminHandler.ExtractItemMediaInfo)
-		adminAPI.DELETE("/items/:id/mediainfo/json", adminHandler.DeleteItemMediaInfoJSON)
-		adminAPI.GET("/items/:id/mediainfo/diagnose", adminHandler.DiagnoseItemMediaInfo)
-
 		adminAPI.GET("/introskip/config", adminHandler.GetIntroSkipConfig)
 		adminAPI.PUT("/introskip/config", adminHandler.UpdateIntroSkipConfig)
 		adminAPI.POST("/introskip/scan", adminHandler.ScanIntroSkip)
@@ -729,15 +717,14 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 
 		adminAPI.GET("/enhance/config", adminHandler.GetEnhanceConfig)
 		adminAPI.PUT("/enhance/config", adminHandler.UpdateEnhanceConfig)
-		adminAPI.GET("/danmaku/config", adminHandler.GetDanmakuConfig)
-		adminAPI.PUT("/danmaku/config", adminHandler.UpdateDanmakuConfig)
-		adminAPI.POST("/danmaku/test", adminHandler.TestDanmakuConfig)
-		adminAPI.POST("/danmaku/cache/clear", adminHandler.ClearDanmakuCache)
 		adminAPI.GET("/logging/config", adminHandler.GetLoggingConfig)
 		adminAPI.PUT("/logging/config", adminHandler.UpdateLoggingConfig)
 		adminAPI.GET("/logging/entries", adminHandler.GetLoggingEntries)
 		adminAPI.POST("/maintenance/run", adminHandler.RunDatabaseMaintenance)
 		adminAPI.DELETE("/items/:id", adminHandler.DeleteAdminItem)
+
+		// Plugin-owned admin APIs (config stays reachable while disabled).
+		pluginMgr.RegisterAdminRoutes(adminAPI)
 	}
 
 	// Restricted Admin File Manager (/api/files/*)
@@ -779,6 +766,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		Enhance:   enhanceSvc,
 		Logging:   logMgr,
 		Danmaku:   danmakuSvc,
+		Plugins:   pluginMgr,
 	}
 }
 

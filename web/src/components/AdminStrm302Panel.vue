@@ -8,13 +8,20 @@
             清空 302 缓存
           </n-button>
           <n-button size="small" secondary :loading="loading" @click="loadConfig">刷新</n-button>
-          <n-button size="small" type="primary" :loading="saving" @click="saveConfig">
+          <n-button size="small" type="primary" :loading="saving" :disabled="!loaded" @click="saveConfig">
             保存配置
           </n-button>
         </div>
       </template>
 
       <div class="space-y-4">
+        <div
+          v-if="loadError"
+          class="rounded-xl neu-inset px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
+        >
+          <span>{{ loadError }}</span>
+          <n-button size="tiny" secondary @click="loadConfig">重试</n-button>
+        </div>
         <div class="text-xs text-ink-muted leading-relaxed">
           对命中的 <code class="font-mono">.strm</code> 内网/中间服务地址（如 OpenList / AList / CloudDrive2 / Symedia），
           在 <code class="font-mono">PlaybackInfo</code> 隐藏上游地址并统一收口到
@@ -23,7 +30,7 @@
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-center">
-          <div class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
+          <div v-if="!embedded" class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
             <div>
               <div class="text-sm font-semibold text-ink">启用 STRM 302</div>
               <div class="text-xs text-ink-muted">总开关（按规则顺序匹配）</div>
@@ -513,7 +520,7 @@ interface Strm302Rule {
   forward_user_agent: boolean
   cache_ttl_seconds: number
   allow_proxy_fallback: boolean
-  client_blacklist?: string[]
+  client_blacklist?: string
 }
 
 interface Strm302Config {
@@ -521,13 +528,16 @@ interface Strm302Config {
   read_disk_on_play: boolean
   probe_concurrency: number
   default_ttl_seconds: number
-  client_blacklist: string[]
+  client_blacklist: string
   rules: Strm302Rule[]
 }
 
+const props = defineProps<{ embedded?: boolean; masterEnabled?: boolean }>()
 const message = useMessage()
 const { confirmAction } = useConfirm()
 const loading = ref(false)
+const loaded = ref(false)
+const loadError = ref('')
 const saving = ref(false)
 const clearingCache = ref(false)
 const testing = ref(false)
@@ -539,18 +549,12 @@ const cfg = reactive<Strm302Config>({
   read_disk_on_play: false,
   probe_concurrency: 2,
   default_ttl_seconds: 300,
-  client_blacklist: [],
+  client_blacklist: '',
   rules: [],
 })
 const globalBlacklistText = ref('')
 const ruleBlacklistText = ref('')
 
-function parseCSVList(raw: string): string[] {
-  return raw
-    .split(/[,，;\n]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-}
 
 const testForm = reactive({
   url: '',
@@ -600,7 +604,7 @@ function emptyRule(): Strm302Rule {
     forward_user_agent: true,
     cache_ttl_seconds: 0,
     allow_proxy_fallback: false,
-    client_blacklist: [],
+    client_blacklist: '',
   }
 }
 
@@ -637,33 +641,56 @@ function applyServerConfig(data: any) {
   cfg.read_disk_on_play = !!data?.read_disk_on_play
   cfg.probe_concurrency = Number(data?.probe_concurrency || 2)
   cfg.default_ttl_seconds = Number(data?.default_ttl_seconds || 300)
-  cfg.client_blacklist = Array.isArray(data?.client_blacklist) ? data.client_blacklist : []
-  globalBlacklistText.value = cfg.client_blacklist.join(', ')
-  cfg.rules = Array.isArray(data?.rules) ? data.rules.map((r: any) => ({ ...emptyRule(), ...r })) : []
+  cfg.client_blacklist = typeof data?.client_blacklist === 'string' ? data.client_blacklist : ''
+  globalBlacklistText.value = cfg.client_blacklist
+  cfg.rules = Array.isArray(data?.rules)
+    ? data.rules.map((r: any) => ({
+        ...emptyRule(),
+        ...r,
+        client_blacklist: typeof r?.client_blacklist === 'string' ? r.client_blacklist : '',
+      }))
+    : []
 }
 
 async function loadConfig() {
   loading.value = true
+  loadError.value = ''
   try {
     const data = await apiFetch('/api/admin/strm302/config')
     applyServerConfig(data)
+    loaded.value = true
   } catch (e: any) {
-    message.error(e.message || '加载 STRM 302 配置失败')
+    loadError.value = e?.message || '加载 STRM 302 配置失败'
+    message.error(loadError.value)
   } finally {
     loading.value = false
   }
 }
 
 async function saveConfig() {
+  if (!loaded.value) {
+    message.warning('配置尚未加载成功，暂不能保存')
+    return
+  }
   saving.value = true
   try {
-    cfg.client_blacklist = parseCSVList(globalBlacklistText.value)
+    cfg.client_blacklist = globalBlacklistText.value.trim()
+    const payload: Record<string, any> = { ...cfg }
+    // In embedded mode the master switch lives in the plugin detail header; omit
+    // `enabled` so a stale snapshot can never overwrite a concurrent toggle.
+    if (props.embedded) delete payload.enabled
     const data = await apiFetch('/api/admin/strm302/config', {
       method: 'PUT',
-      body: JSON.stringify(cfg),
+      body: JSON.stringify(payload),
     })
     applyServerConfig(data)
-    message.success('STRM 302 配置已保存生效')
+    if (data?.cache_invalidation_pending) {
+      message.warning(
+        data.warning ? `配置已保存，但缓存清理待重试：${data.warning}` : '配置已保存，但缓存清理待重试',
+      )
+    } else {
+      message.success('STRM 302 配置已保存生效')
+    }
   } catch (e: any) {
     message.error(e.message || '保存配置失败')
   } finally {
@@ -679,6 +706,7 @@ function openCreate() {
 }
 
 function openTemplate(kind: 'openlist_follow' | 'openlist_api') {
+  ruleBlacklistText.value = ''
   editingIndex.value = -1
   const r = emptyRule()
   if (kind === 'openlist_follow') {
@@ -704,12 +732,12 @@ function openEdit(idx: number) {
     openlist_password: '',
     clear_openlist_password: false,
   })
-  ruleBlacklistText.value = (form.client_blacklist || []).join(', ')
+  ruleBlacklistText.value = typeof form.client_blacklist === 'string' ? form.client_blacklist : ''
   showEditor.value = true
 }
 
 async function commitRule() {
-  form.client_blacklist = parseCSVList(ruleBlacklistText.value)
+  form.client_blacklist = ruleBlacklistText.value.trim()
   if (!form.match_pattern.trim()) {
     message.warning('请填写匹配模式')
     return

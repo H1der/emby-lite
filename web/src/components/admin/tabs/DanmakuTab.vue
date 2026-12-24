@@ -5,11 +5,18 @@
         <div class="flex items-center gap-2">
           <n-button size="tiny" secondary :loading="danmakuTesting" @click="onTestDanmaku">测试连接</n-button>
           <n-button size="tiny" secondary :loading="danmakuClearing" @click="onClearDanmakuCache">清空弹幕缓存</n-button>
-          <n-button size="tiny" type="primary" :loading="danmakuSaving" @click="saveDanmaku">保存弹幕配置</n-button>
+          <n-button size="tiny" type="primary" :loading="danmakuSaving" :disabled="!loaded" @click="saveDanmaku">保存弹幕配置</n-button>
         </div>
       </template>
       <div class="space-y-4">
-        <div class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
+        <div v-if="!embedded" class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
+        <div
+          v-if="loadError"
+          class="rounded-xl neu-inset px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
+        >
+          <span>{{ loadError }}</span>
+          <n-button size="tiny" secondary @click="load">重试</n-button>
+        </div>
           <div>
             <div class="text-sm font-semibold text-ink">启用 Web 播放器弹幕</div>
             <div class="text-xs text-ink-muted">
@@ -129,7 +136,10 @@ import {
   updateDanmakuConfig,
 } from '../../../api/client'
 
+const props = defineProps<{ embedded?: boolean; masterEnabled?: boolean }>()
 const message = useMessage()
+const loaded = ref(false)
+const loadError = ref('')
 const danmakuSaving = ref(false)
 const danmakuTesting = ref(false)
 const danmakuClearing = ref(false)
@@ -154,20 +164,29 @@ const chConvertOptions = [
 ]
 
 async function load() {
+  loadError.value = ''
   try {
-    const dm = await getDanmakuConfig().catch(() => null)
-    if (dm) {
-      Object.assign(danmakuCfg, dm, { app_secret: '', clear_app_secret: false })
-    }
+    const dm = await getDanmakuConfig()
+    Object.assign(danmakuCfg, dm, { app_secret: '', clear_app_secret: false })
+    loaded.value = true
   } catch (e: any) {
-    message.error(e.message || '加载弹幕配置失败')
+    loadError.value = e?.message || '加载弹幕配置失败'
+    message.error(loadError.value)
   }
 }
 
 async function saveDanmaku() {
+  if (!loaded.value) {
+    message.warning('配置尚未加载成功，暂不能保存')
+    return
+  }
   danmakuSaving.value = true
   try {
-    const saved = await updateDanmakuConfig({ ...danmakuCfg })
+    const payload: Record<string, any> = { ...danmakuCfg }
+    // In embedded mode the master switch lives in the plugin detail header; omit
+    // `enabled` so a stale snapshot can never overwrite a concurrent toggle.
+    if (props.embedded) delete payload.enabled
+    const saved = await updateDanmakuConfig(payload)
     Object.assign(danmakuCfg, saved, { app_secret: '', clear_app_secret: false })
     message.success('弹幕配置已保存')
   } catch (e: any) {

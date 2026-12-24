@@ -56,6 +56,19 @@ const router = createRouter({
               component: () => import('../components/admin/tabs/DashboardTab.vue'),
               meta: { admin: true, adminGroup: 'overview', adminSection: 'overview', title: '概览 · 管理控制台' },
             },
+            // 插件管理
+            {
+              path: 'plugins',
+              name: 'admin-plugins',
+              component: () => import('../components/admin/tabs/PluginManagementTab.vue'),
+              meta: { admin: true, adminGroup: 'plugins', adminSection: 'plugins', title: '插件管理 · 管理控制台' },
+            },
+            {
+              path: 'plugins/:id',
+              name: 'admin-plugin-detail',
+              component: () => import('../components/admin/tabs/PluginDetailTab.vue'),
+              meta: { admin: true, adminGroup: 'plugins', adminSection: 'plugins', title: '插件配置 · 管理控制台' },
+            },
             // 媒体管理
             {
               path: 'media/libraries',
@@ -85,8 +98,7 @@ const router = createRouter({
             {
               path: 'playback/strm302',
               name: 'admin-playback-strm302',
-              component: () => import('../components/admin/tabs/Strm302Tab.vue'),
-              meta: { admin: true, adminGroup: 'playback', adminSection: 'playback-strm302', title: 'STRM 302 · 管理控制台' },
+              redirect: { name: 'admin-plugin-detail', params: { id: 'strm302' } },
             },
             {
               path: 'playback/intro',
@@ -103,8 +115,7 @@ const router = createRouter({
             {
               path: 'playback/danmaku',
               name: 'admin-playback-danmaku',
-              component: () => import('../components/admin/tabs/DanmakuTab.vue'),
-              meta: { admin: true, adminGroup: 'playback', adminSection: 'playback-danmaku', title: 'Web 弹幕 · 管理控制台' },
+              redirect: { name: 'admin-plugin-detail', params: { id: 'danmaku' } },
             },
             // 用户与访问
             {

@@ -10,6 +10,11 @@ const SettingConfigKey = "mediainfo.config"
 
 // Config holds persisted MediaInfo persistence, prefetch, and extraction settings.
 type Config struct {
+	// Enabled is the MediaInfoKeeper plugin master switch. It was added after the
+	// original settings row shipped; legacy rows without the key are migrated in
+	// unmarshalConfig from their previously active sub-switches, so an existing
+	// installation never loses a working configuration on upgrade.
+	Enabled                      bool   `json:"enabled"`
 	EnableMediaInfoPrefetch      bool   `json:"enable_mediainfo_prefetch"`
 	ExtractMediaInfoOnItemDetail bool   `json:"extract_mediainfo_on_item_detail"`
 	DeleteMediaInfoJsonOnRemove  bool   `json:"delete_mediainfo_json_on_remove"`
@@ -26,6 +31,7 @@ func DefaultConfig(dataDir string) Config {
 		root = filepath.Join(".", "data", "mediainfo")
 	}
 	return Config{
+		Enabled:                      true,
 		EnableMediaInfoPrefetch:      true,
 		ExtractMediaInfoOnItemDetail: false,
 		DeleteMediaInfoJsonOnRemove:  false,
@@ -69,6 +75,12 @@ func unmarshalConfig(raw string, dataDir string) Config {
 	}
 	if _, hasRoot := rawMap["mediainfo_json_root_folder"]; hasRoot {
 		cfg.MediaInfoJsonRootFolder = strings.TrimSpace(cfg.MediaInfoJsonRootFolder)
+	}
+	if _, hasEnabled := rawMap["enabled"]; !hasEnabled {
+		// Legacy row: the plugin switch did not exist yet. Keep a configuration the
+		// operator was actively using switched on instead of silently disabling
+		// MediaInfoKeeper for them after the upgrade.
+		cfg.Enabled = legacyConfigActive(rawMap)
 	}
 	return cfg.Normalize()
 }

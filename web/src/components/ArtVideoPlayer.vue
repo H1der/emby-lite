@@ -189,6 +189,8 @@ const autoSkipEnabled = ref(readAutoSkip())
 const danmakuOffsetSecs = ref(0)
 let danmakuPluginAttached = false
 let danmakuLoadChain: Promise<void> = Promise.resolve()
+let danmakuLoadSeq = 0
+let suppressDanmakuPrefPersist = false
 
 function readDanmakuPrefs(): DanmakuPrefs {
   try {
@@ -337,9 +339,11 @@ function buildDanmakuSettings(): Setting[] {
 
 function bindDanmakuPersistence(instance: Artplayer) {
   instance.on('artplayerPluginDanmuku:hide', () => {
+    if (suppressDanmakuPrefPersist) return
     saveDanmakuPrefs({ visible: false })
   })
   instance.on('artplayerPluginDanmuku:show', () => {
+    if (suppressDanmakuPrefPersist) return
     saveDanmakuPrefs({ visible: true })
   })
   instance.on('artplayerPluginDanmuku:config', (opt: any) => {
@@ -376,23 +380,92 @@ async function ensureDanmakuPlugin(): Promise<boolean> {
   return false
 }
 
+function removeDanmakuControlEntries(instance: Artplayer | null) {
+  if (!instance) return
+  try {
+    if (instance.setting.find('emby-danmaku-search')) instance.setting.remove('emby-danmaku-search')
+    if (instance.setting.find('emby-danmaku-offset')) instance.setting.remove('emby-danmaku-offset')
+  } catch {}
+}
+
+function clearDanmakuData() {
+  // Bump the sequence so any queued/awaited load cannot backfill after we clear.
+  danmakuLoadSeq += 1
+  const seq = danmakuLoadSeq
+  const currentArt = art
+  // Remove danmaku entry points immediately while disabled.
+  removeDanmakuControlEntries(currentArt)
+  // Serialize clearing onto the existing chain so an in-flight load finishes first and cannot refill.
+  danmakuLoadChain = danmakuLoadChain
+    .catch(() => {})
+    .then(async () => {
+      if (art !== currentArt || seq !== danmakuLoadSeq) return
+      const activePlugin = getDanmakuPlugin(currentArt)
+      if (!activePlugin) return
+      suppressDanmakuPrefPersist = true
+      try {
+        activePlugin.config({ ...activePlugin.option, danmuku: [] })
+      } catch {
+      } finally {
+        suppressDanmakuPrefPersist = false
+      }
+      if (art !== currentArt || seq !== danmakuLoadSeq) return
+      // Call load() with no arguments so the plugin resets its internal queue and DOM.
+      try {
+        await (activePlugin as any).load?.()
+      } catch {}
+      if (art !== currentArt || seq !== danmakuLoadSeq) return
+      suppressDanmakuPrefPersist = true
+      try {
+        ;(activePlugin as any).hide?.()
+      } catch {
+      } finally {
+        suppressDanmakuPrefPersist = false
+      }
+    })
+    .catch(() => {})
+}
+
 function reloadDanmakuData() {
   const currentArt = art
   const plugin = getDanmakuPlugin(currentArt)
   if (!plugin) return
+  if (!props.danmakuEnabled) {
+    clearDanmakuData()
+    return
+  }
+  const seq = ++danmakuLoadSeq
   const shifted = buildShiftedDanmuku(props.danmakuComments, danmakuOffsetSecs.value)
+  const prefsVisible = readDanmakuPrefs().visible
   // Serialize plugin.load() calls so overlapping async emit loops never duplicate danmaku.
   danmakuLoadChain = danmakuLoadChain
     .catch(() => {})
     .then(async () => {
-      if (art !== currentArt) return
+      if (art !== currentArt || seq !== danmakuLoadSeq || !props.danmakuEnabled) return
       const activePlugin = getDanmakuPlugin(art)
       if (!activePlugin) return
-      activePlugin.config({
-        ...activePlugin.option,
-        danmuku: shifted,
-      })
+      suppressDanmakuPrefPersist = true
+      try {
+        activePlugin.config({
+          ...activePlugin.option,
+          danmuku: shifted,
+          visible: prefsVisible,
+        })
+      } catch {
+      } finally {
+        suppressDanmakuPrefPersist = false
+      }
+      if (seq !== danmakuLoadSeq || !props.danmakuEnabled) return
       await activePlugin.load()
+      if (art !== currentArt || seq !== danmakuLoadSeq || !props.danmakuEnabled) return
+      suppressDanmakuPrefPersist = true
+      try {
+        if (prefsVisible) activePlugin.show?.()
+        else activePlugin.hide?.()
+      } catch {
+      } finally {
+        suppressDanmakuPrefPersist = false
+      }
     })
     .catch(() => {})
 }
@@ -400,13 +473,12 @@ function reloadDanmakuData() {
 function syncDanmakuStatusSetting() {
   if (!art || !props.danmakuEnabled) return
   try {
-    if (art.setting.find('emby-danmaku-search')) {
-      art.setting.update({
-        name: 'emby-danmaku-search',
-        html: '搜索 / 切换弹幕',
-        icon: DANMAKU_ICON_SVG,
-        tooltip: props.danmakuStatusText || '点击匹配',
-      })
+    for (const entry of buildDanmakuSettings()) {
+      if (art.setting.find(String(entry.name))) {
+        art.setting.update(entry)
+      } else {
+        art.setting.add(entry)
+      }
     }
   } catch {}
 }
@@ -1081,7 +1153,10 @@ watch(
 watch(
   () => [props.danmakuEnabled, props.danmakuComments] as const,
   async ([enabled]) => {
-    if (!enabled || !art) return
+    if (!enabled || !art) {
+      clearDanmakuData()
+      return
+    }
     await ensureDanmakuPlugin()
     reloadDanmakuData()
     syncDanmakuStatusSetting()

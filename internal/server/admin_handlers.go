@@ -29,6 +29,7 @@ import (
 	"emby-lite/internal/monitor"
 	"emby-lite/internal/netproxy"
 	"emby-lite/internal/playback"
+	"emby-lite/internal/plugin"
 	"emby-lite/internal/scanner"
 	"emby-lite/internal/scheduler"
 	"emby-lite/internal/scraper"
@@ -65,6 +66,7 @@ type AdminHandler struct {
 	enhance   *enhance.Service
 	logging   *logging.Manager
 	danmaku   *danmaku.Service
+	plugins   *plugin.Manager
 }
 
 func NewAdminHandler(
@@ -141,7 +143,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.49",
+		"version":     "0.3.50",
 	})
 }
 
