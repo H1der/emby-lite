@@ -6,17 +6,19 @@
  * LibrariesTab / LibraryEditModal only.
  */
 
-export const defaultMetadataOrder = ['local_nfo', 'tmdb']
-export const defaultImageOrder = ['local_images', 'tmdb', 'embedded', 'screen_grabber']
+export const defaultMetadataOrder = ['local_nfo', 'tmdb', 'metatube']
+export const defaultImageOrder = ['local_images', 'tmdb', 'metatube', 'embedded', 'screen_grabber']
 
 export const metadataFetcherMeta: Record<string, { label: string; desc: string }> = {
   local_nfo: { label: '本地 NFO（Nfo）', desc: '扫描时优先读取影片同目录的 movie.nfo / tvshow.nfo / <文件名>.nfo' },
   tmdb: { label: 'TheMovieDb (TMDB)', desc: '允许通过 TMDB 刮削标题、简介、评分、分类与演职人员' },
+  metatube: { label: 'MetaTube', desc: '允许通过 MetaTube 插件源刮削元数据（需先在插件管理中启用并配置 MetaTube）' },
 }
 
 export const imageFetcherMeta: Record<string, { label: string; desc: string }> = {
   local_images: { label: '本地伴生图片', desc: '扫描时优先使用同目录 poster.jpg / fanart.jpg / <文件名>-thumb.jpg 等图片' },
   tmdb: { label: 'TheMovieDb (TMDB)', desc: '允许在缺少本地图片时使用 TMDB 远程海报与背景图' },
+  metatube: { label: 'MetaTube', desc: '允许在缺少本地图片时使用 MetaTube 远程海报与背景图' },
   embedded: { label: '内嵌图像提取器 (Embedded Image Extractor)', desc: '从 MKV 附件或 MP4 内嵌封面流提取封面（默认关闭，仅补缺）' },
   screen_grabber: { label: '视频画面截帧 (Screen Grabber)', desc: '使用 FFmpeg 在 10% 位置智能选帧并做 HDR 色调映射生成封面（默认关闭，仅补缺）' },
 }
@@ -128,6 +130,16 @@ export function libHasTMDB(lib: any): boolean {
   const imf = lib?.metadata_options?.image_fetchers
   if (!Array.isArray(mf) && !Array.isArray(imf)) return true
   return (Array.isArray(mf) && mf.includes('tmdb')) || (Array.isArray(imf) && imf.includes('tmdb'))
+}
+
+export function libHasMetaTube(lib: any): boolean {
+  const mf = lib?.metadata_options?.metadata_fetchers
+  const imf = lib?.metadata_options?.image_fetchers
+  return (Array.isArray(mf) && mf.includes('metatube')) || (Array.isArray(imf) && imf.includes('metatube'))
+}
+
+export function libHasRemoteFetcher(lib: any): boolean {
+  return libHasTMDB(lib) || libHasMetaTube(lib)
 }
 
 export function formatScheduleLabel(val?: string): string {

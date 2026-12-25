@@ -29,6 +29,7 @@ import (
 	"emby-lite/internal/introskip"
 	"emby-lite/internal/logging"
 	"emby-lite/internal/mediainfo"
+	"emby-lite/internal/metatube"
 	"emby-lite/internal/migration"
 	"emby-lite/internal/model"
 	"emby-lite/internal/monitor"
@@ -70,6 +71,7 @@ type Server struct {
 	Enhance   *enhance.Service
 	Logging   *logging.Manager
 	Danmaku   *danmaku.Service
+	MetaTube  *metatube.Service
 	Plugins   *plugin.Manager
 	Discovery *discovery.Responder
 }
@@ -137,6 +139,9 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	scraperSvc := scraper.NewService(db)
 	scraperSvc.SetNetProxy(netProxyMgr)
 	scraperSvc.SetDataDir(cfg.Storage.DataDir)
+	metatubeSvc := metatube.NewService(db, cfg.Storage.CacheDir)
+	_ = scraperSvc.RegisterMetadataProvider(metatube.NewProvider(metatubeSvc))
+	_ = scraperSvc.RegisterImageProvider(metatube.NewProvider(metatubeSvc))
 	fileMgr := files.NewManager(db, cfg)
 	backupSvc := backup.NewService(db, cfg.Storage.BackupDir)
 	migSvc := migration.NewService(db)
@@ -273,7 +278,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	}
 
 	enqueueAutoScrape := func(libraryID string) {
-		if strings.TrimSpace(libraryID) == "" || !scraperSvc.Client().HasCredentials() {
+		if strings.TrimSpace(libraryID) == "" {
 			return
 		}
 		var lib model.Library
@@ -281,10 +286,10 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 			return
 		}
 		opts := lib.EffectiveMetadataOptions()
-		if lib.Kind == "boxsets" || (!opts.AutoScrapeOnScan && !opts.IngestRefreshMetadata) || (!opts.HasMetadataFetcher(model.FetcherTMDB) && !opts.HasImageFetcher(model.FetcherTMDB)) {
+		if lib.Kind == "boxsets" || (!opts.AutoScrapeOnScan && !opts.IngestRefreshMetadata) || !scraperSvc.CanScrapeLibrary(libraryID) {
 			return
 		}
-		msg := "扫描后自动刮削 TMDB"
+		msg := "扫描后自动刮削"
 		if name := strings.TrimSpace(lib.Name); name != "" {
 			msg = "自动刮削：" + name
 		}
@@ -533,7 +538,18 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	libMonitor.SetStrmChangeHook(mediaInfoSvc.OnStrmPathChanged)
 	scraperSvc.SetFileChangeHooks(libMonitor.ReportFileSystemChangeBeginning, libMonitor.ReportFileSystemChangeComplete)
 
+	metatubePlugin := metatube.NewPlugin(metatubeSvc)
 	libScheduler := scheduler.New(db, taskQueue, scanSvc)
+	libScheduler.SetOrganizeMetadataSource(metatube.TaskTypeOrganizeMetadata, func() string {
+		return metatubeSvc.Config().OrganizeMetadataSchedule
+	})
+	libScheduler.SetOrganizeMetadataGate(func() bool {
+		return metatubePlugin.Enabled() && metatubeSvc.Config().EnableOrganizeMetadata
+	})
+	libScheduler.SetOrganizeMetadataIntervalHours(func() int {
+		return metatubeSvc.Config().OrganizeMetadataIntervalHours
+	})
+	_ = libScheduler.EnsureOrganizeMetadataTriggers()
 	libScheduler.Start()
 
 	embyHandler := emby.NewHandler(db, cacheStore, cfg, authSvc, scanSvc, pbSvc, imgPipeline, scraperSvc)
@@ -556,6 +572,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	adminHandler.SetLogging(logMgr)
 	danmakuSvc := danmaku.NewService(db, netProxyMgr, cfg.Storage.CacheDir)
 	adminHandler.SetDanmaku(danmakuSvc)
+	adminHandler.SetMetaTube(metatubeSvc)
 
 	// Plugin framework: every optional feature is registered here, so its enable
 	// state, admin routes, web routes and background tasks are wired through one
@@ -564,6 +581,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	registerPlugin(pluginMgr, withRoutes(mediainfo.NewPlugin(mediaInfoSvc), adminHandler.registerMediaInfoAdminRoutes, nil))
 	registerPlugin(pluginMgr, withRoutes(danmaku.NewPlugin(danmakuSvc), adminHandler.registerDanmakuAdminRoutes, adminHandler.registerDanmakuWebRoutes))
 	registerPlugin(pluginMgr, withRoutes(strm302.NewPlugin(strmMgr), adminHandler.registerSTRM302AdminRoutes, nil))
+	registerPlugin(pluginMgr, withRoutes(metatubePlugin, adminHandler.registerMetaTubeAdminRoutes, nil))
 	pluginMgr.RegisterTasks(newQueueTaskRegistration(taskQueue))
 	// Start workers only after every task handler (including plugin tasks) is
 	// registered, so recovered pending/running tasks from a previous process can
@@ -766,6 +784,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		Enhance:   enhanceSvc,
 		Logging:   logMgr,
 		Danmaku:   danmakuSvc,
+		MetaTube:  metatubeSvc,
 		Plugins:   pluginMgr,
 	}
 }

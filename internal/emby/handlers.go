@@ -1381,6 +1381,10 @@ func (h *Handler) GetItemDetail(c *gin.Context) {
 		// Standard Emby clients (Yamby, Emby Official, Infuse, etc.) also fetch Person details via /Users/:userId/Items/:personId.
 		var pr model.Person
 		if pErr := h.db.Gorm.Where("id = ?", itemID).First(&pr).Error; pErr == nil {
+			if !h.canAccessPerson(p, pr.ID) {
+				jsonErr(c, http.StatusNotFound, "item not found")
+				return
+			}
 			c.JSON(http.StatusOK, h.personDTO(c.Request.Context(), p, &pr, h.embyMetadataDir(), h.canLookupTMDBPortraits(), nil))
 			return
 		}
@@ -2314,6 +2318,7 @@ func (h *Handler) libraryRootFolders(libraryID string) []libraryRootFolder {
 	}
 	return rows
 }
+
 // parentLibraryID resolves the library a ParentId belongs to so filters (genres,
 // tags, years) can be scoped correctly. A ParentId may be a library id, an item
 // id (series, folder...) or something unknown; only visible libraries count.
@@ -2803,11 +2808,36 @@ func (h *Handler) GetPersons(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"Items": items, "TotalRecordCount": total, "StartIndex": startIndex})
 }
 
+func (h *Handler) canAccessPerson(p *auth.Principal, personID string) bool {
+	if h == nil || h.db == nil || h.auth == nil {
+		return false
+	}
+	personID = strings.TrimSpace(personID)
+	if personID == "" {
+		return false
+	}
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil || len(visibleIDs) == 0 {
+		return false
+	}
+	var count int64
+	err = h.db.Read().Table("people").
+		Joins("JOIN item_people ON item_people.person_id = people.id").
+		Joins("JOIN items ON items.id = item_people.item_id").
+		Where("people.id = ? AND items.library_id IN ? AND items.soft_deleted_at IS NULL", personID, visibleIDs).
+		Count(&count).Error
+	return err == nil && count > 0
+}
+
 func (h *Handler) GetPersonDetail(c *gin.Context) {
 	p := getPrincipal(c)
 	key := c.Param("personId")
 	var pr model.Person
 	if err := h.db.Gorm.Where("id = ? OR LOWER(name) = ?", key, strings.ToLower(key)).First(&pr).Error; err != nil {
+		jsonErr(c, http.StatusNotFound, "person not found")
+		return
+	}
+	if !h.canAccessPerson(p, pr.ID) {
 		jsonErr(c, http.StatusNotFound, "person not found")
 		return
 	}
@@ -2820,10 +2850,22 @@ func (h *Handler) personDTO(ctx context.Context, p *auth.Principal, pr *model.Pe
 		imgTags["Primary"] = h.signTag(p, pr.ID, "Primary", "person")
 	}
 	providerIDs := map[string]string{}
+	if raw := strings.TrimSpace(pr.ProviderIDsJSON); raw != "" {
+		var stored map[string]string
+		if json.Unmarshal([]byte(raw), &stored) == nil {
+			for k, v := range stored {
+				k = strings.TrimSpace(k)
+				v = strings.TrimSpace(v)
+				if k != "" && v != "" {
+					providerIDs[k] = v
+				}
+			}
+		}
+	}
 	if pr.TMDBID != "" {
 		providerIDs["Tmdb"] = pr.TMDBID
 	}
-	return map[string]any{
+	dto := map[string]any{
 		"Id":          pr.ID,
 		"Name":        pr.Name,
 		"ServerId":    h.serverID(),
@@ -2831,6 +2873,23 @@ func (h *Handler) personDTO(ctx context.Context, p *auth.Principal, pr *model.Pe
 		"ImageTags":   imgTags,
 		"ProviderIds": providerIDs,
 	}
+	if pr.Overview != "" {
+		dto["Overview"] = pr.Overview
+	}
+	if pr.PremiereDate != "" {
+		if len(pr.PremiereDate) == 10 {
+			dto["PremiereDate"] = pr.PremiereDate + "T00:00:00.0000000Z"
+		} else {
+			dto["PremiereDate"] = pr.PremiereDate
+		}
+	}
+	if raw := strings.TrimSpace(pr.ProductionLocationsJSON); raw != "" {
+		var places []string
+		if json.Unmarshal([]byte(raw), &places) == nil && len(places) > 0 {
+			dto["ProductionLocations"] = places
+		}
+	}
+	return dto
 }
 
 func isHTTPURL(raw string) bool {
@@ -4050,7 +4109,7 @@ func containsCI(slice []string, target string) bool {
 }
 
 func normalizeImageKind(raw string) string {
-	switch strings.ToLower(raw) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "primary":
 		return "Primary"
 	case "backdrop":
@@ -4062,7 +4121,7 @@ func normalizeImageKind(raw string) string {
 	case "banner":
 		return "Banner"
 	default:
-		return raw
+		return strings.TrimSpace(raw)
 	}
 }
 

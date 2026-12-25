@@ -78,6 +78,12 @@
           embedded
           :master-enabled="plugin.enabled"
         />
+        <AdminMetaTubePanel
+          v-else-if="pluginId === 'metatube'"
+          ref="metatubeRef"
+          embedded
+          :master-enabled="plugin.enabled"
+        />
         <AdminMediaInfoCard
           v-else-if="pluginId === 'mediainfo-keeper'"
           ref="mediainfoRef"
@@ -101,6 +107,7 @@ import { useAdminPluginsStore } from '../../../stores/adminPlugins'
 import DanmakuTab from './DanmakuTab.vue'
 import AdminStrm302Panel from '../../AdminStrm302Panel.vue'
 import AdminMediaInfoCard from './AdminMediaInfoCard.vue'
+import AdminMetaTubePanel from './AdminMetaTubePanel.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -128,6 +135,7 @@ let active = true
 const danmakuRef = ref<InstanceType<typeof DanmakuTab> | null>(null)
 const strm302Ref = ref<InstanceType<typeof AdminStrm302Panel> | null>(null)
 const mediainfoRef = ref<InstanceType<typeof AdminMediaInfoCard> | null>(null)
+const metatubeRef = ref<InstanceType<typeof AdminMetaTubePanel> | null>(null)
 
 function categoryLabel(category: string) {
   switch (category) {
@@ -205,6 +213,7 @@ async function reloadChild(seq = requestSeq, id = pluginId.value) {
     if (id === 'danmaku') await danmakuRef.value?.load?.()
     else if (id === 'strm302') await strm302Ref.value?.loadConfig?.()
     else if (id === 'mediainfo-keeper') await mediainfoRef.value?.load?.()
+    else if (id === 'metatube') await metatubeRef.value?.load?.()
   } catch {
     // Child panels surface their own load errors.
   }

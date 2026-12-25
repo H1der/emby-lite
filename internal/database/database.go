@@ -163,6 +163,9 @@ func (d *DB) Migrate() error {
 	if err := d.Gorm.AutoMigrate(model.AllModels()...); err != nil {
 		return fmt.Errorf("auto migrate: %w", err)
 	}
+	if err := d.migratePeopleColumns(); err != nil {
+		return fmt.Errorf("migrate people columns: %w", err)
+	}
 
 	// Composite indexes for hot Emby browsing, sorting, resume, and batch DTO preloading.
 	compositeIndexes := []string{
@@ -206,6 +209,34 @@ func (d *DB) Migrate() error {
 		}
 	}
 
+	return nil
+}
+
+// migratePeopleColumns idempotently adds metadata columns introduced for
+// enriched Person records (MetaTube/TMDB providers) so legacy databases keep
+// their existing rows while gaining the new fields.
+func (d *DB) migratePeopleColumns() error {
+	if !d.Gorm.Migrator().HasTable(&model.Person{}) {
+		return nil
+	}
+	columns := []struct {
+		name string
+		ddl  string
+	}{
+		{"overview", `ALTER TABLE people ADD COLUMN overview TEXT`},
+		{"premiere_date", `ALTER TABLE people ADD COLUMN premiere_date VARCHAR(64) DEFAULT ''`},
+		{"production_locations_json", `ALTER TABLE people ADD COLUMN production_locations_json TEXT`},
+		{"provider_ids_json", `ALTER TABLE people ADD COLUMN provider_ids_json TEXT`},
+		{"metadata_source", `ALTER TABLE people ADD COLUMN metadata_source VARCHAR(64) DEFAULT ''`},
+	}
+	for _, col := range columns {
+		if d.Gorm.Migrator().HasColumn(&model.Person{}, col.name) {
+			continue
+		}
+		if err := d.Gorm.Exec(col.ddl).Error; err != nil {
+			return fmt.Errorf("add column people.%s: %w", col.name, err)
+		}
+	}
 	return nil
 }
 
@@ -286,6 +317,11 @@ func (d *DB) ensureSetting(key, value string) error {
 }
 
 func (d *DB) cacheSetting(key, value string) {
+	d.CacheSetting(key, value)
+}
+
+// CacheSetting updates the in-memory settings cache without touching the DB.
+func (d *DB) CacheSetting(key, value string) {
 	d.settingsMu.Lock()
 	if d.settingsCache == nil {
 		d.settingsCache = make(map[string]string, 16)

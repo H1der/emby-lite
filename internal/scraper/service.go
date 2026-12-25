@@ -18,19 +18,18 @@ import (
 	"emby-lite/internal/netproxy"
 	"emby-lite/internal/scanner"
 
-	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
 const (
-	settingTMDBAPIKey       = "tmdb_api_key"
-	settingTMDBReadToken    = "tmdb_read_token"
-	settingTMDBAPIBase      = "tmdb_api_base"
-	settingTMDBImageBase    = "tmdb_image_base"
-	settingTMDBProxyURL     = "tmdb_proxy_url"
-	settingTMDBLanguage     = "tmdb_language"
-	settingTMDBThreshold    = "tmdb_auto_threshold"
-	settingTMDBWriteNFO     = "tmdb_write_nfo"
+	settingTMDBAPIKey    = "tmdb_api_key"
+	settingTMDBReadToken = "tmdb_read_token"
+	settingTMDBAPIBase   = "tmdb_api_base"
+	settingTMDBImageBase = "tmdb_image_base"
+	settingTMDBProxyURL  = "tmdb_proxy_url"
+	settingTMDBLanguage  = "tmdb_language"
+	settingTMDBThreshold = "tmdb_auto_threshold"
+	settingTMDBWriteNFO  = "tmdb_write_nfo"
 )
 
 // ProgressFunc reports scraping progress into the task queue / SSE bus.
@@ -38,18 +37,18 @@ type ProgressFunc func(progress, total int, message string)
 
 // MetadataUpdatePayload describes manual metadata edits and field locks.
 type MetadataUpdatePayload struct {
-	Name            *string  `json:"name"`
-	OriginalName    *string  `json:"original_name"`
-	SortName        *string  `json:"sort_name"`
-	Overview        *string  `json:"overview"`
-	Tagline         *string  `json:"tagline"`
-	Year            *int     `json:"year"`
-	PremiereDate    *string  `json:"premiere_date"`
-	CommunityRating *float64 `json:"community_rating"`
-	OfficialRating  *string  `json:"official_rating"`
-	Genres          []string `json:"genres"`
-	UpdateGenres    bool     `json:"update_genres"`
-	Tags            []string `json:"tags"`
+	Name              *string           `json:"name"`
+	OriginalName      *string           `json:"original_name"`
+	SortName          *string           `json:"sort_name"`
+	Overview          *string           `json:"overview"`
+	Tagline           *string           `json:"tagline"`
+	Year              *int              `json:"year"`
+	PremiereDate      *string           `json:"premiere_date"`
+	CommunityRating   *float64          `json:"community_rating"`
+	OfficialRating    *string           `json:"official_rating"`
+	Genres            []string          `json:"genres"`
+	UpdateGenres      bool              `json:"update_genres"`
+	Tags              []string          `json:"tags"`
 	UpdateTags        bool              `json:"update_tags"`
 	ProviderIDs       map[string]string `json:"provider_ids"`
 	UpdateProviderIDs bool              `json:"update_provider_ids"`
@@ -64,10 +63,16 @@ type Service struct {
 	doubanBaseOverride string
 	onFSChangeBegin    func(path string)
 	onFSChangeEnd      func(path string, refreshPath bool)
+	metadataProviders  *MetadataProviderRegistry
+	imageProviders     *ImageProviderRegistry
 }
 
 func NewService(db *database.DB) *Service {
-	return &Service{db: db}
+	return &Service{
+		db:                db,
+		metadataProviders: NewMetadataProviderRegistry(),
+		imageProviders:    NewImageProviderRegistry(),
+	}
 }
 
 // SetDataDir sets the writable data directory used for episodegroup.json fallbacks.
@@ -227,31 +232,35 @@ func (s *Service) TestConnection(ctx context.Context) error {
 
 // ScrapeStats summarizes a scraping run.
 type ScrapeStats struct {
-	Total       int `json:"total"`
-	Matched     int `json:"matched"`
-	Queued      int `json:"queued"`
-	Skipped     int `json:"skipped"`
-	Failed      int `json:"failed"`
+	Total   int `json:"total"`
+	Matched int `json:"matched"`
+	Queued  int `json:"queued"`
+	Skipped int `json:"skipped"`
+	Failed  int `json:"failed"`
 }
 
 // ScrapeLibrary scrapes Movies & Series in a library via TMDB (respecting local priority & field locks).
 func (s *Service) ScrapeLibrary(ctx context.Context, libraryID string, force bool, report ProgressFunc) (*ScrapeStats, error) {
 	startedAt := time.Now()
-	client := s.Client()
-	if !client.HasCredentials() {
-		return nil, errors.New("请先在后台配置 TMDB API Key 或 Read Access Token")
-	}
-
 	libPrefix := ""
 	var lib model.Library
+	libFound := false
 	if err := s.db.Read().Select("id, name, metadata_options_json").Where("id = ?", libraryID).First(&lib).Error; err == nil {
+		libFound = true
 		if strings.TrimSpace(lib.Name) != "" {
 			libPrefix = fmt.Sprintf("【%s】", strings.TrimSpace(lib.Name))
 		}
 		opts := lib.EffectiveMetadataOptions()
-		if !opts.HasMetadataFetcher(model.FetcherTMDB) && !opts.HasImageFetcher(model.FetcherTMDB) {
-			return nil, errors.New("该媒体库未启用 TMDB 元数据或图片获取源，请先在「编辑媒体库 → 元数据与图片获取源」中开启")
+		if !s.libraryHasUsableFetcher(opts) {
+			if (opts.HasMetadataFetcher(model.FetcherTMDB) || opts.HasImageFetcher(model.FetcherTMDB)) &&
+				!s.HasCredentials() && !s.libraryHasRegisteredFetcher(opts) {
+				return nil, errors.New("请先在后台配置 TMDB API Key 或 Read Access Token")
+			}
+			return nil, errors.New("该媒体库未启用可用的元数据或图片获取源，请先在「编辑媒体库 → 元数据与图片获取源」中开启")
 		}
+	}
+	if !libFound && !s.HasCredentials() && !s.libraryHasRegisteredFetcher(model.DefaultLibraryMetadataOptions()) {
+		return nil, errors.New("请先在后台配置 TMDB API Key 或 Read Access Token")
 	}
 
 	var items []model.Item
@@ -299,129 +308,70 @@ func (s *Service) ScrapeLibrary(ctx context.Context, libraryID string, force boo
 	return stats, nil
 }
 
-// ScrapeItem scrapes a single Movie or Series using existing TMDB ID or scored search.
+// ScrapeItem scrapes a single Movie or Series using the library's configured
+// metadata/image fetchers (local priority & field locks respected).
 func (s *Service) ScrapeItem(ctx context.Context, itemID string, force bool) (string, error) {
-	var item model.Item
-	if err := s.db.Gorm.Where("id = ? AND soft_deleted_at IS NULL", itemID).First(&item).Error; err != nil {
-		return "", err
-	}
-	if item.Type != "Movie" && item.Type != "Series" {
-		return "skipped", nil
-	}
-	wantMeta, wantImages := s.libraryTMDBFlags(item.LibraryID)
-	if !wantMeta && !wantImages {
-		return "skipped", nil
-	}
+	return s.scrapeItem(ctx, itemID, force, "")
+}
 
-	cfg := s.GetConfig()
-	client := s.Client()
-	if !client.HasCredentials() {
-		return "", errors.New("TMDB credentials not configured")
-	}
-
-	mediaType := "movie"
-	if item.Type == "Series" {
-		mediaType = "tv"
-	}
-
-	// 1. If item already has a TMDB provider ID (e.g. from local NFO), fetch detail directly!
-	pids := map[string]string{}
-	_ = json.Unmarshal([]byte(item.ProviderIDsJSON), &pids)
-	if rawID := strings.TrimSpace(pids["Tmdb"]); rawID != "" {
-		if tmdbID, err := strconv.Atoi(rawID); err == nil && tmdbID > 0 {
-			if err := s.ApplyTMDBMatch(ctx, &item, mediaType, tmdbID); err != nil {
-				return "", err
-			}
-			return "matched", nil
-		}
-	}
-
-	// 2. Otherwise search TMDB & score candidates.
-	var hits []TMDBSearchItem
-	var err error
-	if mediaType == "tv" {
-		hits, err = client.SearchTV(ctx, item.Name, item.Year)
-		if err == nil && len(hits) == 0 && item.Year > 0 {
-			hits, err = client.SearchTV(ctx, item.Name, 0)
-		}
-	} else {
-		hits, err = client.SearchMovie(ctx, item.Name, item.Year)
-		if err == nil && len(hits) == 0 && item.Year > 0 {
-			hits, err = client.SearchMovie(ctx, item.Name, 0)
-		}
-	}
-	if err != nil {
-		return "", err
-	}
-
-	candidates := ScoreCandidates(item.Name, item.OriginalName, item.Year, mediaType, hits, client.ImageURL)
-	if len(candidates) > 0 && candidates[0].Score >= cfg.AutoThreshold {
-		if err := s.ApplyTMDBMatch(ctx, &item, mediaType, candidates[0].ProviderID); err != nil {
-			return "", err
-		}
-		_ = s.db.Gorm.Model(&model.ScrapeMatchQueue{}).
-			Where("item_id = ?", item.ID).
-			Updates(map[string]any{"status": "resolved", "updated_at": time.Now().UTC()}).Error
-		return "matched", nil
-	}
-
-	// 3. Low confidence or no exact hit -> enqueue into manual match queue!
-	bestScore := 0.0
-	if len(candidates) > 0 {
-		bestScore = candidates[0].Score
-	}
-	candBytes, _ := json.Marshal(candidates)
-	now := time.Now().UTC()
-	var existing model.ScrapeMatchQueue
-	if err := s.db.Gorm.Where("item_id = ?", item.ID).First(&existing).Error; errors.Is(err, gorm.ErrRecordNotFound) {
-		_ = s.db.Gorm.Create(&model.ScrapeMatchQueue{
-			ID:             strings.ReplaceAll(uuid.NewString(), "-", ""),
-			ItemID:         item.ID,
-			LibraryID:      item.LibraryID,
-			ItemType:       item.Type,
-			ItemName:       item.Name,
-			ItemYear:       item.Year,
-			Status:         "pending",
-			BestScore:      bestScore,
-			CandidatesJSON: string(candBytes),
-			CreatedAt:      now,
-			UpdatedAt:      now,
-		}).Error
-	} else if err == nil {
-		_ = s.db.Gorm.Model(&existing).Updates(map[string]any{
-			"item_name":       item.Name,
-			"item_year":       item.Year,
-			"status":          "pending",
-			"best_score":      bestScore,
-			"candidates_json": string(candBytes),
-			"updated_at":      now,
-		}).Error
-	}
-	return "queued", nil
+// ScrapeItemWithSource scrapes a single item forcing a specific metadata source
+// (for example "tmdb" or "metatube"). An empty source behaves like ScrapeItem.
+func (s *Service) ScrapeItemWithSource(ctx context.Context, itemID string, force bool, source string) (string, error) {
+	return s.scrapeItem(ctx, itemID, force, normalizeProviderID(source))
 }
 
 // ApplyTMDBMatch fetches full TMDB detail (with Chinese fallback, overview filter, and original poster)
 // and merges unlocked fields, Douban Chinese roles (when enabled), and missing images into the item.
 func (s *Service) ApplyTMDBMatch(ctx context.Context, item *model.Item, mediaType string, tmdbID int) error {
+	return s.applyTMDBMatchWithOptions(ctx, item, mediaType, tmdbID, true, true, nil, []string{model.FetcherTMDB}, true)
+}
+
+func (s *Service) applyTMDBMatch(ctx context.Context, item *model.Item, mediaType string, tmdbID int, wantMeta, wantImages bool) error {
+	return s.applyTMDBMatchWithOptions(ctx, item, mediaType, tmdbID, wantMeta, wantImages, nil, nil, false)
+}
+
+func (s *Service) applyTMDBMatchWithOptions(ctx context.Context, item *model.Item, mediaType string, tmdbID int, wantMeta, wantImages bool, detail *TMDBDetail, imageOrder []string, overwriteCache bool) error {
 	cfg := s.GetConfig()
 	enh := s.GetEnhanceConfig()
 	client := s.Client()
-
 	effectiveType := "movie"
 	if mediaType == "tv" || item.Type == "Series" {
 		effectiveType = "tv"
 	}
-	detail, err := client.FetchDetailEnhanced(ctx, effectiveType, tmdbID, enh)
-	if err != nil {
-		return err
-	}
-
-	wantMeta, wantImages := s.libraryTMDBFlags(item.LibraryID)
 	if !wantMeta && !wantImages {
-		return nil
+		return errors.New("TMDB 来源未启用")
 	}
-
+	if detail == nil {
+		d, err := client.FetchDetailEnhanced(ctx, effectiveType, tmdbID, enh)
+		if err != nil {
+			return err
+		}
+		detail = d
+	}
 	if wantMeta {
+		if err := s.applyTMDBDetail(ctx, item, effectiveType, tmdbID, detail); err != nil {
+			return err
+		}
+		if cfg.WriteNFO {
+			_ = s.WriteItemNFO(item)
+		}
+	}
+	if wantImages {
+		opts, _ := s.libraryMetadataOptions(item.LibraryID)
+		order := imageOrder
+		if order == nil {
+			order = orderedFetcherIDs(opts.ImageFetchers, opts.ImageFetcherOrder)
+		}
+		s.applyImageFetchers(ctx, item, opts, model.FetcherTMDB, &MetadataResult{
+			Provider:       model.FetcherTMDB,
+			ProviderItemID: strconv.Itoa(tmdbID),
+		}, detail, order, overwriteCache)
+	}
+	return nil
+}
+
+func (s *Service) applyTMDBDetail(ctx context.Context, item *model.Item, effectiveType string, tmdbID int, detail *TMDBDetail) error {
+	client := s.Client()
 	locks := s.GetLockedFields(item.ID)
 	isLocked := func(field string) bool { return locks[strings.ToLower(field)] }
 
@@ -462,11 +412,10 @@ func (s *Service) ApplyTMDBMatch(ctx context.Context, item *model.Item, mediaTyp
 		item.Status = strings.TrimSpace(detail.Status)
 	}
 
-	// Merge ProviderIds
-	pids := map[string]string{}
-	_ = json.Unmarshal([]byte(item.ProviderIDsJSON), &pids)
+	// Merge ProviderIds without dropping other providers.
+	pids := decodeProviderIDsMap(item.ProviderIDsJSON)
 	pids["Tmdb"] = strconv.Itoa(detail.ID)
-	if effectiveType == "movie" && detail.BelongsToCollection != nil && strings.TrimSpace(detail.BelongsToCollection.Name) != "" {
+	if effectiveType == "movie" && detail.BelongsToCollection != nil && strings.TrimSpace(detail.BelongsToCollection.Name) != "" && !isLocked("collection") {
 		item.CollectionName = strings.TrimSpace(detail.BelongsToCollection.Name)
 		item.CollectionTmdbID = strconv.Itoa(detail.BelongsToCollection.ID)
 	}
@@ -487,7 +436,7 @@ func (s *Service) ApplyTMDBMatch(ctx context.Context, item *model.Item, mediaTyp
 			studios = append(studios, n)
 		}
 	}
-	if len(studios) > 0 {
+	if len(studios) > 0 && !isLocked("studios") {
 		if b, err := json.Marshal(studios); err == nil {
 			item.StudiosJSON = string(b)
 		}
@@ -512,8 +461,9 @@ func (s *Service) ApplyTMDBMatch(ctx context.Context, item *model.Item, mediaTyp
 		}
 	}
 
-	// People (Actors + Directors)
-	if len(detail.Credits.Cast) > 0 || len(detail.Credits.Crew) > 0 {
+	// People (Actors + Directors), strictly respecting the people lock and preserving
+	// extended MetaTube person fields / provider IDs on update.
+	if !isLocked("people") && (len(detail.Credits.Cast) > 0 || len(detail.Credits.Crew) > 0) {
 		_ = s.db.Gorm.Where("item_id = ?", item.ID).Delete(&model.ItemPerson{}).Error
 		idx := 0
 		for _, c := range detail.Credits.Cast {
@@ -524,18 +474,11 @@ func (s *Service) ApplyTMDBMatch(ctx context.Context, item *model.Item, mediaTyp
 			if name == "" {
 				continue
 			}
-			pid := scanner.StableID("person", strings.ToLower(name))
 			thumb := ""
 			if c.ProfilePath != "" {
 				thumb = client.ImageURL("w185", c.ProfilePath)
 			}
-			_ = s.db.Gorm.Save(&model.Person{
-				ID:        pid,
-				Name:      name,
-				TMDBID:    strconv.Itoa(c.ID),
-				ThumbPath: thumb,
-				UpdatedAt: time.Now().UTC(),
-			}).Error
+			pid := s.upsertTMDBPerson(name, strconv.Itoa(c.ID), thumb)
 			_ = s.db.Gorm.Save(&model.ItemPerson{
 				ItemID:   item.ID,
 				PersonID: pid,
@@ -553,18 +496,11 @@ func (s *Service) ApplyTMDBMatch(ctx context.Context, item *model.Item, mediaTyp
 			if name == "" {
 				continue
 			}
-			pid := scanner.StableID("person", strings.ToLower(name))
 			thumb := ""
 			if cr.ProfilePath != "" {
 				thumb = client.ImageURL("w185", cr.ProfilePath)
 			}
-			_ = s.db.Gorm.Save(&model.Person{
-				ID:        pid,
-				Name:      name,
-				TMDBID:    strconv.Itoa(cr.ID),
-				ThumbPath: thumb,
-				UpdatedAt: time.Now().UTC(),
-			}).Error
+			pid := s.upsertTMDBPerson(name, strconv.Itoa(cr.ID), thumb)
 			_ = s.db.Gorm.Save(&model.ItemPerson{
 				ItemID:   item.ID,
 				PersonID: pid,
@@ -574,25 +510,62 @@ func (s *Service) ApplyTMDBMatch(ctx context.Context, item *model.Item, mediaTyp
 			idx++
 		}
 	}
-	// Optionally enrich Actor/GuestStar role names with Chinese roles from Douban.
-	_, _ = s.EnhanceItemDoubanRoles(ctx, item)
-
-	} // end wantMeta
-
-	// Remote Images: only fill if TMDB image fetcher is enabled and NO local or uploaded image already exists for that kind!
-	if wantImages {
-		if detail.PosterPath != "" {
-			s.upsertRemoteImageIfMissing(item.ID, "Primary", client.ImageURL("w780", detail.PosterPath))
-		}
-		if detail.BackdropPath != "" {
-			s.upsertRemoteImageIfMissing(item.ID, "Backdrop", client.ImageURL("w1280", detail.BackdropPath))
-		}
-	}
-
-	if wantMeta && cfg.WriteNFO {
-		_ = s.WriteItemNFO(item)
+	if !isLocked("people") {
+		_, _ = s.EnhanceItemDoubanRoles(ctx, item)
 	}
 	return nil
+}
+
+func (s *Service) findPersonForUpsert(pid, name string) (model.Person, bool, error) {
+	var existing model.Person
+	err := s.db.Gorm.Where("id = ?", pid).First(&existing).Error
+	if err == nil {
+		return existing, true, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return model.Person{}, false, err
+	}
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return model.Person{}, false, nil
+	}
+	err = s.db.Gorm.Where("LOWER(name) = ?", strings.ToLower(trimmed)).First(&existing).Error
+	if err == nil && strings.TrimSpace(existing.ID) != "" {
+		return existing, true, nil
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return model.Person{}, false, nil
+	}
+	return model.Person{}, false, err
+}
+
+func (s *Service) upsertTMDBPerson(name, tmdbID, thumb string) string {
+	name = strings.TrimSpace(name)
+	pid := scanner.StableID("person", strings.ToLower(name))
+	now := time.Now().UTC()
+	existing, found, err := s.findPersonForUpsert(pid, name)
+	if err != nil {
+		return pid
+	}
+	if found {
+		updates := map[string]any{"name": name, "updated_at": now}
+		if v := strings.TrimSpace(tmdbID); v != "" {
+			updates["tmdb_id"] = v
+		}
+		if v := strings.TrimSpace(thumb); v != "" {
+			updates["thumb_path"] = v
+		}
+		_ = s.db.Gorm.Model(&model.Person{}).Where("id = ?", existing.ID).Updates(updates).Error
+		return existing.ID
+	}
+	_ = s.db.Gorm.Create(&model.Person{
+		ID:        pid,
+		Name:      name,
+		TMDBID:    strings.TrimSpace(tmdbID),
+		ThumbPath: strings.TrimSpace(thumb),
+		UpdatedAt: now,
+	}).Error
+	return pid
 }
 
 func (s *Service) libraryTMDBFlags(libraryID string) (wantMeta, wantImages bool) {
@@ -608,18 +581,22 @@ func (s *Service) libraryTMDBFlags(libraryID string) (wantMeta, wantImages bool)
 }
 
 func (s *Service) upsertRemoteImageIfMissing(itemID, kind, remoteURL string) {
+	s.upsertRemoteImageIfMissingWithOptions(itemID, kind, remoteURL, false)
+}
+
+func (s *Service) upsertRemoteImageIfMissingWithOptions(itemID, kind, remoteURL string, overwriteCache bool) bool {
+	kind = canonicalImageKind(kind)
 	if remoteURL == "" {
-		return
+		return false
 	}
-	var existing model.ItemImage
-	if err := s.db.Gorm.Where("item_id = ? AND kind = ? AND index_num = 0", itemID, kind).First(&existing).Error; err == nil {
-		// Never overwrite local or manually uploaded artwork with remote TMDB artwork!
-		if existing.SourceType == "local" || existing.SourceType == "upload" {
-			return
-		}
+	if !s.canWriteProviderImage(itemID, kind, 0, overwriteCache) {
+		return false
 	}
-	tag := scanner.StableID("imgtag", remoteURL)[:16]
-	_ = s.db.Gorm.Save(&model.ItemImage{
+	tag := scanner.StableID("imgtag", remoteURL)
+	if len(tag) > 16 {
+		tag = tag[:16]
+	}
+	err := s.db.Gorm.Save(&model.ItemImage{
 		ID:         scanner.StableID("img", itemID+"|"+kind+"|0"),
 		ItemID:     itemID,
 		Kind:       kind,
@@ -629,6 +606,7 @@ func (s *Service) upsertRemoteImageIfMissing(itemID, kind, remoteURL string) {
 		Tag:        tag,
 		UpdatedAt:  time.Now().UTC(),
 	}).Error
+	return err == nil
 }
 
 func (s *Service) hasCompleteMetadata(item *model.Item) bool {
@@ -658,16 +636,18 @@ func (s *Service) ListMatchQueue(status string) ([]map[string]any, error) {
 		var cands []MatchCandidate
 		_ = json.Unmarshal([]byte(r.CandidatesJSON), &cands)
 		out = append(out, map[string]any{
-			"id":         r.ID,
-			"item_id":    r.ItemID,
-			"library_id": r.LibraryID,
-			"item_type":  r.ItemType,
-			"item_name":  r.ItemName,
-			"item_year":  r.ItemYear,
-			"status":     r.Status,
-			"best_score": r.BestScore,
-			"candidates": cands,
-			"updated_at": r.UpdatedAt,
+			"id":          r.ID,
+			"item_id":     r.ItemID,
+			"library_id":  r.LibraryID,
+			"item_type":   r.ItemType,
+			"item_name":   r.ItemName,
+			"item_year":   r.ItemYear,
+			"status":      r.Status,
+			"provider":    r.Provider,
+			"external_id": r.ExternalID,
+			"best_score":  r.BestScore,
+			"candidates":  cands,
+			"updated_at":  r.UpdatedAt,
 		})
 	}
 	return out, nil
@@ -678,7 +658,7 @@ func (s *Service) ResolveManualMatch(ctx context.Context, itemID, mediaType stri
 	if err := s.db.Gorm.Where("id = ? AND soft_deleted_at IS NULL", itemID).First(&item).Error; err != nil {
 		return err
 	}
-	if err := s.ApplyTMDBMatch(ctx, &item, mediaType, tmdbID); err != nil {
+	if err := s.applyTMDBMatchWithOptions(ctx, &item, mediaType, tmdbID, true, true, nil, []string{model.FetcherTMDB}, true); err != nil {
 		return err
 	}
 	_ = s.db.Gorm.Model(&model.ScrapeMatchQueue{}).
@@ -727,8 +707,7 @@ func (s *Service) GetItemMetadata(itemID string) (map[string]any, error) {
 	if err := s.db.Gorm.Where("item_id = ?", itemID).First(&lock).Error; err == nil {
 		_ = json.Unmarshal([]byte(lock.LockedFieldsJSON), &lockedFields)
 	}
-	pids := map[string]string{}
-	_ = json.Unmarshal([]byte(item.ProviderIDsJSON), &pids)
+	pids := decodeProviderIDsMap(item.ProviderIDsJSON)
 
 	return map[string]any{
 		"id":               item.ID,
@@ -877,23 +856,32 @@ func (s *Service) WriteItemNFO(item *model.Item) error {
 
 	var genres []string
 	_ = s.db.Gorm.Model(&model.ItemGenre{}).Where("item_id = ?", item.ID).Pluck("genre", &genres).Error
-	pids := map[string]string{}
-	_ = json.Unmarshal([]byte(item.ProviderIDsJSON), &pids)
+	pids := decodeProviderIDsMap(item.ProviderIDsJSON)
+
+	type xmlUniqueID struct {
+		Type  string `xml:"type,attr"`
+		Value string `xml:",chardata"`
+	}
+	var uniqueIDs []xmlUniqueID
+	if v := strings.TrimSpace(pids["MetaTube"]); v != "" {
+		uniqueIDs = append(uniqueIDs, xmlUniqueID{Type: "MetaTube", Value: v})
+	}
 
 	type xmlDoc struct {
 		XMLName       xml.Name
-		Title         string   `xml:"title"`
-		OriginalTitle string   `xml:"originaltitle,omitempty"`
-		SortTitle     string   `xml:"sorttitle,omitempty"`
-		Plot          string   `xml:"plot,omitempty"`
-		Tagline       string   `xml:"tagline,omitempty"`
-		Year          int      `xml:"year,omitempty"`
-		Premiered     string   `xml:"premiered,omitempty"`
-		Rating        float64  `xml:"rating,omitempty"`
-		MPAA          string   `xml:"mpaa,omitempty"`
-		Genres        []string `xml:"genre,omitempty"`
-		TMDBID        string   `xml:"tmdbid,omitempty"`
-		IMDBID        string   `xml:"imdbid,omitempty"`
+		Title         string        `xml:"title"`
+		OriginalTitle string        `xml:"originaltitle,omitempty"`
+		SortTitle     string        `xml:"sorttitle,omitempty"`
+		Plot          string        `xml:"plot,omitempty"`
+		Tagline       string        `xml:"tagline,omitempty"`
+		Year          int           `xml:"year,omitempty"`
+		Premiered     string        `xml:"premiered,omitempty"`
+		Rating        float64       `xml:"rating,omitempty"`
+		MPAA          string        `xml:"mpaa,omitempty"`
+		Genres        []string      `xml:"genre,omitempty"`
+		TMDBID        string        `xml:"tmdbid,omitempty"`
+		IMDBID        string        `xml:"imdbid,omitempty"`
+		UniqueIDs     []xmlUniqueID `xml:"uniqueid,omitempty"`
 	}
 	doc := xmlDoc{
 		XMLName:       xml.Name{Local: rootTag},
@@ -909,6 +897,7 @@ func (s *Service) WriteItemNFO(item *model.Item) error {
 		Genres:        genres,
 		TMDBID:        pids["Tmdb"],
 		IMDBID:        pids["Imdb"],
+		UniqueIDs:     uniqueIDs,
 	}
 	out, err := xml.MarshalIndent(doc, "", "  ")
 	if err != nil {

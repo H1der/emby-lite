@@ -89,29 +89,29 @@ type UserAvatar struct {
 
 // Library represents a physical media library with one or more root paths.
 type Library struct {
-	ID                string     `gorm:"primaryKey;size:64" json:"id"`
-	Name              string     `gorm:"size:128;not null" json:"name"`
-	Kind              string     `gorm:"size:32;not null" json:"kind"` // movies | tvshows | mixed | boxsets
-	PathsJSON         string     `gorm:"type:text;not null" json:"-"`
-	Hidden            bool       `gorm:"default:false;not null" json:"hidden"`
-	ShowInMyMedia     bool       `gorm:"default:true;not null" json:"show_in_my_media"`
-	ShowInResume      bool       `gorm:"default:true;not null" json:"show_in_resume"`
-	ShowInNextUp      bool       `gorm:"default:true;not null" json:"show_in_next_up"`
-	ShowInSidebar     bool       `gorm:"default:true;not null" json:"show_in_sidebar"`
-	ShowInLatest      bool       `gorm:"default:true;not null" json:"show_in_latest"`
-	AutoMergeVersions bool       `gorm:"default:true;not null" json:"auto_merge_versions"`
-	AutoGroupSeries   bool       `gorm:"default:true;not null" json:"auto_group_series"`
+	ID                    string     `gorm:"primaryKey;size:64" json:"id"`
+	Name                  string     `gorm:"size:128;not null" json:"name"`
+	Kind                  string     `gorm:"size:32;not null" json:"kind"` // movies | tvshows | mixed | boxsets
+	PathsJSON             string     `gorm:"type:text;not null" json:"-"`
+	Hidden                bool       `gorm:"default:false;not null" json:"hidden"`
+	ShowInMyMedia         bool       `gorm:"default:true;not null" json:"show_in_my_media"`
+	ShowInResume          bool       `gorm:"default:true;not null" json:"show_in_resume"`
+	ShowInNextUp          bool       `gorm:"default:true;not null" json:"show_in_next_up"`
+	ShowInSidebar         bool       `gorm:"default:true;not null" json:"show_in_sidebar"`
+	ShowInLatest          bool       `gorm:"default:true;not null" json:"show_in_latest"`
+	AutoMergeVersions     bool       `gorm:"default:true;not null" json:"auto_merge_versions"`
+	AutoGroupSeries       bool       `gorm:"default:true;not null" json:"auto_group_series"`
 	SortOrder             int        `gorm:"default:0;not null" json:"sort_order"`
 	EnableRealtimeMonitor bool       `gorm:"default:true;not null" json:"enable_realtime_monitor"`
 	ScanSchedule          string     `gorm:"size:64" json:"scan_schedule"`
 	MetadataOptionsJSON   string     `gorm:"type:text" json:"-"`
 	CoverRevision         string     `gorm:"size:64" json:"cover_revision"`
-	Status            string     `gorm:"size:32;default:idle" json:"status"`
-	LastError         string     `gorm:"type:text" json:"last_error"`
-	ItemCount         int64      `gorm:"default:0" json:"item_count"`
-	LastScannedAt     *time.Time `json:"last_scanned_at"`
-	CreatedAt         time.Time  `json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
+	Status                string     `gorm:"size:32;default:idle" json:"status"`
+	LastError             string     `gorm:"type:text" json:"last_error"`
+	ItemCount             int64      `gorm:"default:0" json:"item_count"`
+	LastScannedAt         *time.Time `json:"last_scanned_at"`
+	CreatedAt             time.Time  `json:"created_at"`
+	UpdatedAt             time.Time  `json:"updated_at"`
 }
 
 type VirtualLibrary struct {
@@ -226,11 +226,16 @@ type ItemTag struct {
 }
 
 type Person struct {
-	ID        string    `gorm:"primaryKey;size:64" json:"id"`
-	Name      string    `gorm:"size:256;index;not null" json:"name"`
-	TMDBID    string    `gorm:"size:64;index" json:"tmdb_id"`
-	ThumbPath string    `gorm:"size:1024" json:"thumb_path"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID                      string    `gorm:"primaryKey;size:64" json:"id"`
+	Name                    string    `gorm:"size:256;index;not null" json:"name"`
+	TMDBID                  string    `gorm:"size:64;index" json:"tmdb_id"`
+	ThumbPath               string    `gorm:"size:1024" json:"thumb_path"`
+	Overview                string    `gorm:"column:overview;type:text" json:"overview"`
+	PremiereDate            string    `gorm:"column:premiere_date;size:64" json:"premiere_date"`
+	ProductionLocationsJSON string    `gorm:"column:production_locations_json;type:text" json:"production_locations_json"`
+	ProviderIDsJSON         string    `gorm:"column:provider_ids_json;type:text" json:"provider_ids_json"`
+	MetadataSource          string    `gorm:"column:metadata_source;size:64" json:"metadata_source"`
+	UpdatedAt               time.Time `json:"updated_at"`
 }
 
 type ItemPerson struct {
@@ -270,6 +275,8 @@ type ScrapeMatchQueue struct {
 	ItemName       string    `gorm:"size:512;not null" json:"item_name"`
 	ItemYear       int       `json:"item_year"`
 	Status         string    `gorm:"size:32;index;not null" json:"status"` // pending | resolved | ignored
+	Provider       string    `gorm:"size:32;index" json:"provider,omitempty"`
+	ExternalID     string    `gorm:"size:256" json:"external_id,omitempty"`
 	BestScore      float64   `json:"best_score"`
 	CandidatesJSON string    `gorm:"type:text;not null" json:"-"`
 	UpdatedAt      time.Time `json:"updated_at"`

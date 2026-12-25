@@ -11,18 +11,18 @@ import (
 
 // NFO represents standard Kodi/Emby XML metadata sidecar files (movie/tvshow/season/episodedetails).
 type NFO struct {
-	Title         string   `xml:"title"`
-	OriginalTitle string   `xml:"originaltitle"`
-	SortTitle     string   `xml:"sorttitle"`
-	Plot          string   `xml:"plot"`
-	Outline       string   `xml:"outline"`
-	Tagline       string   `xml:"tagline"`
-	Year          int      `xml:"year"`
-	Premiered     string   `xml:"premiered"`
-	Aired         string   `xml:"aired"`
-	Season        int      `xml:"season"`
-	Episode       int      `xml:"episode"`
-	Rating        float64  `xml:"rating"`
+	Title         string  `xml:"title"`
+	OriginalTitle string  `xml:"originaltitle"`
+	SortTitle     string  `xml:"sorttitle"`
+	Plot          string  `xml:"plot"`
+	Outline       string  `xml:"outline"`
+	Tagline       string  `xml:"tagline"`
+	Year          int     `xml:"year"`
+	Premiered     string  `xml:"premiered"`
+	Aired         string  `xml:"aired"`
+	Season        int     `xml:"season"`
+	Episode       int     `xml:"episode"`
+	Rating        float64 `xml:"rating"`
 	Ratings       []struct {
 		Name    string  `xml:"name,attr"`
 		Default bool    `xml:"default,attr"`
@@ -50,7 +50,7 @@ type NFO struct {
 	// Movie set (collection): <set><name>X</name></set> or legacy <set>X</set>.
 	Set              nfoSet `xml:"set"`
 	CollectionNumber string `xml:"collectionnumber"`
-	FileInfo struct {
+	FileInfo         struct {
 		StreamDetails struct {
 			Video []struct {
 				Codec    string  `xml:"codec"`
@@ -161,6 +161,8 @@ func (n *NFO) ProviderIDs() map[string]string {
 			ids["Imdb"] = val
 		case "tvdb":
 			ids["Tvdb"] = val
+		case "metatube":
+			ids["MetaTube"] = val
 		}
 	}
 	return ids

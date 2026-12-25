@@ -59,8 +59,7 @@ func (s *Service) RefreshBoxSet(ctx context.Context, boxSetID string) (bool, err
 	if !wantMeta && !wantImages {
 		return false, nil
 	}
-	pids := map[string]string{}
-	_ = json.Unmarshal([]byte(item.ProviderIDsJSON), &pids)
+	pids := decodeProviderIDsMap(item.ProviderIDsJSON)
 
 	client := s.Client()
 	tmdbID, _ := strconv.Atoi(strings.TrimSpace(pids["Tmdb"]))

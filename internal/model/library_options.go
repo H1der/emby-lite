@@ -10,6 +10,7 @@ const (
 	// Metadata fetcher IDs (aligned with Jellyfin MetadataFetchers)
 	FetcherLocalNFO = "local_nfo"
 	FetcherTMDB     = "tmdb"
+	FetcherMetaTube = "metatube"
 
 	// Image fetcher IDs (aligned with Jellyfin ImageFetchers)
 	FetcherLocalImages   = "local_images"
@@ -18,8 +19,8 @@ const (
 )
 
 var (
-	AllMetadataFetcherOrder = []string{FetcherLocalNFO, FetcherTMDB}
-	AllImageFetcherOrder    = []string{FetcherLocalImages, FetcherTMDB, FetcherEmbedded, FetcherScreenGrabber}
+	AllMetadataFetcherOrder = []string{FetcherLocalNFO, FetcherTMDB, FetcherMetaTube}
+	AllImageFetcherOrder    = []string{FetcherLocalImages, FetcherTMDB, FetcherMetaTube, FetcherEmbedded, FetcherScreenGrabber}
 )
 
 // LibraryMetadataOptions configures per-library metadata & image fetchers and their priority order,
@@ -35,7 +36,7 @@ type LibraryMetadataOptions struct {
 	IngestRefreshMetadata  bool     `json:"ingest_refresh_metadata"`
 	IngestScanIntro        bool     `json:"ingest_scan_intro"`
 	EnableDoubanRole       bool     `json:"enable_douban_role"`
-	AutoAddToCollection bool `json:"auto_add_to_collection"`
+	AutoAddToCollection    bool     `json:"auto_add_to_collection"`
 	MergeMoviesScope       string   `json:"merge_movies_scope,omitempty"` // folder | library | global
 	MergeSeriesScope       string   `json:"merge_series_scope,omitempty"` // library | global
 }
@@ -54,7 +55,7 @@ func DefaultLibraryMetadataOptions() LibraryMetadataOptions {
 		IngestRefreshMetadata:  false,
 		IngestScanIntro:        false,
 		EnableDoubanRole:       false,
-		AutoAddToCollection: false,
+		AutoAddToCollection:    false,
 		MergeMoviesScope:       "library",
 		MergeSeriesScope:       "library",
 	}
@@ -84,7 +85,7 @@ func (o LibraryMetadataOptions) Normalize() LibraryMetadataOptions {
 		IngestRefreshMetadata:  o.IngestRefreshMetadata,
 		IngestScanIntro:        o.IngestScanIntro,
 		EnableDoubanRole:       o.EnableDoubanRole,
-		AutoAddToCollection: o.AutoAddToCollection,
+		AutoAddToCollection:    o.AutoAddToCollection,
 		MergeMoviesScope:       movieScope,
 		MergeSeriesScope:       seriesScope,
 	}

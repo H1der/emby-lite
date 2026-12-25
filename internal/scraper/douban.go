@@ -88,8 +88,7 @@ func (s *Service) EnhanceItemDoubanRoles(ctx context.Context, item *model.Item) 
 	}
 
 	// Persist Douban external ID onto item if not already present.
-	pids := map[string]string{}
-	_ = json.Unmarshal([]byte(item.ProviderIDsJSON), &pids)
+	pids := decodeProviderIDsMap(item.ProviderIDsJSON)
 	if strings.TrimSpace(pids["Douban"]) == "" {
 		pids["Douban"] = subjectID
 		if b, err := json.Marshal(pids); err == nil {

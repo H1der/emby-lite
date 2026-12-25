@@ -82,7 +82,7 @@
                 @click="extractLibraryCovers(lib.id)"
               >提取封面</n-button>
               <n-button
-                v-if="lib.kind !== 'boxsets' && libHasTMDB(lib)"
+                v-if="lib.kind !== 'boxsets' && libHasRemoteFetcher(lib)"
                 size="small"
                 type="info"
                 secondary
@@ -121,7 +121,7 @@ import {
   formatScheduleLabel,
   libHasDynamicCoverFetcher,
   libHasImageFetcher,
-  libHasTMDB,
+  libHasRemoteFetcher,
 } from '../libraryMeta'
 import LibraryEditModal from './LibraryEditModal.vue'
 import StateBlock from '../../StateBlock.vue'
@@ -196,7 +196,7 @@ async function probeLibrary(id: string) {
 
 async function scrapeLibrary(id: string) {
   await apiFetch(`/api/admin/libraries/${id}/scrape`, { method: 'POST' })
-  message.success('TMDB 刮削任务已加入队列')
+  message.success('刮削任务已加入队列')
   await loadTasks()
 }
 

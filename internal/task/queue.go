@@ -39,14 +39,15 @@ type Queue struct {
 	db       *database.DB
 	handlers map[string]HandlerFunc
 
-	mu             sync.Mutex
-	active         map[string]context.CancelFunc
-	subs           map[chan Event]struct{}
-	onTaskFinished func(t model.BackgroundTask)
-	wakeCh         chan struct{}
-	stopCh         chan struct{}
-	wg             sync.WaitGroup
-	started        bool
+	mu                    sync.Mutex
+	active                map[string]context.CancelFunc
+	subs                  map[chan Event]struct{}
+	onTaskFinished        func(t model.BackgroundTask)
+	taskFinishedListeners []func(t model.BackgroundTask)
+	wakeCh                chan struct{}
+	stopCh                chan struct{}
+	wg                    sync.WaitGroup
+	started               bool
 }
 
 func NewQueue(db *database.DB) *Queue {
@@ -71,6 +72,19 @@ func (q *Queue) SetOnTaskFinished(fn func(t model.BackgroundTask)) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.onTaskFinished = fn
+}
+
+// AddOnTaskFinished registers an additional listener invoked for every terminal
+// task outcome (completed, failed, or cancelled). Unlike SetOnTaskFinished it
+// never replaces existing listeners, so internal subsystems can observe task
+// completion without interfering with the webhook hook.
+func (q *Queue) AddOnTaskFinished(fn func(t model.BackgroundTask)) {
+	if fn == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.taskFinishedListeners = append(q.taskFinishedListeners, fn)
 }
 
 // Start recovers interrupted tasks from previous runs and launches worker goroutines.
@@ -171,6 +185,7 @@ func (q *Queue) Cancel(taskID string) error {
 		var t model.BackgroundTask
 		if q.db.Gorm.Where("id = ?", taskID).First(&t).Error == nil {
 			q.broadcast(Event{EventType: "cancelled", Task: t})
+			q.notifyTaskFinished(t, false)
 		}
 	}
 	return nil
@@ -345,12 +360,21 @@ func (q *Queue) finishTask(t *model.BackgroundTask, status string, runErr error)
 		"finished_at": now,
 	}).Error
 	q.broadcast(Event{EventType: status, Task: *t})
-	if status == StatusCompleted || status == StatusFailed {
-		q.mu.Lock()
-		fn := q.onTaskFinished
-		q.mu.Unlock()
+	legacy := status == StatusCompleted || status == StatusFailed
+	q.notifyTaskFinished(*t, legacy)
+}
+
+func (q *Queue) notifyTaskFinished(t model.BackgroundTask, notifyLegacy bool) {
+	q.mu.Lock()
+	legacyFn := q.onTaskFinished
+	listeners := append([]func(model.BackgroundTask){}, q.taskFinishedListeners...)
+	q.mu.Unlock()
+	if notifyLegacy && legacyFn != nil {
+		legacyFn(t)
+	}
+	for _, fn := range listeners {
 		if fn != nil {
-			fn(*t)
+			fn(t)
 		}
 	}
 }

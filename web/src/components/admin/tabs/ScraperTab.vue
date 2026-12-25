@@ -72,7 +72,7 @@
                 </div>
               </div>
               <div class="flex items-center gap-1.5">
-                <n-button size="tiny" secondary @click="openManualSearch(entry)">手动搜 TMDB</n-button>
+                <n-button size="tiny" secondary @click="openManualSearch(entry)">手动搜索/识别</n-button>
                 <n-button size="tiny" type="warning" quaternary @click="ignoreMatch(entry.item_id)">忽略</n-button>
               </div>
             </div>
@@ -80,7 +80,7 @@
             <div v-if="entry.candidates && entry.candidates.length > 0" class="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <div
                 v-for="c in entry.candidates.slice(0, 4)"
-                :key="c.provider_id"
+                :key="candidateKey(c)"
                 class="flex gap-2.5 p-2 rounded-xl glass-card"
               >
                 <img
@@ -91,15 +91,27 @@
                 />
                 <div class="min-w-0 flex-1 space-y-1">
                   <div class="text-xs font-semibold text-ink truncate">{{ c.title }} ({{ c.year || '?' }})</div>
-                  <div class="text-[11px] text-[var(--accent)] font-medium">匹配分 {{ c.score }} · ★ {{ c.rating }}</div>
+                  <div class="text-[11px] text-[var(--accent)] font-medium">
+                    匹配分 {{ c.score }} · ★ {{ c.rating }}
+                    <span v-if="c.number"> · 番号 {{ c.number }}</span>
+                  </div>
+                  <div class="text-[10px] text-ink-muted truncate">
+                    {{ candidateSourceLabel(c) }}<span v-if="candidateRefLabel(c)"> · {{ candidateRefLabel(c) }}</span>
+                  </div>
                   <div class="text-[10px] text-ink-muted truncate">{{ (c.reasons || []).join(' / ') }}</div>
-                  <n-button size="tiny" type="primary" secondary @click="resolveMatch(entry.item_id, c.media_type, c.provider_id)">
+                  <n-button
+                    size="tiny"
+                    type="primary"
+                    secondary
+                    :loading="resolvingMatch"
+                    @click="resolveMatch(entry.item_id, c)"
+                  >
                     选用此匹配
                   </n-button>
                 </div>
               </div>
             </div>
-            <div v-else class="text-xs text-ink-muted">无自动候选，请点击“手动搜 TMDB”定位。</div>
+            <div v-else class="text-xs text-ink-muted">无自动候选，请点击“手动搜索/识别”定位。</div>
           </div>
         </div>
       </n-card>
@@ -170,29 +182,59 @@
     </div>
 
 
-    <!-- Manual TMDB Search Modal -->
-    <n-modal v-model:show="showManualSearchModal" preset="card" :title="`手动搜索 TMDB：${manualSearchTarget?.item_name || ''}`" class="max-w-xl">
+    <!-- Manual Search / Match Modal -->
+    <n-modal v-model:show="showManualSearchModal" preset="card" :title="`手动搜索/识别：${manualSearchTarget?.item_name || ''}`" class="max-w-2xl">
       <div class="space-y-3">
-        <div class="flex gap-2">
-          <n-input v-model:value="manualQuery" placeholder="输入影视名称..." aria-label="影视名称关键词" @keyup.enter="runManualSearch" />
-          <n-input-number v-model:value="manualYear" placeholder="年份" :min="0" :max="2100" class="w-28" />
-          <n-button type="primary" :loading="searchingManual" @click="runManualSearch">搜索</n-button>
+        <div class="flex flex-wrap gap-2">
+          <n-select
+            v-model:value="manualSource"
+            :options="manualSourceOptions"
+            size="small"
+            class="w-44"
+            aria-label="搜索来源"
+          />
+          <n-input v-model:value="manualQuery" size="small" class="flex-1 min-w-40" placeholder="输入影视名称或番号..." aria-label="影视名称关键词" @keyup.enter="runManualSearch" />
+          <n-input-number v-model:value="manualYear" size="small" placeholder="年份" :min="0" :max="2100" class="w-24" />
+          <n-button size="small" type="primary" :loading="searchingManual" @click="runManualSearch">搜索</n-button>
         </div>
-        <div v-if="manualResults.length === 0" class="text-xs text-ink-muted py-6 text-center">输入关键词搜索 TMDB 候选条目</div>
-        <div v-else class="space-y-2 max-h-80 overflow-y-auto">
+        <div class="flex flex-wrap gap-2">
+          <n-input
+            v-model:value="manualDirectRef"
+            size="small"
+            class="flex-1 min-w-52"
+            placeholder="或输入 provider:id 精确拉取，如 metatube:javdb:abc123 / tmdb:12345"
+            aria-label="provider:id 精确拉取"
+            @keyup.enter="resolveDirectRef"
+          />
+          <n-button size="small" secondary :loading="resolvingMatch" @click="resolveDirectRef">精确拉取</n-button>
+        </div>
+        <div v-if="manualResults.length === 0" class="text-xs text-ink-muted py-6 text-center">
+          选择来源并输入关键词搜索候选条目，或直接输入 provider:id 精确拉取
+        </div>
+        <div v-else class="space-y-2 max-h-96 overflow-y-auto pr-1">
           <div
             v-for="c in manualResults"
-            :key="c.provider_id"
+            :key="candidateKey(c)"
             class="flex items-center justify-between gap-3 p-3 rounded-xl neu-inset"
           >
             <div class="min-w-0">
-              <div class="text-sm font-semibold text-ink truncate">{{ c.title }} ({{ c.year || '?' }})</div>
-              <div class="text-xs text-ink-muted truncate">{{ c.original_title }} · TMDB #{{ c.provider_id }}</div>
+              <div class="text-sm font-semibold text-ink truncate">
+                {{ c.title }} ({{ c.year || '?' }})
+                <span v-if="c.number" class="text-xs text-ink-muted font-normal">· {{ c.number }}</span>
+              </div>
+              <div class="text-xs text-ink-muted truncate">
+                {{ candidateSourceLabel(c) }}<span v-if="candidateRefLabel(c)"> · {{ candidateRefLabel(c) }}</span>
+                <span v-if="c.original_title"> · {{ c.original_title }}</span>
+              </div>
+              <div v-if="c.score || c.rating" class="text-[11px] text-[var(--accent)]">
+                匹配分 {{ c.score }}<span v-if="c.rating"> · ★ {{ c.rating }}</span>
+              </div>
             </div>
             <n-button
               size="small"
               type="primary"
-              @click="resolveMatch(manualSearchTarget.item_id, c.media_type, c.provider_id)"
+              :loading="resolvingMatch"
+              @click="resolveMatch(manualSearchTarget.item_id, c)"
             >
               应用
             </n-button>
@@ -239,7 +281,15 @@ const manualSearchTarget = ref<any>(null)
 const manualQuery = ref('')
 const manualYear = ref<number | null>(null)
 const manualResults = ref<any[]>([])
+const manualSource = ref('')
+const manualDirectRef = ref('')
+const manualSourceOptions = [
+  { label: '默认（按媒体库顺序）', value: '' },
+  { label: 'TMDB', value: 'tmdb' },
+  { label: 'MetaTube', value: 'metatube' },
+]
 const searchingManual = ref(false)
+const resolvingMatch = ref(false)
 
 async function loadMatchQueue() {
   const res = await apiFetch('/api/admin/scraper/queue?status=pending')
@@ -314,7 +364,28 @@ function openManualSearch(entry: any) {
   manualQuery.value = entry.item_name || ''
   manualYear.value = entry.item_year || null
   manualResults.value = []
+  manualSource.value = ''
+  manualDirectRef.value = ''
   showManualSearchModal.value = true
+}
+
+function candidateSourceLabel(c: any) {
+  const p = String(c?.provider || 'tmdb').toLowerCase()
+  if (p === 'tmdb') return 'TMDB'
+  if (p === 'metatube') return 'MetaTube'
+  return p
+}
+
+function candidateKey(c: any) {
+  const p = String(c?.provider || 'tmdb').toLowerCase()
+  return `${p}-${c?.external_id || c?.provider_id || c?.title || ''}`
+}
+
+function candidateRefLabel(c: any) {
+  const p = String(c?.provider || 'tmdb').toLowerCase()
+  if (c?.external_id) return `${p}:${c.external_id}`
+  if (c?.provider_id) return p === 'tmdb' ? `TMDB #${c.provider_id}` : `${p} #${c.provider_id}`
+  return ''
 }
 
 async function runManualSearch() {
@@ -322,9 +393,16 @@ async function runManualSearch() {
   searchingManual.value = true
   try {
     const mediaType = manualSearchTarget.value?.item_type === 'Series' ? 'tv' : 'movie'
+    const payload: Record<string, any> = {
+      query: manualQuery.value.trim(),
+      year: manualYear.value || 0,
+      media_type: mediaType,
+      item_id: manualSearchTarget.value?.item_id,
+    }
+    if (manualSource.value) payload.source = manualSource.value
     const res = await apiFetch('/api/admin/scraper/search', {
       method: 'POST',
-      body: JSON.stringify({ query: manualQuery.value.trim(), year: manualYear.value || 0, media_type: mediaType }),
+      body: JSON.stringify(payload),
     })
     manualResults.value = res.candidates || []
   } catch (e: any) {
@@ -334,11 +412,26 @@ async function runManualSearch() {
   }
 }
 
-async function resolveMatch(itemId: string, mediaType: string, tmdbId: number) {
+async function resolveMatch(itemId: string, candidate: any) {
+  if (!itemId) return
+  resolvingMatch.value = true
   try {
+    const mediaType = candidate?.media_type || (manualSearchTarget.value?.item_type === 'Series' ? 'tv' : 'movie')
+    const provider = String(candidate?.provider || '').trim().toLowerCase()
+    const externalId = String(candidate?.external_id || '').trim()
+    const tmdbId = Number(candidate?.provider_id || candidate?.tmdb_id || 0)
+    const payload: Record<string, any> = { media_type: mediaType }
+    if (provider) {
+      payload.provider = provider
+      payload.source = provider
+    }
+    if (externalId) payload.external_id = externalId
+    if ((!provider || provider === 'tmdb') && !externalId && tmdbId > 0) {
+      payload.tmdb_id = tmdbId
+    }
     await apiFetch(`/api/admin/scraper/queue/${itemId}/resolve`, {
       method: 'POST',
-      body: JSON.stringify({ tmdb_id: tmdbId, media_type: mediaType }),
+      body: JSON.stringify(payload),
     })
     showManualSearchModal.value = false
     invalidateApiCache('/api/web/home')
@@ -346,7 +439,34 @@ async function resolveMatch(itemId: string, mediaType: string, tmdbId: number) {
     await loadMatchQueue()
   } catch (e: any) {
     message.error(e.message || '应用匹配失败')
+  } finally {
+    resolvingMatch.value = false
   }
+}
+
+async function resolveDirectRef() {
+  const raw = manualDirectRef.value.trim()
+  if (!raw) {
+    message.warning('请输入 provider:id')
+    return
+  }
+  const sep = raw.indexOf(':')
+  if (sep <= 0 || sep === raw.length - 1) {
+    message.warning('格式应为 provider:id，例如 metatube:javdb:abc123 或 tmdb:12345')
+    return
+  }
+  const provider = raw.slice(0, sep).trim().toLowerCase()
+  const externalId = raw.slice(sep + 1).trim()
+  if (!provider || !externalId) {
+    message.warning('格式应为 provider:id，例如 metatube:javdb:abc123 或 tmdb:12345')
+    return
+  }
+  const mediaType = manualSearchTarget.value?.item_type === 'Series' ? 'tv' : 'movie'
+  await resolveMatch(manualSearchTarget.value?.item_id, {
+    provider,
+    external_id: externalId,
+    media_type: mediaType,
+  })
 }
 
 async function ignoreMatch(itemId: string) {

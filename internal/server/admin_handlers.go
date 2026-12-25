@@ -24,6 +24,7 @@ import (
 	"emby-lite/internal/introskip"
 	"emby-lite/internal/logging"
 	"emby-lite/internal/mediainfo"
+	"emby-lite/internal/metatube"
 	"emby-lite/internal/migration"
 	"emby-lite/internal/model"
 	"emby-lite/internal/monitor"
@@ -66,6 +67,7 @@ type AdminHandler struct {
 	enhance   *enhance.Service
 	logging   *logging.Manager
 	danmaku   *danmaku.Service
+	metatube  *metatube.Service
 	plugins   *plugin.Manager
 }
 
@@ -143,7 +145,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.51",
+		"version":     "0.3.52",
 	})
 }
 
@@ -287,15 +289,15 @@ func (a *AdminHandler) Dashboard(c *gin.Context) {
 		}(),
 		"auto_extract_covers": a.covers != nil && a.covers.AutoEnabled(),
 		"scan_concurrency":    a.scanner.Concurrency(),
-		"image_cache_files": imgStats.FileCount,
-		"image_cache_bytes": imgStats.TotalBytes,
-		"scanning":          a.scanner.IsScanning() || (a.tasks != nil && (a.tasks.HasActive("scan") || a.tasks.HasActive("scan_paths"))),
-		"libraries":         libCount,
-		"movies":            movieCount,
-		"series":            seriesCount,
-		"episodes":          episodeCount,
-		"users":             userCount,
-		"active_streams":    activeLeases,
+		"image_cache_files":   imgStats.FileCount,
+		"image_cache_bytes":   imgStats.TotalBytes,
+		"scanning":            a.scanner.IsScanning() || (a.tasks != nil && (a.tasks.HasActive("scan") || a.tasks.HasActive("scan_paths"))),
+		"libraries":           libCount,
+		"movies":              movieCount,
+		"series":              seriesCount,
+		"episodes":            episodeCount,
+		"users":               userCount,
+		"active_streams":      activeLeases,
 	}
 	if a.monitor != nil {
 		resp["monitor"] = a.monitor.Status()
@@ -309,17 +311,17 @@ func (a *AdminHandler) Dashboard(c *gin.Context) {
 // --- Admin Libraries ---
 
 type libraryPayload struct {
-	Name                  string   `json:"name" binding:"required"`
-	Kind                  string   `json:"kind" binding:"required"` // movies | tvshows | mixed | boxsets
-	Paths                 []string `json:"paths"`
-	Hidden                bool     `json:"hidden"`
-	ShowInMyMedia         *bool    `json:"show_in_my_media"`
-	ShowInResume          *bool    `json:"show_in_resume"`
-	ShowInNextUp          *bool    `json:"show_in_next_up"`
-	ShowInSidebar         *bool    `json:"show_in_sidebar"`
-	ShowInLatest          *bool    `json:"show_in_latest"`
-	AutoMergeVersions     *bool    `json:"auto_merge_versions"`
-	AutoGroupSeries       *bool    `json:"auto_group_series"`
+	Name                  string                        `json:"name" binding:"required"`
+	Kind                  string                        `json:"kind" binding:"required"` // movies | tvshows | mixed | boxsets
+	Paths                 []string                      `json:"paths"`
+	Hidden                bool                          `json:"hidden"`
+	ShowInMyMedia         *bool                         `json:"show_in_my_media"`
+	ShowInResume          *bool                         `json:"show_in_resume"`
+	ShowInNextUp          *bool                         `json:"show_in_next_up"`
+	ShowInSidebar         *bool                         `json:"show_in_sidebar"`
+	ShowInLatest          *bool                         `json:"show_in_latest"`
+	AutoMergeVersions     *bool                         `json:"auto_merge_versions"`
+	AutoGroupSeries       *bool                         `json:"auto_group_series"`
 	SortOrder             *int                          `json:"sort_order"`
 	EnableRealtimeMonitor *bool                         `json:"enable_realtime_monitor"`
 	ScanSchedule          string                        `json:"scan_schedule"`

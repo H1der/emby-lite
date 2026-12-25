@@ -67,10 +67,10 @@ func TestAdminPluginAPIListDetailToggleAndWebGuard(t *testing.T) {
 		t.Fatalf("GET /api/admin/plugins: %d %s", listResp.Code, listResp.Body.String())
 	}
 	listObj := decodeObject(t, listResp.Body.Bytes())
-	if total, _ := listObj["total"].(float64); int(total) != 3 {
-		t.Fatalf("expected 3 built-in plugins, got %v", listObj["total"])
+	if total, _ := listObj["total"].(float64); int(total) != 4 {
+		t.Fatalf("expected 4 built-in plugins, got %v", listObj["total"])
 	}
-	for _, id := range []string{"danmaku", "strm302", "mediainfo-keeper"} {
+	for _, id := range []string{"danmaku", "strm302", "mediainfo-keeper", "metatube"} {
 		p := findPlugin(t, listResp.Body.Bytes(), id)
 		if p["built_in"] != true {
 			t.Fatalf("plugin %s should be built-in: %v", id, p)

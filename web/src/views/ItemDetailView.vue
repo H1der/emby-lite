@@ -390,7 +390,11 @@
           <div
             v-for="person in displayedPeople"
             :key="person.Id + person.Type"
-            class="glass-card rounded-xl p-3 w-28 sm:w-32 shrink-0 text-center snap-start"
+            class="glass-card rounded-xl p-3 w-28 sm:w-32 shrink-0 text-center snap-start cursor-pointer hover:border-[var(--accent)]/40 transition-colors"
+            role="button"
+            tabindex="0"
+            @click="openPerson(person)"
+            @keydown.enter="openPerson(person)"
           >
             <div class="w-16 h-16 mx-auto rounded-full overflow-hidden neu-inset mb-2">
               <img
@@ -434,6 +438,65 @@
         :item-id="item.Id"
         @saved="onMetadataSaved"
       />
+
+      <!-- Person Detail Modal -->
+      <n-modal
+        v-model:show="showPersonModal"
+        preset="card"
+        :title="personDetail?.Name || selectedPerson?.Name || '演员资料'"
+        class="max-w-lg w-full"
+      >
+        <div v-if="personLoading" class="py-8 text-center text-xs text-ink-muted">加载中...</div>
+        <div v-else class="space-y-4 max-h-[80vh] overflow-y-auto pr-1">
+          <div class="flex gap-4 items-start">
+            <div class="w-24 h-24 rounded-xl overflow-hidden neu-inset shrink-0">
+              <img
+                v-if="personDisplayImageTag()"
+                :src="personImageUrl(personDetail?.Id || selectedPerson?.Id)"
+                :alt="personDetail?.Name || selectedPerson?.Name"
+                class="w-full h-full object-cover"
+              />
+              <div v-else class="w-full h-full flex items-center justify-center text-xl font-semibold text-ink-muted">
+                {{ (personDetail?.Name || selectedPerson?.Name || '?').slice(0, 1) }}
+              </div>
+            </div>
+            <div class="min-w-0 flex-1 space-y-1.5 text-xs">
+              <div class="text-base font-semibold text-ink">{{ personDetail?.Name || selectedPerson?.Name }}</div>
+              <div v-if="personPremiereDate()" class="text-ink-muted">生日：{{ personPremiereDate() }}</div>
+              <div v-if="personDetail?.ProductionLocations?.length" class="flex flex-wrap items-center gap-1.5">
+                <span class="text-ink-muted">出生地：</span>
+                <span
+                  v-for="loc in personDetail.ProductionLocations"
+                  :key="loc"
+                  class="px-2 py-0.5 rounded-full bg-[var(--surface-sunken)] text-ink-secondary"
+                >
+                  {{ loc }}
+                </span>
+              </div>
+              <div v-if="personMetaTubeId()" class="text-ink-muted break-all">
+                MetaTube：{{ personMetaTubeId() }}
+              </div>
+            </div>
+          </div>
+          <div>
+            <div class="text-xs font-semibold text-ink-secondary mb-1.5">简介</div>
+            <div class="text-xs leading-relaxed text-ink-secondary whitespace-pre-wrap">
+              {{ personDetail?.Overview || '暂无简介' }}
+            </div>
+          </div>
+          <div v-if="auth.isAdmin" class="flex justify-end pt-1">
+            <n-button
+              size="small"
+              type="primary"
+              secondary
+              :loading="personRefreshing"
+              @click="refreshPersonMetaTube"
+            >
+              刷新 MetaTube 演员资料
+            </n-button>
+          </div>
+        </div>
+      </n-modal>
 
       <!-- Admin MediaInfo Diagnostic Modal -->
       <n-modal v-model:show="showDiagnoseModal" preset="card" title="MediaInfo 诊断信息" class="max-w-2xl w-full">
@@ -561,6 +624,11 @@ const activeSourceId = ref('')
 const externalPlay = ref<any>(null)
 const showMetaEditor = ref(false)
 const showAllPeople = ref(false)
+const showPersonModal = ref(false)
+const selectedPerson = ref<any>(null)
+const personDetail = ref<any>(null)
+const personLoading = ref(false)
+const personRefreshing = ref(false)
 interface MissingEpisodeItem {
   seasonNumber: number
   episodeNumber: number
@@ -976,6 +1044,68 @@ function personRoleLabel(person: any): string {
 function personImageUrl(personId: string): string {
   const token = getToken()
   return `/emby/Persons/${encodeURIComponent(personId)}/Images/Primary?maxWidth=185&api_key=${encodeURIComponent(token)}`
+}
+
+function personDisplayImageTag(): string {
+  return personDetail.value?.ImageTags?.Primary || selectedPerson.value?.PrimaryImageTag || ''
+}
+
+function personPremiereDate(): string {
+  const raw = String(personDetail.value?.PremiereDate || '').trim()
+  if (!raw) return ''
+  const match = raw.match(/^(\d{4})-(\d{2})-(\d{2})/)
+  if (match) return `${match[1]}-${match[2]}-${match[3]}`
+  const parsed = new Date(raw)
+  if (!Number.isNaN(parsed.getTime())) return parsed.toISOString().slice(0, 10)
+  return raw
+}
+
+function personMetaTubeId(): string {
+  const ids = personDetail.value?.ProviderIds
+  if (!ids || typeof ids !== 'object') return ''
+  const direct = ids.MetaTube ?? ids.metatube
+  if (direct !== undefined && direct !== null && String(direct).trim()) return String(direct)
+  const key = Object.keys(ids).find((k) => k.toLowerCase() === 'metatube')
+  const value = key ? ids[key] : ''
+  return value !== undefined && value !== null ? String(value).trim() : ''
+}
+
+async function loadPersonDetail(personId: string, fallback?: any) {
+  personLoading.value = true
+  try {
+    personDetail.value = await apiFetch(`/emby/persons/${encodeURIComponent(personId)}`)
+  } catch (e: any) {
+    personDetail.value = fallback ? { Id: fallback.Id, Name: fallback.Name } : { Id: personId }
+    message.error(e.message || '加载演员资料失败')
+  } finally {
+    personLoading.value = false
+  }
+}
+
+async function openPerson(person: any) {
+  if (!person?.Id) return
+  selectedPerson.value = person
+  personDetail.value = null
+  showPersonModal.value = true
+  await loadPersonDetail(person.Id, person)
+}
+
+async function refreshPersonMetaTube() {
+  const personId = personDetail.value?.Id || selectedPerson.value?.Id
+  if (!personId) return
+  personRefreshing.value = true
+  try {
+    const res = await apiFetch(`/api/admin/metatube/actors/${encodeURIComponent(personId)}/refresh`, {
+      method: 'POST',
+      body: JSON.stringify({ force: true }),
+    })
+    message.success(res.message || (res.refreshed ? 'MetaTube 演员资料已刷新' : '没有可更新的演员资料'))
+    await loadPersonDetail(personId, selectedPerson.value)
+  } catch (e: any) {
+    message.error(e.message || '刷新 MetaTube 演员资料失败')
+  } finally {
+    personRefreshing.value = false
+  }
 }
 
 async function load() {

@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,13 +21,19 @@ const (
 	RefreshLibraryTaskID  = "refresh-library"
 	RefreshLibraryTaskKey = "RefreshLibrary"
 
+	OrganizeMetadataTaskID  = "organize-metadata"
+	OrganizeMetadataTaskKey = "OrganizeMetadata"
+
 	TriggerInterval = "IntervalTrigger"
 	TriggerDaily    = "DailyTrigger"
 	TriggerWeekly   = "WeeklyTrigger"
 	TriggerStartup  = "StartupTrigger"
 
-	settingTriggersKey   = "scheduled_task:refresh-library:triggers"
-	settingLastResultKey = "scheduled_task:refresh-library:last_result"
+	settingTriggersKey           = "scheduled_task:refresh-library:triggers"
+	settingLastResultKey         = "scheduled_task:refresh-library:last_result"
+	settingOrganizeTriggersKey   = "scheduled_task:organize-metadata:triggers"
+	settingOrganizeLastResultKey = "scheduled_task:organize-metadata:last_result"
+	settingOrganizePendingKey     = "scheduled_task:organize-metadata:pending_task"
 
 	ticksPerSecond = int64(10_000_000)
 	ticksPerHour   = 3600 * ticksPerSecond
@@ -84,33 +91,128 @@ type Scheduler struct {
 	tasks   *task.Queue
 	scanner *scanner.Service
 
-	mu             sync.Mutex
-	startedAt      time.Time
-	lastGlobalRun  time.Time
-	lastLibFired   map[string]time.Time
-	startupRan     bool
-	tickInterval   time.Duration
-	stopCh         chan struct{}
-	doneCh         chan struct{}
-	running        bool
-	disposed       bool
+	mu            sync.Mutex
+	startedAt     time.Time
+	lastGlobalRun time.Time
+	lastLibFired  map[string]time.Time
+	startupRan    bool
+	tickInterval  time.Duration
+	stopCh        chan struct{}
+	doneCh        chan struct{}
+	running       bool
+	disposed      bool
+
+	organizeReady         bool
+	organizeTaskType      string
+	organizeSchedule      func() string
+	organizeRunner        func(ctx context.Context, report func(progress, total int, message string)) error
+	organizeGate          func() bool
+	organizeIntervalHours func() int
+	organizePending       map[string]time.Time
+	organizeRunnerActive  int
+	lastOrganizeRun       time.Time
 }
 
 func New(db *database.DB, tasks *task.Queue, scanSvc *scanner.Service) *Scheduler {
 	s := &Scheduler{
-		db:           db,
-		tasks:        tasks,
-		scanner:      scanSvc,
-		startedAt:    time.Now(),
-		lastLibFired: make(map[string]time.Time),
-		tickInterval: defaultTick,
+		db:              db,
+		tasks:           tasks,
+		scanner:         scanSvc,
+		startedAt:       time.Now(),
+		lastLibFired:    make(map[string]time.Time),
+		organizePending: make(map[string]time.Time),
+		tickInterval:    defaultTick,
 	}
 	if res := s.loadLastResult(); res != nil {
 		if t, err := time.Parse(time.RFC3339, res.EndTimeUtc); err == nil {
 			s.lastGlobalRun = t
 		}
 	}
+	if res := s.loadOrganizeLastResult(); res != nil {
+		if t, err := time.Parse(time.RFC3339, res.EndTimeUtc); err == nil {
+			s.lastOrganizeRun = t
+		}
+	}
+	if tasks != nil {
+		tasks.AddOnTaskFinished(s.handleOrganizeTaskFinished)
+	}
+	s.restoreOrganizePending()
 	return s
+}
+
+type organizePendingRecord struct {
+	TaskID    string `json:"task_id"`
+	StartedAt string `json:"started_at"`
+}
+
+func (s *Scheduler) saveOrganizePending(taskID string, startedAt time.Time) {
+	if s.db == nil || strings.TrimSpace(taskID) == "" {
+		return
+	}
+	raw, err := json.Marshal(organizePendingRecord{TaskID: taskID, StartedAt: startedAt.UTC().Format(time.RFC3339)})
+	if err != nil {
+		return
+	}
+	_ = s.db.SetSetting(settingOrganizePendingKey, string(raw), false)
+}
+
+func (s *Scheduler) clearOrganizePending(taskID string) {
+	if s.db == nil {
+		return
+	}
+	raw := strings.TrimSpace(s.db.GetSetting(settingOrganizePendingKey, ""))
+	if raw == "" {
+		return
+	}
+	if taskID == "" {
+		_ = s.db.SetSetting(settingOrganizePendingKey, "", false)
+		return
+	}
+	var rec organizePendingRecord
+	if err := json.Unmarshal([]byte(raw), &rec); err != nil || strings.TrimSpace(rec.TaskID) == taskID {
+		_ = s.db.SetSetting(settingOrganizePendingKey, "", false)
+	}
+}
+
+func (s *Scheduler) restoreOrganizePending() {
+	if s.db == nil {
+		return
+	}
+	raw := strings.TrimSpace(s.db.GetSetting(settingOrganizePendingKey, ""))
+	if raw == "" {
+		return
+	}
+	var rec organizePendingRecord
+	if err := json.Unmarshal([]byte(raw), &rec); err != nil || strings.TrimSpace(rec.TaskID) == "" {
+		_ = s.db.SetSetting(settingOrganizePendingKey, "", false)
+		return
+	}
+	if s.tasks == nil {
+		_ = s.db.SetSetting(settingOrganizePendingKey, "", false)
+		return
+	}
+	t, err := s.tasks.Get(rec.TaskID)
+	if err != nil || t == nil {
+		_ = s.db.SetSetting(settingOrganizePendingKey, "", false)
+		return
+	}
+	start, err := time.Parse(time.RFC3339, rec.StartedAt)
+	if err != nil || start.IsZero() {
+		if t.CreatedAt.IsZero() {
+			start = time.Now().UTC()
+		} else {
+			start = t.CreatedAt.UTC()
+		}
+	}
+	s.mu.Lock()
+	if s.organizePending == nil {
+		s.organizePending = make(map[string]time.Time)
+	}
+	s.organizePending[t.ID] = start
+	s.mu.Unlock()
+	if t.Status != task.StatusPending && t.Status != task.StatusRunning {
+		s.handleOrganizeTaskFinished(*t)
+	}
 }
 
 // DefaultRefreshTriggers matches Jellyfin's RefreshMediaLibraryTask.GetDefaultTriggers() (every 12 hours).
@@ -193,7 +295,16 @@ func (s *Scheduler) checkStartupTriggers() {
 		if strings.EqualFold(tr.Type, TriggerStartup) {
 			slog.Info("executing startup scheduled library refresh")
 			s.triggerGlobalRefresh(time.Now(), "启动定时刷新")
-			return
+			break
+		}
+	}
+	if s.organizeConfigured() && s.organizeAutoEnabled() {
+		for _, tr := range s.loadOrganizeTriggers() {
+			if strings.EqualFold(tr.Type, TriggerStartup) {
+				slog.Info("executing startup scheduled metatube organize")
+				s.triggerOrganizeMetadata(time.Now(), "启动时 MetaTube 本地整理")
+				break
+			}
 		}
 	}
 }
@@ -203,6 +314,7 @@ func (s *Scheduler) checkStartupTriggers() {
 func (s *Scheduler) Tick(now time.Time) {
 	s.evaluateGlobalTriggers(now)
 	s.evaluateLibrarySchedules(now)
+	s.evaluateOrganizeMetadata(now)
 }
 
 func (s *Scheduler) evaluateGlobalTriggers(now time.Time) {
@@ -307,51 +419,83 @@ func (s *Scheduler) enqueueLibraryScan(lib model.Library, message string) bool {
 
 // ListTasks implements Jellyfin's GET /ScheduledTasks.
 func (s *Scheduler) ListTasks() []TaskInfo {
-	return []TaskInfo{s.buildRefreshTaskInfo()}
+	tasks := []TaskInfo{s.buildRefreshTaskInfo()}
+	if s.organizeConfigured() {
+		tasks = append(tasks, s.buildOrganizeTaskInfo())
+	}
+	return tasks
+}
+
+func isRefreshTaskID(taskID string) bool {
+	id := strings.TrimSpace(taskID)
+	return strings.EqualFold(id, RefreshLibraryTaskID) || strings.EqualFold(id, RefreshLibraryTaskKey)
+}
+
+func isOrganizeTaskID(taskID string) bool {
+	id := strings.TrimSpace(taskID)
+	return strings.EqualFold(id, OrganizeMetadataTaskID) || strings.EqualFold(id, OrganizeMetadataTaskKey)
 }
 
 // GetTask implements Jellyfin's GET /ScheduledTasks/{taskId}.
 func (s *Scheduler) GetTask(taskID string) (*TaskInfo, bool) {
-	if !strings.EqualFold(strings.TrimSpace(taskID), RefreshLibraryTaskID) &&
-		!strings.EqualFold(strings.TrimSpace(taskID), RefreshLibraryTaskKey) {
-		return nil, false
+	if isRefreshTaskID(taskID) {
+		info := s.buildRefreshTaskInfo()
+		return &info, true
 	}
-	info := s.buildRefreshTaskInfo()
-	return &info, true
+	if isOrganizeTaskID(taskID) && s.organizeConfigured() {
+		info := s.buildOrganizeTaskInfo()
+		return &info, true
+	}
+	return nil, false
 }
 
 // StartTask implements Jellyfin's POST /ScheduledTasks/Running/{taskId}.
 func (s *Scheduler) StartTask(taskID string) bool {
-	if !strings.EqualFold(strings.TrimSpace(taskID), RefreshLibraryTaskID) &&
-		!strings.EqualFold(strings.TrimSpace(taskID), RefreshLibraryTaskKey) {
-		return false
+	if isRefreshTaskID(taskID) {
+		s.triggerGlobalRefresh(time.Now(), "计划任务手动触发")
+		return true
 	}
-	s.triggerGlobalRefresh(time.Now(), "计划任务手动触发")
-	return true
+	if isOrganizeTaskID(taskID) && s.organizeConfigured() {
+		return s.triggerOrganizeMetadata(time.Now(), "计划任务手动触发")
+	}
+	return false
 }
 
 // StopTask implements Jellyfin's DELETE /ScheduledTasks/Running/{taskId}.
 func (s *Scheduler) StopTask(taskID string) bool {
-	if !strings.EqualFold(strings.TrimSpace(taskID), RefreshLibraryTaskID) &&
-		!strings.EqualFold(strings.TrimSpace(taskID), RefreshLibraryTaskKey) {
-		return false
+	if isRefreshTaskID(taskID) {
+		s.cancelTaskTypes([]string{"scan", "scan_paths"})
+		return true
 	}
-	if s.tasks != nil && s.db != nil {
-		var active []model.BackgroundTask
-		_ = s.db.Read().
-			Where("type IN ? AND status IN ?", []string{"scan", "scan_paths"}, []string{task.StatusPending, task.StatusRunning}).
-			Find(&active).Error
-		for _, t := range active {
-			_ = s.tasks.Cancel(t.ID)
-		}
+	if isOrganizeTaskID(taskID) && s.organizeConfigured() {
+		s.cancelTaskTypes([]string{s.organizeTaskTypeOrDefault()})
+		return true
 	}
-	return true
+	return false
+}
+
+func (s *Scheduler) cancelTaskTypes(types []string) {
+	if s.tasks == nil || s.db == nil {
+		return
+	}
+	var active []model.BackgroundTask
+	_ = s.db.Read().
+		Where("type IN ? AND status IN ?", types, []string{task.StatusPending, task.StatusRunning}).
+		Find(&active).Error
+	for _, t := range active {
+		_ = s.tasks.Cancel(t.ID)
+	}
 }
 
 // UpdateTriggers implements Jellyfin's POST /ScheduledTasks/{taskId}/Triggers.
 func (s *Scheduler) UpdateTriggers(taskID string, triggers []TaskTriggerInfo) error {
-	if !strings.EqualFold(strings.TrimSpace(taskID), RefreshLibraryTaskID) &&
-		!strings.EqualFold(strings.TrimSpace(taskID), RefreshLibraryTaskKey) {
+	settingKey := settingTriggersKey
+	if isOrganizeTaskID(taskID) {
+		if !s.organizeConfigured() {
+			return errors.New("scheduled task not found")
+		}
+		settingKey = settingOrganizeTriggersKey
+	} else if !isRefreshTaskID(taskID) {
 		return errors.New("scheduled task not found")
 	}
 	if triggers == nil {
@@ -367,11 +511,394 @@ func (s *Scheduler) UpdateTriggers(taskID string, triggers []TaskTriggerInfo) er
 		return err
 	}
 	if s.db != nil {
-		if err := s.db.SetSetting(settingTriggersKey, string(raw), false); err != nil {
+		if err := s.db.SetSetting(settingKey, string(raw), false); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Scheduler) organizeConfigured() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.organizeReady
+}
+
+func (s *Scheduler) organizeTaskTypeOrDefault() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := strings.TrimSpace(s.organizeTaskType)
+	if t == "" {
+		t = "metatube_organize"
+	}
+	return t
+}
+
+// SetOrganizeMetadataSource wires the MetaTube organize task into the scheduler.
+// The schedule callback returns the configured OrganizeMetadataSchedule expression
+// (empty/off disables automatic runs).
+func (s *Scheduler) SetOrganizeMetadataSource(taskType string, schedule func() string) {
+	if s == nil {
+		return
+	}
+	if strings.TrimSpace(taskType) == "" {
+		taskType = "metatube_organize"
+	}
+	s.mu.Lock()
+	s.organizeTaskType = taskType
+	s.organizeSchedule = schedule
+	s.organizeReady = true
+	s.mu.Unlock()
+}
+
+// SetOrganizeMetadataRunner optionally supplies a direct runner used when no
+// task queue is available (tests or standalone scheduler use).
+func (s *Scheduler) SetOrganizeMetadataRunner(fn func(ctx context.Context, report func(progress, total int, message string)) error) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.organizeRunner = fn
+	s.mu.Unlock()
+}
+
+// SetOrganizeMetadataGate supplies the runtime enable predicate for automatic
+// OrganizeMetadata scheduling (plugin enabled AND feature switch enabled).
+func (s *Scheduler) SetOrganizeMetadataGate(fn func() bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.organizeGate = fn
+	s.mu.Unlock()
+}
+
+// SetOrganizeMetadataIntervalHours supplies the fallback interval used when the
+// schedule expression is empty.
+func (s *Scheduler) SetOrganizeMetadataIntervalHours(fn func() int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.organizeIntervalHours = fn
+	s.mu.Unlock()
+}
+
+// SyncOrganizeMetadataTriggers refreshes the stored ScheduledTasks triggers from
+// the current MetaTube config schedule expression.
+func (s *Scheduler) SyncOrganizeMetadataTriggers() error {
+	if !s.organizeConfigured() {
+		return nil
+	}
+	triggers := s.derivedOrganizeTriggers()
+	raw, err := json.Marshal(triggers)
+	if err != nil {
+		return err
+	}
+	if s.db != nil {
+		return s.db.SetSetting(settingOrganizeTriggersKey, string(raw), false)
+	}
+	return nil
+}
+
+// EnsureOrganizeMetadataTriggers initializes default triggers on startup only
+// when no persisted trigger configuration exists yet. Existing triggers (even a
+// user-cleared empty list) are treated as authoritative.
+func (s *Scheduler) EnsureOrganizeMetadataTriggers() error {
+	if !s.organizeConfigured() {
+		return nil
+	}
+	if s.db != nil {
+		if raw := strings.TrimSpace(s.db.GetSetting(settingOrganizeTriggersKey, "")); raw != "" {
+			var triggers []TaskTriggerInfo
+			if err := json.Unmarshal([]byte(raw), &triggers); err == nil {
+				return nil
+			}
+		}
+	}
+	return s.SyncOrganizeMetadataTriggers()
+}
+
+func (s *Scheduler) derivedOrganizeTriggers() []TaskTriggerInfo {
+	s.mu.Lock()
+	fn := s.organizeSchedule
+	intervalFn := s.organizeIntervalHours
+	s.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	expr := strings.TrimSpace(fn())
+	if expr == "" {
+		if intervalFn != nil {
+			if hours := intervalFn(); hours > 0 {
+				ticks := int64(hours) * ticksPerHour
+				return []TaskTriggerInfo{{Type: TriggerInterval, IntervalTicks: &ticks}}
+			}
+		}
+		return nil
+	}
+	if strings.EqualFold(expr, "off") || strings.EqualFold(expr, "disabled") {
+		return nil
+	}
+	lower := strings.ToLower(expr)
+	if strings.HasPrefix(lower, "daily:") {
+		h, m, err := parseHHMM(expr[len("daily:"):])
+		if err != nil {
+			return nil
+		}
+		ticks := int64(h*3600+m*60) * ticksPerSecond
+		return []TaskTriggerInfo{{Type: TriggerDaily, TimeOfDayTicks: &ticks}}
+	}
+	if strings.HasPrefix(lower, "weekly:") {
+		parts := strings.SplitN(expr[len("weekly:"):], ":", 2)
+		if len(parts) != 2 {
+			return nil
+		}
+		if _, ok := parseWeekday(parts[0]); !ok {
+			return nil
+		}
+		h, m, err := parseHHMM(parts[1])
+		if err != nil {
+			return nil
+		}
+		ticks := int64(h*3600+m*60) * ticksPerSecond
+		return []TaskTriggerInfo{{Type: TriggerWeekly, DayOfWeek: strings.TrimSpace(parts[0]), TimeOfDayTicks: &ticks}}
+	}
+	d, err := time.ParseDuration(expr)
+	if err != nil || d <= 0 {
+		return nil
+	}
+	ticks := int64(d / (100 * time.Nanosecond))
+	return []TaskTriggerInfo{{Type: TriggerInterval, IntervalTicks: &ticks}}
+}
+
+func (s *Scheduler) loadOrganizeTriggers() []TaskTriggerInfo {
+	if s.db != nil {
+		if raw := strings.TrimSpace(s.db.GetSetting(settingOrganizeTriggersKey, "")); raw != "" {
+			var triggers []TaskTriggerInfo
+			if err := json.Unmarshal([]byte(raw), &triggers); err == nil {
+				return triggers
+			}
+		}
+	}
+	return s.derivedOrganizeTriggers()
+}
+
+func (s *Scheduler) evaluateOrganizeMetadata(now time.Time) {
+	if !s.organizeAutoEnabled() {
+		return
+	}
+	triggers := s.loadOrganizeTriggers()
+	if len(triggers) == 0 {
+		return
+	}
+	s.mu.Lock()
+	lastRun := s.lastOrganizeRun
+	startedAt := s.startedAt
+	s.mu.Unlock()
+	if lastRun.IsZero() {
+		lastRun = startedAt
+	}
+	for _, tr := range triggers {
+		if triggerDue(tr, lastRun, now) {
+			slog.Info("scheduled metatube organize trigger fired", "type", tr.Type)
+			s.triggerOrganizeMetadata(now, "MetaTube 计划任务定时整理")
+			return
+		}
+	}
+}
+
+func (s *Scheduler) organizeAutoEnabled() bool {
+	if !s.organizeConfigured() {
+		return false
+	}
+	s.mu.Lock()
+	gate := s.organizeGate
+	s.mu.Unlock()
+	return gate == nil || gate()
+}
+
+func (s *Scheduler) triggerOrganizeMetadata(now time.Time, reason string) bool {
+	s.mu.Lock()
+	runner := s.organizeRunner
+	s.mu.Unlock()
+
+	if s.tasks != nil {
+		taskType := s.organizeTaskTypeOrDefault()
+		t, created, err := s.tasks.Enqueue(taskType, 4, map[string]any{}, reason)
+		if err != nil || !created || t == nil {
+			return false
+		}
+		s.mu.Lock()
+		if s.organizePending == nil {
+			s.organizePending = make(map[string]time.Time)
+		}
+		s.organizePending[t.ID] = now
+		s.mu.Unlock()
+		s.saveOrganizePending(t.ID, now)
+		// The worker may finish the task before the pending entry is stored.
+		if cur, getErr := s.tasks.Get(t.ID); getErr == nil && cur != nil &&
+			cur.Status != task.StatusPending && cur.Status != task.StatusRunning {
+			s.handleOrganizeTaskFinished(*cur)
+		}
+		return true
+	}
+
+	if runner != nil {
+		s.mu.Lock()
+		s.organizeRunnerActive++
+		s.mu.Unlock()
+		go func() {
+			err := runner(context.Background(), func(progress, total int, message string) {})
+			s.mu.Lock()
+			if s.organizeRunnerActive > 0 {
+				s.organizeRunnerActive--
+			}
+			s.mu.Unlock()
+			status := "Completed"
+			errMsg := ""
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					status = "Cancelled"
+				} else {
+					status = "Failed"
+					errMsg = err.Error()
+				}
+			}
+			s.finalizeOrganizeRun(now, status, errMsg, time.Now().UTC())
+		}()
+		return true
+	}
+	return false
+}
+
+func (s *Scheduler) handleOrganizeTaskFinished(t model.BackgroundTask) {
+	if t.Type != s.organizeTaskTypeOrDefault() {
+		return
+	}
+	s.mu.Lock()
+	start, ok := s.organizePending[t.ID]
+	if ok {
+		delete(s.organizePending, t.ID)
+	}
+	s.mu.Unlock()
+	if !ok {
+		if s.db != nil {
+			raw := strings.TrimSpace(s.db.GetSetting(settingOrganizePendingKey, ""))
+			var rec organizePendingRecord
+			if raw != "" && json.Unmarshal([]byte(raw), &rec) == nil &&
+				strings.TrimSpace(rec.TaskID) == t.ID {
+				if parsed, err := time.Parse(time.RFC3339, rec.StartedAt); err == nil {
+					start = parsed
+				} else if !t.CreatedAt.IsZero() {
+					start = t.CreatedAt.UTC()
+				}
+				ok = true
+			}
+		}
+	}
+	if !ok {
+		return
+	}
+	s.clearOrganizePending(t.ID)
+	status := "Failed"
+	errMsg := strings.TrimSpace(t.Error)
+	switch t.Status {
+	case task.StatusCompleted:
+		status = "Completed"
+	case task.StatusFailed:
+		status = "Failed"
+	case task.StatusCancelled:
+		status = "Cancelled"
+	}
+	end := time.Now().UTC()
+	if t.FinishedAt != nil {
+		end = t.FinishedAt.UTC()
+	}
+	s.finalizeOrganizeRun(start, status, errMsg, end)
+}
+
+func (s *Scheduler) finalizeOrganizeRun(start time.Time, status, errMsg string, end time.Time) {
+	if end.IsZero() {
+		end = time.Now().UTC()
+	}
+	s.mu.Lock()
+	s.lastOrganizeRun = end
+	s.mu.Unlock()
+	s.saveOrganizeLastResult(&TaskResult{
+		StartTimeUtc: start.UTC().Format(time.RFC3339),
+		EndTimeUtc:   end.UTC().Format(time.RFC3339),
+		Status:       status,
+		ErrorMessage: errMsg,
+		Name:         "Organize metadata",
+		Key:          OrganizeMetadataTaskKey,
+		Id:           OrganizeMetadataTaskID,
+	})
+}
+
+func (s *Scheduler) buildOrganizeTaskInfo() TaskInfo {
+	taskType := s.organizeTaskTypeOrDefault()
+	state := "Idle"
+	var progressPtr *float64
+	s.mu.Lock()
+	runnerActive := s.organizeRunnerActive > 0
+	s.mu.Unlock()
+	if (s.tasks != nil && s.tasks.HasActive(taskType)) || runnerActive {
+		state = "Running"
+		if s.tasks != nil && s.db != nil {
+			var t model.BackgroundTask
+			if err := s.db.Read().
+				Where("type = ? AND status = ?", taskType, task.StatusRunning).
+				Order("started_at DESC").First(&t).Error; err == nil && t.Total > 0 {
+				pct := float64(t.Progress) * 100.0 / float64(t.Total)
+				if pct > 100 {
+					pct = 100
+				}
+				progressPtr = &pct
+			}
+		}
+	}
+	return TaskInfo{
+		Name:                      "Organize metadata",
+		State:                     state,
+		CurrentProgressPercentage: progressPtr,
+		Id:                        OrganizeMetadataTaskID,
+		LastExecutionResult:       s.loadOrganizeLastResult(),
+		Triggers:                  s.loadOrganizeTriggers(),
+		Description:               "Applies MetaTube substitution tables to existing library metadata locally without remote scraping.",
+		Category:                  "Metadata",
+		IsHidden:                  false,
+		Key:                       OrganizeMetadataTaskKey,
+	}
+}
+
+func (s *Scheduler) loadOrganizeLastResult() *TaskResult {
+	if s.db == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(s.db.GetSetting(settingOrganizeLastResultKey, ""))
+	if raw == "" {
+		return nil
+	}
+	var res TaskResult
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		return nil
+	}
+	return &res
+}
+
+func (s *Scheduler) saveOrganizeLastResult(res *TaskResult) {
+	if s.db == nil || res == nil {
+		return
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return
+	}
+	_ = s.db.SetSetting(settingOrganizeLastResultKey, string(raw), false)
 }
 
 // SetGlobalIntervalHours is a convenience helper for the Admin UI settings page:

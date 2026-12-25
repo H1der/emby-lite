@@ -176,6 +176,25 @@
         <n-input v-model:value="form.overview" type="textarea" :rows="4" />
       </n-form-item>
 
+      <div class="rounded-lg neu-inset p-3 mb-3 space-y-2">
+        <div class="text-xs text-ink-muted">重新刮削来源（可选，默认按媒体库顺序）</div>
+        <div class="flex flex-wrap gap-2">
+          <n-select
+            v-model:value="scrapeSource"
+            :options="scrapeSourceOptions"
+            size="small"
+            class="w-40"
+            aria-label="重新刮削来源"
+          />
+          <n-input
+            v-model:value="scrapeDirectRef"
+            size="small"
+            class="flex-1 min-w-48"
+            placeholder="或输入 provider:id 精确拉取，如 metatube:javdb:abc / tmdb:123"
+            aria-label="provider:id 精确拉取"
+          />
+        </div>
+      </div>
       <div class="flex flex-wrap items-center justify-between gap-3 pt-2">
         <n-checkbox v-model:checked="form.writeNFO">同时回写本地 NFO 文件</n-checkbox>
         <div class="flex items-center gap-2">
@@ -190,7 +209,7 @@
 
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue'
-import { NButton, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, useMessage } from 'naive-ui'
+import { NButton, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, useMessage } from 'naive-ui'
 import IconLock from '~icons/lucide/lock'
 import { apiFetch } from '../api/client'
 
@@ -208,7 +227,13 @@ const message = useMessage()
 const loading = ref(false)
 const saving = ref(false)
 const scraping = ref(false)
-
+const scrapeSource = ref('')
+const scrapeDirectRef = ref('')
+const scrapeSourceOptions = [
+  { label: '默认（媒体库顺序）', value: '' },
+  { label: 'TMDB', value: 'tmdb' },
+  { label: 'MetaTube', value: 'metatube' },
+]
 const form = reactive({
   name: '',
   original_name: '',
@@ -326,7 +351,23 @@ async function save() {
 async function rescrape() {
   scraping.value = true
   try {
-    const res = await apiFetch(`/api/admin/items/${props.itemId}/scrape?force=true`, { method: 'POST' })
+    const body: Record<string, any> = {}
+    const raw = scrapeDirectRef.value.trim()
+    if (raw) {
+      const sep = raw.indexOf(':')
+      if (sep <= 0 || sep === raw.length - 1) {
+        message.warning('格式应为 provider:id，例如 metatube:javdb:abc 或 tmdb:123')
+        return
+      }
+      body.provider = raw.slice(0, sep).trim().toLowerCase()
+      body.external_id = raw.slice(sep + 1).trim()
+    } else if (scrapeSource.value) {
+      body.source = scrapeSource.value
+    }
+    const res = await apiFetch(`/api/admin/items/${props.itemId}/scrape?force=true`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
     message.success(res.outcome === 'queued' ? '低置信度，已进入后台人工匹配队列' : '重新刮削完成（已跳过锁定字段）')
     await load()
     emit('saved')

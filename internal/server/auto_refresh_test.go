@@ -139,8 +139,20 @@ func TestAutoRefresh_JellyfinCompatAndRealtimeWatchE2E(t *testing.T) {
 	}
 	var schedTasks []map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &schedTasks)
-	if len(schedTasks) != 1 || schedTasks[0]["Id"] != "refresh-library" {
+	if len(schedTasks) != 2 {
 		t.Fatalf("unexpected scheduled tasks: %+v", schedTasks)
+	}
+	foundRefresh, foundOrganize := false, false
+	for _, task := range schedTasks {
+		switch task["Id"] {
+		case "refresh-library":
+			foundRefresh = true
+		case "organize-metadata":
+			foundOrganize = true
+		}
+	}
+	if !foundRefresh || !foundOrganize {
+		t.Fatalf("missing expected scheduled tasks: %+v", schedTasks)
 	}
 
 	rec = doJSON(t, h, http.MethodPost, "/emby/ScheduledTasks/refresh-library/Triggers", tok, []map[string]any{
