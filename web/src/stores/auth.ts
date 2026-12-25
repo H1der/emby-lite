@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { apiFetch, getToken, setToken } from '../api/client'
+import { useAdminPluginsStore } from './adminPlugins'
 
 export interface EmbyUser {
   Id: string
@@ -46,6 +47,7 @@ export const useAuthStore = defineStore('auth', {
       this.initialized = true
       if (serverName) this.serverName = serverName
       this.user = await apiFetch<EmbyUser>('/emby/Users/Me')
+      useAdminPluginsStore().reset()
     },
     async login(username: string, password: string) {
       const res = await apiFetch<{ AccessToken: string; User: EmbyUser }>('/emby/Users/AuthenticateByName', {
@@ -55,6 +57,7 @@ export const useAuthStore = defineStore('auth', {
       setToken(res.AccessToken)
       this.token = res.AccessToken
       this.user = res.User
+      useAdminPluginsStore().reset()
     },
     async logout() {
       try {
@@ -68,6 +71,7 @@ export const useAuthStore = defineStore('auth', {
       setToken('')
       this.token = ''
       this.user = null
+      useAdminPluginsStore().reset()
     },
   },
 })

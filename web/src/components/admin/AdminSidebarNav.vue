@@ -23,8 +23,86 @@
     <ul class="space-y-1" role="list">
       <li v-for="group in ADMIN_MENU_GROUPS" :key="group.key">
         <!-- Direct 1st-level entry (Overview) -->
+        <!-- Plugins group: fixed "插件列表" entry + dynamic enabled-plugin sub-items -->
+        <template v-if="group.key === 'plugins'">
+          <n-dropdown
+            v-if="railMode"
+            :trigger="isDesktop ? 'hover' : 'click'"
+            placement="right-start"
+            :options="buildPluginRailOptions(group)"
+            :value="activeMenuKey"
+            @select="onRailSelect"
+          >
+            <button
+              type="button"
+              class="admin-nav-item relative w-full justify-center px-0"
+              :class="{ 'admin-nav-item-active': activeGroupKey === 'plugins' }"
+              :title="group.label"
+              :aria-label="group.label"
+              aria-haspopup="menu"
+            >
+              <component :is="group.icon" class="admin-nav-icon" aria-hidden="true" />
+            </button>
+          </n-dropdown>
+
+          <div v-else>
+            <button
+              type="button"
+              class="admin-group-btn"
+              :class="{ 'admin-group-btn-active': activeGroupKey === 'plugins' && (!isExpanded('plugins') || activeMenuKey === 'plugins') }"
+              :aria-expanded="isExpanded('plugins')"
+              aria-controls="admin-nav-group-plugins"
+              @click="toggleGroup('plugins')"
+            >
+              <component :is="group.icon" class="admin-nav-icon" aria-hidden="true" />
+              <span class="flex-1 text-left truncate">{{ group.label }}</span>
+              <IconChevronDown
+                v-if="isExpanded('plugins')"
+                class="w-3.5 h-3.5 shrink-0 text-ink-muted transition-transform"
+                aria-hidden="true"
+              />
+              <IconChevronRight
+                v-else
+                class="w-3.5 h-3.5 shrink-0 text-ink-muted transition-transform"
+                aria-hidden="true"
+              />
+            </button>
+
+            <ul
+              v-if="isExpanded('plugins') && group.direct"
+              id="admin-nav-group-plugins"
+              class="mt-0.5 ml-3.5 pl-2.5 border-l border-[var(--border)] space-y-0.5"
+              role="list"
+            >
+              <li>
+                <router-link
+                  :to="group.direct.path"
+                  class="admin-sub-item"
+                  :class="{ 'admin-nav-item-active': activeMenuKey === group.direct.key }"
+                  :aria-current="activeMenuKey === group.direct.key ? 'page' : undefined"
+                  @click="emit('navigate')"
+                >
+                  <IconList class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span class="flex-1 truncate">插件列表</span>
+                </router-link>
+              </li>
+              <li v-for="p in enabledPlugins" :key="p.id">
+                <router-link
+                  :to="{ name: 'admin-plugin-detail', params: { id: p.id } }"
+                  class="admin-sub-item"
+                  :class="{ 'admin-nav-item-active': activeMenuKey === pluginMenuKey(p.id) }"
+                  :aria-current="activeMenuKey === pluginMenuKey(p.id) ? 'page' : undefined"
+                  @click="emit('navigate')"
+                >
+                  <component :is="pluginIcon(p.id)" class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span class="flex-1 truncate">{{ p.name }}</span>
+                </router-link>
+              </li>
+            </ul>
+          </div>
+        </template>
         <router-link
-          v-if="group.direct"
+          v-else-if="group.direct"
           :to="group.direct.path"
           class="admin-nav-item"
           :class="{
@@ -149,11 +227,16 @@
 </template>
 
 <script setup lang="ts">
-import { computed, h, reactive, watch } from 'vue'
+import { computed, h, reactive, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NDropdown, type DropdownOption } from 'naive-ui'
 import { useMediaQuery } from '@vueuse/core'
 import IconArrowLeft from '~icons/lucide/arrow-left'
+import IconFileSearch from '~icons/lucide/file-search'
+import IconList from '~icons/lucide/list'
+import IconMessagesSquare from '~icons/lucide/messages-square'
+import IconRoute from '~icons/lucide/route'
+import IconPuzzle from '~icons/lucide/puzzle'
 import IconChevronDown from '~icons/lucide/chevron-down'
 import IconChevronRight from '~icons/lucide/chevron-right'
 import {
@@ -163,6 +246,7 @@ import {
   type AdminMenuGroup,
 } from './adminMenu'
 import { useAdminUiStore } from '../../stores/adminUi'
+import { useAdminPluginsStore } from '../../stores/adminPlugins'
 
 defineProps<{
   railMode: boolean
@@ -175,10 +259,41 @@ const emit = defineEmits<{
 const route = useRoute()
 const router = useRouter()
 const adminUi = useAdminUiStore()
+const adminPlugins = useAdminPluginsStore()
 const isDesktop = useMediaQuery('(min-width: 1024px)')
 
 const activeSectionKey = computed(() => findAdminSection(route.meta.adminSection).item.key)
 const activeGroupKey = computed<AdminGroupKey>(() => findAdminSection(route.meta.adminSection).group.key)
+
+const enabledPlugins = computed(() => adminPlugins.enabledPlugins)
+const PLUGIN_KEY_PREFIX = 'plugin:'
+
+function pluginMenuKey(id: string): string {
+  return `${PLUGIN_KEY_PREFIX}${id}`
+}
+
+function pluginIcon(id: string): Component {
+  switch (id) {
+    case 'danmaku':
+      return IconMessagesSquare
+    case 'strm302':
+      return IconRoute
+    case 'mediainfo-keeper':
+      return IconFileSearch
+    default:
+      return IconPuzzle
+  }
+}
+
+// Highlight the active plugin's sub-item only while it is enabled; otherwise
+// fall back to the fixed "插件列表" entry inside the same group.
+const activeMenuKey = computed(() => {
+  if (route.name === 'admin-plugin-detail') {
+    const id = String(route.params.id || '')
+    if (id && enabledPlugins.value.some((p) => p.id === id)) return pluginMenuKey(id)
+  }
+  return activeSectionKey.value
+})
 
 // Default: only the active group is expanded; users can freely open multiple groups
 // and navigating to another group auto-expands the destination group.
@@ -190,6 +305,16 @@ watch(activeGroupKey, (groupKey) => {
   expandedGroups[groupKey] = true
 })
 
+// Switching directly between plugin detail routes (e.g. list -> detail or A -> B)
+// does not change activeGroupKey, so expand the plugins group whenever a detail
+// id becomes active (even if the user had collapsed the group).
+const activePluginRouteId = computed(() =>
+  route.name === 'admin-plugin-detail' ? String(route.params.id || '') : '',
+)
+
+watch(activePluginRouteId, (pluginId) => {
+  if (pluginId) expandedGroups.plugins = true
+})
 function isExpanded(key: AdminGroupKey): boolean {
   return Boolean(expandedGroups[key])
 }
@@ -234,9 +359,38 @@ function buildRailDropdownOptions(group: AdminMenuGroup): DropdownOption[] {
   ]
 }
 
+function buildPluginRailOptions(group: AdminMenuGroup): DropdownOption[] {
+  const items: DropdownOption[] = [
+    {
+      key: 'plugins',
+      label: '插件列表',
+      icon: () => h(IconList, { class: 'w-4 h-4' }),
+    },
+  ]
+  for (const p of enabledPlugins.value) {
+    items.push({
+      key: pluginMenuKey(p.id),
+      label: p.name,
+      icon: () => h(pluginIcon(p.id), { class: 'w-4 h-4' }),
+    })
+  }
+  return [
+    {
+      key: `header-${group.key}`,
+      label: group.label,
+      type: 'group',
+      children: items,
+    },
+  ]
+}
+
 function onRailSelect(key: string) {
-  const resolved = findAdminSection(key)
-  router.push(resolved.item.path)
+  if (key.startsWith(PLUGIN_KEY_PREFIX)) {
+    router.push({ name: 'admin-plugin-detail', params: { id: key.slice(PLUGIN_KEY_PREFIX.length) } })
+  } else {
+    const resolved = findAdminSection(key)
+    router.push(resolved.item.path)
+  }
   emit('navigate')
 }
 </script>

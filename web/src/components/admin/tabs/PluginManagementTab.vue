@@ -7,7 +7,7 @@
           统一管理内置插件的启用状态与配置入口。禁用插件后，其对应的播放联动与管理操作会被后端拦截。
         </p>
       </div>
-      <n-button size="small" secondary :loading="loading" @click="load">刷新</n-button>
+      <n-button size="small" secondary :loading="loading" @click="refreshFromButton">刷新</n-button>
     </div>
 
     <div
@@ -15,7 +15,7 @@
       class="rounded-xl neu-inset px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
     >
       <span>{{ loadError }}</span>
-      <n-button size="tiny" secondary @click="load">重试</n-button>
+      <n-button size="tiny" secondary @click="refreshFromButton">重试</n-button>
     </div>
 
     <n-spin :show="loading && plugins.length === 0">
@@ -57,7 +57,7 @@
           <div class="flex items-center gap-2 shrink-0">
             <n-switch
               :value="p.enabled"
-              :loading="!!toggling[p.id]"
+              :loading="isToggling(p.id)"
               :aria-label="`启用或禁用 ${p.name}`"
               @update:value="(val: boolean) => togglePlugin(p, val)"
             />
@@ -73,28 +73,23 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { NButton, NSpin, NSwitch, NTag, useMessage } from 'naive-ui'
-import {
-  clearStrm302Cache,
-  getPlugins,
-  setPluginEnabled,
-  unwrapPluginToggle,
-  type PluginInfo,
-} from '../../../api/client'
+import { clearStrm302Cache, type PluginInfo } from '../../../api/client'
+import { useAdminPluginsStore } from '../../../stores/adminPlugins'
 
 const router = useRouter()
 const message = useMessage()
 
-const plugins = ref<PluginInfo[]>([])
-const loading = ref(false)
+const adminPlugins = useAdminPluginsStore()
+const plugins = computed(() => adminPlugins.plugins)
+const loading = computed(() => adminPlugins.loading)
 const loadError = ref('')
-const toggling = reactive<Record<string, boolean>>({})
 const retryingCache = reactive<Record<string, boolean>>({})
 const pendingCache = reactive<Record<string, string>>({})
-let listSeq = 0
-let mutationSeq = 0
+let active = true
+
 function categoryLabel(category: string) {
   switch (category) {
     case 'playback':
@@ -119,32 +114,47 @@ function categoryTagType(category: string): 'info' | 'success' | 'default' | 'wa
   }
 }
 
-async function load() {
-  const seq = ++listSeq
-  const mseq = mutationSeq
-  loading.value = true
-  loadError.value = ''
-  try {
-    const res = await getPlugins()
-    if (seq !== listSeq || mseq !== mutationSeq) return
-    const next = Array.isArray(res?.plugins) ? res.plugins : []
-    plugins.value = next
-    // Drop stale pending warnings for plugins no longer reporting a problem.
-    for (const id of Object.keys(pendingCache)) {
-      if (!next.some(p => p.id === id)) delete pendingCache[id]
-    }
-  } catch (e: any) {
-    if (seq !== listSeq || mseq !== mutationSeq) return
-    loadError.value = e?.message || '加载插件列表失败'
-    message.error(loadError.value)
-  } finally {
-    if (seq === listSeq) loading.value = false
-  }
+function isToggling(id: string) {
+  return adminPlugins.isToggling(id)
 }
 
 function currentPlugin(id: string): PluginInfo | undefined {
-  return plugins.value.find(p => p.id === id)
+  return adminPlugins.findPlugin(id)
 }
+
+function prunePendingCache() {
+  for (const id of Object.keys(pendingCache)) {
+    if (!currentPlugin(id)) delete pendingCache[id]
+  }
+}
+
+async function load(force = false) {
+  if (!force && adminPlugins.loaded) {
+    loadError.value = ''
+    prunePendingCache()
+    return
+  }
+  const seq = ++listReqSeq
+  loadError.value = ''
+  try {
+    await adminPlugins.refresh({ force })
+    if (!active || seq !== listReqSeq) return
+    prunePendingCache()
+  } catch (e: any) {
+    if (!active || seq !== listReqSeq) return
+    loadError.value = e?.message || '加载插件列表失败'
+    throw e
+  }
+}
+
+async function refreshFromButton() {
+  try {
+    await load(true)
+  } catch (e: any) {
+    message.error(e?.message || '加载插件列表失败')
+  }
+}
+let listReqSeq = 0
 
 function applyPendingWarning(id: string, name: string, warning?: string, pending?: boolean) {
   if (warning || pending) {
@@ -160,55 +170,58 @@ function applyPendingWarning(id: string, name: string, warning?: string, pending
 
 async function togglePlugin(plugin: PluginInfo, nextEnabled: boolean) {
   const id = plugin.id
-  if (toggling[id] || retryingCache[id]) return
-  toggling[id] = true
-  mutationSeq += 1
+  if (adminPlugins.isToggling(id) || retryingCache[id]) return
   let needResync = false
   try {
-    const res = await setPluginEnabled(id, nextEnabled)
-    const { plugin: updated, warning, cache_invalidation_pending } = unwrapPluginToggle(res)
-    const target = currentPlugin(id)
-    if (!target) return
-    if (updated) Object.assign(target, updated)
-    else target.enabled = nextEnabled
-    applyPendingWarning(id, target.name, warning, cache_invalidation_pending)
-    if (!warning && !cache_invalidation_pending) {
-      message.success(nextEnabled ? `已启用 ${target.name}` : `已禁用 ${target.name}`)
+    // The store performs the PUT and updates shared state regardless of which
+    // route initiated the toggle; local flags only gate this page's UI feedback.
+    const outcome = await adminPlugins.togglePlugin(id, nextEnabled)
+    if (outcome.stale || !active) return
+    const name = outcome.plugin?.name || currentPlugin(id)?.name || plugin.name || id
+    applyPendingWarning(id, name, outcome.warning, outcome.cache_invalidation_pending)
+    if (!outcome.warning && !outcome.cache_invalidation_pending) {
+      message.success(nextEnabled ? `已启用 ${name}` : `已禁用 ${name}`)
     }
   } catch (e: any) {
+    if (!active) return
     message.error(e?.message || '切换插件状态失败')
     needResync = true
-  } finally {
-    toggling[id] = false
-    mutationSeq += 1
   }
-  if (needResync) {
-    await load()
+  if (needResync && active) {
+    try {
+      await load(true)
+    } catch (e: any) {
+      if (active) message.error(e?.message || '加载插件列表失败')
+    }
   }
 }
 
 async function retryCache(plugin: PluginInfo) {
   const id = plugin.id
-  if (retryingCache[id] || toggling[id]) return
+  if (retryingCache[id] || adminPlugins.isToggling(id)) return
   retryingCache[id] = true
-  mutationSeq += 1
   try {
     await clearStrm302Cache()
     delete pendingCache[id]
-    message.success('缓存清理已重试完成')
+    if (active) message.success('缓存清理已重试完成')
   } catch (e: any) {
-    message.error(e?.message || '重试清理缓存失败')
+    if (active) message.error(e?.message || '重试清理缓存失败')
   } finally {
     retryingCache[id] = false
-    mutationSeq += 1
   }
 }
-
 
 function openDetail(id: string) {
   router.push({ name: 'admin-plugin-detail', params: { id } })
 }
 
 defineExpose({ load })
-onMounted(load)
+onMounted(() => {
+  load().catch((e: any) => {
+    if (active) message.error(e?.message || '加载插件列表失败')
+  })
+})
+onBeforeUnmount(() => {
+  active = false
+})
 </script>

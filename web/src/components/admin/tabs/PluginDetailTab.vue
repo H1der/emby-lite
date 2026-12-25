@@ -92,17 +92,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NButton, NSpin, NSwitch, NTag, useMessage } from 'naive-ui'
 import IconArrowLeft from '~icons/lucide/arrow-left'
-import {
-  clearStrm302Cache,
-  getPlugin,
-  setPluginEnabled,
-  unwrapPluginToggle,
-  type PluginInfo,
-} from '../../../api/client'
+import { clearStrm302Cache, type PluginInfo } from '../../../api/client'
+import { useAdminPluginsStore } from '../../../stores/adminPlugins'
 import DanmakuTab from './DanmakuTab.vue'
 import AdminStrm302Panel from '../../AdminStrm302Panel.vue'
 import AdminMediaInfoCard from './AdminMediaInfoCard.vue'
@@ -112,18 +107,24 @@ const router = useRouter()
 const message = useMessage()
 
 const pluginId = computed(() => String(route.params.id || ''))
-const plugin = ref<PluginInfo | null>(null)
+const adminPlugins = useAdminPluginsStore()
+// Store is the single source of truth for plugin state, so a toggle committed
+// elsewhere (e.g. on the plugin list) reflects here live. Local fallback only
+// bridges the brief window before the store hydrated for this id.
+const fallbackPlugin = ref<PluginInfo | null>(null)
+const storePlugin = computed(() => adminPlugins.findPlugin(pluginId.value))
+const plugin = computed<PluginInfo | null>(() => storePlugin.value ?? fallbackPlugin.value)
 const loading = ref(false)
-const switching = ref(false)
 const loadError = ref('')
 const notFound = ref(false)
+const switching = computed(() => adminPlugins.isToggling(pluginId.value))
 
 const pendingWarning = ref('')
 const retryingCache = ref(false)
 let requestSeq = 0
-let mutationSeq = 0
 let toggleToken = 0
 let retryToken = 0
+let active = true
 const danmakuRef = ref<InstanceType<typeof DanmakuTab> | null>(null)
 const strm302Ref = ref<InstanceType<typeof AdminStrm302Panel> | null>(null)
 const mediainfoRef = ref<InstanceType<typeof AdminMediaInfoCard> | null>(null)
@@ -157,15 +158,12 @@ function goBack() {
 }
 
 async function load() {
-  if (switching.value || retryingCache.value) return
   const id = pluginId.value
   const seq = ++requestSeq
-  const mseq = mutationSeq
-  const isStale = () => seq !== requestSeq || mseq !== mutationSeq || pluginId.value !== id
   pendingWarning.value = ''
   if (!id) {
     notFound.value = true
-    plugin.value = null
+    fallbackPlugin.value = null
     loading.value = false
     return
   }
@@ -173,14 +171,23 @@ async function load() {
   loadError.value = ''
   notFound.value = false
   try {
-    const info = await getPlugin(id)
-    if (isStale()) return
-    plugin.value = info
+    const result = await adminPlugins.fetchPluginDetail(id)
+    if (!active || seq !== requestSeq || pluginId.value !== id) return
+    if (result.stale) {
+      // A newer write (toggle/upsert) landed while this GET was in flight.
+      // Never overwrite it; just derive what we can from the store.
+      if (result.plugin) fallbackPlugin.value = result.plugin
+    } else if (result.plugin) {
+      fallbackPlugin.value = result.plugin
+    } else {
+      notFound.value = true
+      fallbackPlugin.value = null
+    }
   } catch (e: any) {
-    if (isStale()) return
+    if (!active || seq !== requestSeq || pluginId.value !== id) return
     if (e?.status === 404) {
       notFound.value = true
-      plugin.value = null
+      fallbackPlugin.value = null
     } else {
       loadError.value = e?.message || '加载插件信息失败'
       message.error(loadError.value)
@@ -188,7 +195,7 @@ async function load() {
   } finally {
     if (seq === requestSeq && pluginId.value === id) loading.value = false
   }
-  if (isStale()) return
+  if (!active || seq !== requestSeq || pluginId.value !== id) return
   await reloadChild(seq, id)
 }
 
@@ -203,94 +210,75 @@ async function reloadChild(seq = requestSeq, id = pluginId.value) {
   }
 }
 
-
 async function toggleEnabled(next: boolean) {
   const current = plugin.value
-  if (!current || switching.value || retryingCache.value) return
+  if (!current || adminPlugins.isToggling(current.id) || retryingCache.value) return
   const id = current.id
   const token = ++toggleToken
-  mutationSeq += 1
-  switching.value = true
   let needResync = false
   try {
-    const res = await setPluginEnabled(id, next)
-    if (token !== toggleToken || pluginId.value !== id) return
-    const { plugin: updated, warning, cache_invalidation_pending } = unwrapPluginToggle(res)
-    const target = plugin.value
-    if (!target || target.id !== id) return
-    if (updated) Object.assign(target, updated)
-    else target.enabled = next
-    if (warning || cache_invalidation_pending) {
-      pendingWarning.value = warning
-        ? `状态已切换，但存在待重试清理：${warning}`
+    // The store executes the PUT and writes shared state even if the user
+    // navigates away mid-flight; local token only gates this page's feedback.
+    const outcome = await adminPlugins.togglePlugin(id, next)
+    if (!active || token !== toggleToken || pluginId.value !== id || outcome.stale) return
+    const name = outcome.plugin?.name || plugin.value?.name || id
+    if (outcome.warning || outcome.cache_invalidation_pending) {
+      pendingWarning.value = outcome.warning
+        ? `状态已切换，但存在待重试清理：${outcome.warning}`
         : '状态已切换，但缓存清理待重试，可点击重试清理缓存'
       message.warning(pendingWarning.value)
     } else {
       pendingWarning.value = ''
-      message.success(next ? `已启用 ${target.name}` : `已禁用 ${target.name}`)
+      message.success(next ? `已启用 ${name}` : `已禁用 ${name}`)
     }
   } catch (e: any) {
-    if (token !== toggleToken || pluginId.value !== id) return
+    if (!active || token !== toggleToken || pluginId.value !== id) return
     message.error(e?.message || '切换插件状态失败')
     needResync = true
-  } finally {
-    if (token === toggleToken) {
-      switching.value = false
-      mutationSeq += 1
-    }
   }
-  if (needResync && token === toggleToken && pluginId.value === id) {
+  if (needResync && active && token === toggleToken && pluginId.value === id) {
     // Resync with the persisted state so the master switch never lies.
-    const seq = ++requestSeq
-    const rseq = mutationSeq
-    try {
-      const latest = await getPlugin(id)
-      if (seq === requestSeq && rseq === mutationSeq && pluginId.value === id) {
-        plugin.value = latest
-      }
-    } catch {
-      // keep previous snapshot; user can refresh
-    }
+    await load()
   }
 }
 
 async function retryPendingCache() {
   const current = plugin.value
-  if (!current || retryingCache.value || switching.value) return
+  if (!current || retryingCache.value || adminPlugins.isToggling(current.id)) return
   const id = current.id
   const token = ++retryToken
-  mutationSeq += 1
   retryingCache.value = true
   try {
     await clearStrm302Cache()
-    if (token !== retryToken || pluginId.value !== id) return
+    if (!active || token !== retryToken || pluginId.value !== id) return
     pendingWarning.value = ''
     message.success('缓存清理已重试完成')
   } catch (e: any) {
-    if (token === retryToken && pluginId.value === id) {
+    if (active && token === retryToken && pluginId.value === id) {
       message.error(e?.message || '重试清理缓存失败')
     }
   } finally {
-    if (token === retryToken) {
-      retryingCache.value = false
-      mutationSeq += 1
-    }
+    if (token === retryToken) retryingCache.value = false
   }
 }
 
 watch(pluginId, () => {
   requestSeq += 1
-  mutationSeq += 1
   toggleToken += 1
   retryToken += 1
-  plugin.value = null
+  fallbackPlugin.value = null
   loadError.value = ''
   pendingWarning.value = ''
-  switching.value = false
+  notFound.value = false
   retryingCache.value = false
-  load()
+  void load()
 })
 
 defineExpose({ load })
-onMounted(load)
+onMounted(() => {
+  void load()
+})
+onBeforeUnmount(() => {
+  active = false
+})
 </script>

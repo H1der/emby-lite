@@ -5,15 +5,23 @@
       <div class="min-w-0">
         <nav aria-label="后台位置" class="flex items-center gap-1.5 text-xs text-ink-muted mb-1">
           <span>管理控制台</span>
-          <template v-if="!activeSection.isDirect">
+          <template v-if="pluginDetailId">
             <span aria-hidden="true">/</span>
-            <span>{{ activeSection.group.label }}</span>
+            <span>插件管理</span>
+            <span aria-hidden="true">/</span>
+            <span class="text-ink-secondary font-medium">{{ pluginDetailName }}</span>
           </template>
-          <span aria-hidden="true">/</span>
-          <span class="text-ink-secondary font-medium">{{ activeSection.item.label }}</span>
+          <template v-else>
+            <template v-if="!activeSection.isDirect">
+              <span aria-hidden="true">/</span>
+              <span>{{ activeSection.group.label }}</span>
+            </template>
+            <span aria-hidden="true">/</span>
+            <span class="text-ink-secondary font-medium">{{ activeSection.item.label }}</span>
+          </template>
         </nav>
-        <h1 class="text-xl sm:text-2xl font-bold text-ink tracking-tight">{{ activeSection.item.label }}</h1>
-        <p class="text-xs text-ink-muted mt-0.5">{{ activeSection.item.description }}</p>
+        <h1 class="text-xl sm:text-2xl font-bold text-ink tracking-tight">{{ headerTitle }}</h1>
+        <p class="text-xs text-ink-muted mt-0.5">{{ headerDescription }}</p>
       </div>
       <div class="flex items-center gap-2 shrink-0">
         <n-button size="small" secondary @click="refreshActiveSection">刷新当前页</n-button>
@@ -44,10 +52,12 @@ import { apiFetch, getToken, invalidateApiCache } from '../api/client'
 import { provideAdminData } from '../composables/useAdminData'
 import { findAdminSection, type AdminSectionKey } from '../components/admin/adminMenu'
 import { useAdminUiStore } from '../stores/adminUi'
+import { useAdminPluginsStore } from '../stores/adminPlugins'
 
 const message = useMessage()
 const route = useRoute()
 const adminUi = useAdminUiStore()
+const adminPlugins = useAdminPluginsStore()
 
 const adminData = provideAdminData()
 const {
@@ -64,6 +74,23 @@ const {
 const activeSection = computed(() => findAdminSection(route.meta.adminSection))
 const activeSectionKey = computed<AdminSectionKey>(() => activeSection.value.item.key)
 
+const pluginDetailId = computed(() =>
+  route.name === 'admin-plugin-detail' ? String(route.params.id || '') : '',
+)
+const pluginDetailInfo = computed(() =>
+  pluginDetailId.value ? adminPlugins.findPlugin(pluginDetailId.value) : undefined,
+)
+const pluginDetailName = computed(
+  () => pluginDetailInfo.value?.name || pluginDetailId.value || '插件配置',
+)
+const headerTitle = computed(() =>
+  pluginDetailId.value ? pluginDetailName.value : activeSection.value.item.label,
+)
+const headerDescription = computed(() =>
+  pluginDetailId.value
+    ? pluginDetailInfo.value?.description || '插件配置'
+    : activeSection.value.item.description,
+)
 const loadedSections = reactive<Record<string, boolean>>({})
 const activePanelRef = ref<any>(null)
 let evtSource: EventSource | null = null
@@ -101,9 +128,11 @@ async function ensureSectionLoaded(sectionKey: AdminSectionKey, force = false) {
       await adminData.loadScraperTab()
       if (force) await activePanelRef.value?.load?.()
       break
+    case 'plugins':
+      if (force) await activePanelRef.value?.load?.(true)
+      break
     case 'media-files':
     case 'playback-display':
-    case 'plugins':
     case 'access-sessions':
     case 'access-api-keys':
     case 'ops-logs':
@@ -129,8 +158,12 @@ async function ensureSectionLoaded(sectionKey: AdminSectionKey, force = false) {
 }
 
 async function refreshActiveSection() {
-  await ensureSectionLoaded(activeSectionKey.value, true)
-  message.success('已刷新')
+  try {
+    await ensureSectionLoaded(activeSectionKey.value, true)
+    message.success('已刷新')
+  } catch (e: any) {
+    message.error(e?.message || '刷新失败')
+  }
 }
 
 async function scanAll() {
@@ -194,6 +227,9 @@ watch(
 )
 
 onMounted(() => {
+  void adminPlugins.refresh().catch(() => {
+    // List/detail panels surface load failures with their own retry UI.
+  })
   ensureSectionLoaded(activeSectionKey.value)
   warmSidebarBadges()
   connectSSE()
