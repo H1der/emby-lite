@@ -313,7 +313,6 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 		}
 	}
 
-
 	isInitialScan := lib.LastScannedAt == nil
 	var addedItemIDs []string
 	var removedSnaps []RemovedItemSnapshot
@@ -495,7 +494,7 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 
 	mergedTotal := 0
 	if scanErr == nil && (lib.AutoMergeVersions || lib.AutoGroupSeries) && (stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 || stats.ItemsMoved > 0 || stats.ItemsRemoved > 0) {
-		if cStats, cErr := ConsolidateLibrary(s.db, lib.ID); cErr != nil {
+		if cStats, cErr := s.consolidateLibrary(lib.ID); cErr != nil {
 			slog.Warn("partial scan consolidation warning", "library", lib.Name, "err", cErr)
 		} else if cStats != nil {
 			stats.SeriesMerged = cStats.SeriesMerged

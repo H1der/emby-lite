@@ -35,21 +35,21 @@ func TestPhase2IntroSkipEndToEnd(t *testing.T) {
 
 	// 2. Configure introskip via Admin API (verify secrets are write-only)
 	putCfg := doJSON(t, h, http.MethodPut, "/api/admin/introskip/config", token, map[string]any{
-		"enable_introdb":                      true,
-		"introdb_api_key":                     "introdb-key-xyz",
-		"enable_theintrodb":                   true,
-		"theintrodb_api_key":                  "theintrodb-key-xyz",
-		"filter_plain_chapters":               true,
-		"enable_intro_marker":                 true,
-		"intro_marker_mode":                   "FillMissing",
-		"enable_credits_marker":               true,
-		"credits_marker_mode":                 "FillMissing",
-		"min_opening_plot_duration_seconds":   60,
-		"max_intro_duration_seconds":          180,
-		"max_credits_duration_seconds":        300,
-		"intro_detection_fingerprint_minutes": 10,
+		"enable_introdb":                       true,
+		"introdb_api_key":                      "introdb-key-xyz",
+		"enable_theintrodb":                    true,
+		"theintrodb_api_key":                   "theintrodb-key-xyz",
+		"filter_plain_chapters":                true,
+		"enable_intro_marker":                  true,
+		"intro_marker_mode":                    "FillMissing",
+		"enable_credits_marker":                true,
+		"credits_marker_mode":                  "FillMissing",
+		"min_opening_plot_duration_seconds":    60,
+		"max_intro_duration_seconds":           180,
+		"max_credits_duration_seconds":         300,
+		"intro_detection_fingerprint_minutes":  10,
 		"intro_detection_max_concurrent_count": 2,
-		"submit_window_days":                  7,
+		"submit_window_days":                   7,
 	})
 	if putCfg.Code != http.StatusOK {
 		t.Fatalf("PUT introskip config failed: %d %s", putCfg.Code, putCfg.Body.String())

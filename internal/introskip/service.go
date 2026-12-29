@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"emby-lite/internal/database"
+	"emby-lite/internal/featuregate"
 	"emby-lite/internal/model"
 	"emby-lite/internal/nativeprobe"
 )
@@ -44,6 +45,12 @@ type Service struct {
 	strmResolver STRMResolveFunc
 	fpSem        chan struct{}
 	onUpdate     MarkerUpdateHook
+
+	enabledGate func() bool
+
+	// testHookAfterChapterRead lets concurrency tests park automatic chapter
+	// mapping after the chapter read and before the pre-write cancellation check.
+	testHookAfterChapterRead func()
 
 	monitor *sessionMonitor
 }
@@ -91,6 +98,32 @@ func (s *Service) SetMarkerUpdateHook(fn MarkerUpdateHook) {
 	s.mu.Lock()
 	s.onUpdate = fn
 	s.mu.Unlock()
+}
+
+// SetEnabledGate attaches the MediaInfoKeeper master switch. When off, only
+// automatic detection/lookup/sharing stops; manual intro markers and their
+// read APIs remain fully available.
+func (s *Service) SetEnabledGate(fn func() bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.enabledGate = fn
+	s.mu.Unlock()
+	if fn != nil && !fn() {
+		s.ClearRuntimeState()
+	}
+}
+
+// Enabled reports whether automatic intro/credits detection is active.
+func (s *Service) Enabled() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	fn := s.enabledGate
+	s.mu.RUnlock()
+	return fn == nil || fn()
 }
 
 func (s *Service) emitMarkerUpdate(ev MarkerUpdateEvent) {
@@ -234,7 +267,7 @@ func (s *Service) SavePublicConfig(in PublicConfig) (PublicConfig, error) {
 
 // FilterChaptersIfEnabled strips generic auto-numbered chapters when FilterPlainChapters is active.
 func (s *Service) FilterChaptersIfEnabled(chapters []model.ItemChapter) []model.ItemChapter {
-	if !s.GetConfig().FilterPlainChapters {
+	if !s.Enabled() || !s.GetConfig().FilterPlainChapters {
 		return chapters
 	}
 	return FilterPlainChapterRows(chapters)
@@ -242,21 +275,63 @@ func (s *Service) FilterChaptersIfEnabled(chapters []model.ItemChapter) []model.
 
 // OnPlaybackEvent delegates Emby playback reports to the play-behavior auto-marker.
 func (s *Service) OnPlaybackEvent(kind, eventName, playSessionID string, user *model.User, item *model.Item, posTicks int64, isPaused bool) {
+	if !s.Enabled() {
+		// Disabled playback reports are cleanup-only: never mark, and never let a
+		// stop/pause from a previous enabled epoch leak a stale session.
+		if s.monitor != nil {
+			s.monitor.ResetRuntimeState()
+		}
+		return
+	}
 	if s.monitor != nil {
 		s.monitor.OnPlaybackEvent(kind, eventName, playSessionID, user, item, posTicks, isPaused)
 	}
 }
 
+// ClearRuntimeState drops all automatic playback-learning sessions/throttles and
+// advances the generation so stale callbacks cannot write markers after disable.
+// Manual intro markers and persisted data are untouched.
+func (s *Service) ClearRuntimeState() {
+	if s == nil || s.monitor == nil {
+		return
+	}
+	s.monitor.ResetRuntimeState()
+}
+
 // ApplyEmbeddedChaptersForItem inspects an item's stored ItemChapters (or provided probe chapters)
 // and writes chapter_map intro/credits markers if OP/ED/Intro/Credits keywords are matched.
 func (s *Service) ApplyEmbeddedChaptersForItem(item *model.Item, probeChapters []nativeprobe.ChapterInfo) bool {
+	changed, err := s.applyEmbeddedChaptersForItem(context.Background(), item, probeChapters)
+	if err != nil && !errors.Is(err, featuregate.ErrDisabled) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		slog.Warn("apply embedded chapters failed", "item_id", item.ID, "err", err)
+	}
+	return changed
+}
+
+// applyEmbeddedChaptersForItem is the context-aware automatic chapter mapping
+// path. It checks cancellation after reading chapters and immediately before
+// UpsertItemMarkerContext, so a disabled/cancelled worker never writes.
+func (s *Service) applyEmbeddedChaptersForItem(ctx context.Context, item *model.Item, probeChapters []nativeprobe.ChapterInfo) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !s.Enabled() {
+		return false, featuregate.ErrDisabled
+	}
 	if s.db == nil || item == nil {
-		return false
+		return false, nil
 	}
 	chapters := probeChapters
 	if len(chapters) == 0 {
 		var rows []model.ItemChapter
-		if err := s.db.Read().Where("item_id = ?", item.ID).Order("index_num ASC").Find(&rows).Error; err == nil {
+		if err := s.db.Read().WithContext(ctx).Where("item_id = ?", item.ID).Order("index_num ASC").Find(&rows).Error; err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return false, ctxErr
+			}
+		} else {
 			for _, r := range rows {
 				chapters = append(chapters, nativeprobe.ChapterInfo{
 					StartSecs: float64(r.StartTicks) / 1e7,
@@ -265,12 +340,18 @@ func (s *Service) ApplyEmbeddedChaptersForItem(item *model.Item, probeChapters [
 			}
 		}
 	}
+	if hook := s.testHookAfterChapterRead; hook != nil {
+		hook()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if len(chapters) == 0 {
-		return false
+		return false, nil
 	}
 	introStart, introEnd, creditsStart, ok := ExtractMarkersFromChapters(chapters, float64(item.RuntimeTicks)/1e7)
 	if !ok {
-		return false
+		return false, nil
 	}
 	patch := MarkerPatch{
 		ItemID:            item.ID,
@@ -287,16 +368,30 @@ func (s *Service) ApplyEmbeddedChaptersForItem(item *model.Item, probeChapters [
 	if creditsStart > 0 {
 		patch.CreditsStartTicks = &creditsStart
 	}
-	changed, err := UpsertItemMarker(s.db, patch)
-	if err == nil && changed {
-		s.db.BumpLibraryRevision()
-		return true
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	return false
+	if !s.Enabled() {
+		return false, featuregate.ErrDisabled
+	}
+	changed, err := UpsertItemMarkerContext(ctx, s.db, patch)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
+		return false, err
+	}
+	if changed {
+		s.db.BumpLibraryRevision()
+	}
+	return changed, nil
 }
 
 // ScanItem runs embedded-chapter mapping and online IntroDB/TheIntroDB lookup for a single Movie or Episode.
 func (s *Service) ScanItem(ctx context.Context, itemID string) (bool, error) {
+	if !s.Enabled() {
+		return false, featuregate.ErrDisabled
+	}
 	if s.db == nil {
 		return false, errors.New("database unavailable")
 	}
@@ -304,9 +399,36 @@ func (s *Service) ScanItem(ctx context.Context, itemID string) (bool, error) {
 	if err := s.db.Read().Where("id = ? AND soft_deleted_at IS NULL", itemID).First(&item).Error; err != nil {
 		return false, err
 	}
-	changed := s.ApplyEmbeddedChaptersForItem(&item, nil)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !s.Enabled() {
+		return false, featuregate.ErrDisabled
+	}
+	changed, err := s.applyEmbeddedChaptersForItem(ctx, &item, nil)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
+		if errors.Is(err, featuregate.ErrDisabled) {
+			return false, err
+		}
+		slog.Warn("scan item chapter mapping failed", "item_id", item.ID, "err", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !s.Enabled() {
+		return false, featuregate.ErrDisabled
+	}
 	if _, ok := s.LookupOnlineMarkers(ctx, &item); ok {
 		changed = true
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !s.Enabled() {
+		return false, featuregate.ErrDisabled
 	}
 	return changed, nil
 }
@@ -314,6 +436,9 @@ func (s *Service) ScanItem(ctx context.Context, itemID string) (bool, error) {
 // ScanSeason runs chapter mapping, online IntroDB/TheIntroDB lookup, and FFmpeg audio fingerprint
 // pairwise matching across all episodes in a single TV season.
 func (s *Service) ScanSeason(ctx context.Context, seriesID string, seasonNum int, report ProgressFunc) (*SeasonScanStats, error) {
+	if !s.Enabled() {
+		return nil, featuregate.ErrDisabled
+	}
 	if s.db == nil {
 		return nil, errors.New("database unavailable")
 	}
@@ -338,12 +463,33 @@ func (s *Service) ScanSeason(ctx context.Context, seriesID string, seasonNum int
 		if ctx.Err() != nil {
 			return stats, ctx.Err()
 		}
+		if !s.Enabled() {
+			return stats, featuregate.ErrDisabled
+		}
 		ep := &episodes[i]
-		if s.ApplyEmbeddedChaptersForItem(ep, nil) {
+		changed, err := s.applyEmbeddedChaptersForItem(ctx, ep, nil)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return stats, ctxErr
+			}
+			if errors.Is(err, featuregate.ErrDisabled) {
+				return stats, err
+			}
+			slog.Warn("scan season chapter mapping failed", "episode_id", ep.ID, "err", err)
+		} else if changed {
 			stats.MatchedEpisodes++
+		}
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		if !s.Enabled() {
+			return stats, featuregate.ErrDisabled
 		}
 		if _, ok := s.LookupOnlineMarkers(ctx, ep); ok {
 			stats.MatchedEpisodes++
+		}
+		if err := ctx.Err(); err != nil {
+			return stats, err
 		}
 	}
 
@@ -363,12 +509,18 @@ func (s *Service) ScanSeason(ctx context.Context, seriesID string, seasonNum int
 		if ctx.Err() != nil {
 			return stats, ctx.Err()
 		}
+		if !s.Enabled() {
+			return stats, featuregate.ErrDisabled
+		}
 		var src model.MediaSource
 		if err := s.db.Read().Where("item_id = ?", episodes[i].ID).Order("height DESC, id ASC").First(&src).Error; err != nil {
 			continue
 		}
 		fp, err := s.extractEpisodeFingerprint(ctx, &src, cfg.IntroDetectionFingerprintMinutes)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return stats, ctxErr
+			}
 			slog.Debug("episode audio fingerprint skipped", "episode", episodes[i].Name, "err", err)
 			continue
 		}
@@ -425,6 +577,12 @@ func (s *Service) ScanSeason(ctx context.Context, seriesID string, seasonNum int
 		if len(votes[i]) == 0 {
 			continue
 		}
+		if ctx.Err() != nil {
+			return stats, ctx.Err()
+		}
+		if !s.Enabled() {
+			return stats, featuregate.ErrDisabled
+		}
 		// Pick highest-confidence consensus vote.
 		best := votes[i][0]
 		for _, v := range votes[i][1:] {
@@ -434,7 +592,7 @@ func (s *Service) ScanSeason(ctx context.Context, seriesID string, seasonNum int
 		}
 		startTicks := int64(best.startSecs * 1e7)
 		endTicks := int64(best.endSecs * 1e7)
-		changed, err := UpsertItemMarker(s.db, MarkerPatch{
+		changed, err := UpsertItemMarkerContext(ctx, s.db, MarkerPatch{
 			ItemID:            episodes[i].ID,
 			SeriesID:          episodes[i].SeriesID,
 			SeasonNum:         episodes[i].SeasonNum,
@@ -444,9 +602,22 @@ func (s *Service) ScanSeason(ctx context.Context, seriesID string, seasonNum int
 			Confidence:        best.conf,
 			AllowSamePriority: true,
 		})
-		if err == nil && changed {
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return stats, ctxErr
+			}
+			slog.Warn("season fingerprint marker write failed", "episode_id", episodes[i].ID, "err", err)
+			continue
+		}
+		if changed {
 			fpMatched++
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+	if !s.Enabled() {
+		return stats, featuregate.ErrDisabled
 	}
 	if fpMatched > 0 {
 		stats.MatchedEpisodes += fpMatched
@@ -459,6 +630,9 @@ func (s *Service) ScanSeason(ctx context.Context, seriesID string, seasonNum int
 
 // ScanSeries scans all seasons of a series (chapter map + online DB + audio fingerprint).
 func (s *Service) ScanSeries(ctx context.Context, seriesID string, report ProgressFunc) (int, error) {
+	if !s.Enabled() {
+		return 0, featuregate.ErrDisabled
+	}
 	if s.db == nil {
 		return 0, errors.New("database unavailable")
 	}
@@ -476,7 +650,10 @@ func (s *Service) ScanSeries(ctx context.Context, seriesID string, report Progre
 			return totalMatched, ctx.Err()
 		}
 		st, err := s.ScanSeason(ctx, seriesID, sn, nil)
-		if err == nil && st != nil {
+		if err != nil {
+			return totalMatched, err
+		}
+		if st != nil {
 			totalMatched += st.MatchedEpisodes
 		}
 		if report != nil {

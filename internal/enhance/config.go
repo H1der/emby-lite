@@ -147,8 +147,13 @@ func filterAllowed(in []string, allowed map[string]string) []string {
 type Service struct {
 	db *database.DB
 
-	mu  sync.RWMutex
-	cfg Config
+	mu          sync.RWMutex
+	cfg         Config
+	enabledGate func() bool
+
+	// persistMu serializes full PUT and partial PATCH saves (read-modify-write)
+	// so concurrent display-enhance and deep-delete panels can never lose fields.
+	persistMu sync.Mutex
 }
 
 func NewService(db *database.DB) *Service {
@@ -184,6 +189,67 @@ func (s *Service) Reload() {
 	s.mu.Unlock()
 }
 
+// SetEnabledGate attaches the MediaInfoKeeper master switch. Runtime consumers
+// must use EffectiveConfig so disabling the plugin immediately disables every
+// enhancement without touching the persisted settings.
+func (s *Service) SetEnabledGate(fn func() bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.enabledGate = fn
+	s.mu.Unlock()
+}
+
+// Enabled reports whether the MediaInfoKeeper master switch is on. A nil gate
+// defaults to enabled so standalone services and tests keep working.
+func (s *Service) Enabled() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	fn := s.enabledGate
+	s.mu.RUnlock()
+	return fn == nil || fn()
+}
+
+// DisabledConfig returns the neutral enhancement configuration used while the
+// MediaInfoKeeper plugin is disabled.
+func DisabledConfig() Config {
+	c := DefaultConfig()
+	c.EnablePlaybackMediaSourceName = false
+	c.EnableIntroMarkerCards = false
+	c.EnableEpisodeBackdropFallback = false
+	c.EnableEpisodeImageAspectRatioOptimize = false
+	c.HidePersonNoImage = false
+	c.HidePersonPreference = []string{}
+	c.EnablePinyinSortName = false
+	c.EnableSeriesTotalEpisodeCount = false
+	c.EnforceLibraryOrder = false
+	c.ExcludeOriginalTitleFromSearch = false
+	c.SearchScope = []string{}
+	c.MergeMultiVersion = false
+	c.MergeMoviesScope = "library"
+	c.MergeSeriesScope = "library"
+	c.EnableDeepDelete = false
+	c.DeepDeleteAllowedPaths = []string{}
+	c.EnableNotificationEnhance = false
+	c.TakeOverSystemLibraryNew = false
+	return c
+}
+
+// EffectiveConfig returns the persisted configuration while the plugin is
+// enabled, or a neutral all-disabled configuration while it is switched off.
+func (s *Service) EffectiveConfig() Config {
+	if s == nil {
+		return DisabledConfig()
+	}
+	if !s.Enabled() {
+		return DisabledConfig()
+	}
+	return s.GetConfig()
+}
+
 func (s *Service) GetConfig() Config {
 	if s == nil {
 		return DefaultConfig()
@@ -192,8 +258,43 @@ func (s *Service) GetConfig() Config {
 	defer s.mu.RUnlock()
 	return s.cfg
 }
-
 func (s *Service) SaveConfig(in Config) (Config, error) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	return s.saveConfigLocked(in)
+}
+
+// PatchConfig applies only the provided JSON fields onto the latest persisted
+// configuration under persistMu, preserving every omitted field. This is the
+// safe endpoint for panels sharing enhance.config (display enhancements vs deep
+// delete) so concurrent saves never overwrite each other's settings.
+func (s *Service) PatchConfig(patch map[string]json.RawMessage) (Config, error) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	cur := s.GetConfig()
+	base, err := json.Marshal(cur)
+	if err != nil {
+		return Config{}, err
+	}
+	merged := map[string]json.RawMessage{}
+	if err := json.Unmarshal(base, &merged); err != nil {
+		return Config{}, err
+	}
+	for k, v := range patch {
+		merged[k] = v
+	}
+	rawMerged, err := json.Marshal(merged)
+	if err != nil {
+		return Config{}, err
+	}
+	var next Config
+	if err := json.Unmarshal(rawMerged, &next); err != nil {
+		return Config{}, err
+	}
+	return s.saveConfigLocked(next)
+}
+
+func (s *Service) saveConfigLocked(in Config) (Config, error) {
 	norm := in.Normalize()
 	raw, err := json.Marshal(norm)
 	if err != nil {

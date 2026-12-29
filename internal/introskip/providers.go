@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"emby-lite/internal/database"
+	"emby-lite/internal/featuregate"
 	"emby-lite/internal/model"
 
 	"gorm.io/gorm/clause"
@@ -119,7 +120,17 @@ func getProviderCache(db *database.DB, provider, key string, dst any) bool {
 }
 
 func setProviderCache(db *database.DB, provider, key string, val any, ttl time.Duration) {
+	setProviderCacheContext(context.Background(), db, provider, key, val, ttl)
+}
+
+func setProviderCacheContext(ctx context.Context, db *database.DB, provider, key string, val any, ttl time.Duration) {
 	if db == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return
 	}
 	b, err := json.Marshal(val)
@@ -134,19 +145,41 @@ func setProviderCache(db *database.DB, provider, key string, val any, ttl time.D
 		ExpiresAt:   now.Add(ttl),
 		UpdatedAt:   now,
 	}
-	_ = db.Gorm.Clauses(clause.OnConflict{UpdateAll: true}).Create(&row).Error
+	if err := ctx.Err(); err != nil {
+		return
+	}
+	_ = db.Gorm.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(&row).Error
 }
 
 func invalidateProviderCache(db *database.DB, provider, key string) {
+	invalidateProviderCacheContext(context.Background(), db, provider, key)
+}
+
+func invalidateProviderCacheContext(ctx context.Context, db *database.DB, provider, key string) {
 	if db == nil {
 		return
 	}
-	_ = db.Gorm.Where("provider = ? AND cache_key = ?", provider, key).Delete(&model.ProviderCache{}).Error
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return
+	}
+	_ = db.Gorm.WithContext(ctx).Where("provider = ? AND cache_key = ?", provider, key).Delete(&model.ProviderCache{}).Error
 }
 
 // LookupOnlineMarkers queries enabled online marker providers (TheIntroDB then IntroDB) and
 // persists valid segments into intro_markers respecting source priority.
 func (s *Service) LookupOnlineMarkers(ctx context.Context, item *model.Item) (*LookupResult, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return &LookupResult{Reason: err.Error()}, false
+	}
+	if !s.Enabled() {
+		return &LookupResult{Reason: "mediainfo-keeper plugin disabled"}, false
+	}
 	if item == nil || (item.Type != "Movie" && item.Type != "Episode") {
 		return &LookupResult{Reason: "unsupported item type"}, false
 	}
@@ -159,21 +192,33 @@ func (s *Service) LookupOnlineMarkers(ctx context.Context, item *model.Item) (*L
 	var best *LookupResult
 	if cfg.EnableTheIntroDB {
 		res := s.lookupTheIntroDB(ctx, cfg, item, ident)
+		if err := ctx.Err(); err != nil {
+			return &LookupResult{Reason: err.Error()}, false
+		}
 		if res.Found {
 			best = res
 		}
 	}
 	if (best == nil || !best.Found) && cfg.EnableIntroDB && ident.MediaType == "tv" {
 		res := s.lookupIntroDB(ctx, cfg, item, ident)
+		if err := ctx.Err(); err != nil {
+			return &LookupResult{Reason: err.Error()}, false
+		}
 		if res.Found {
 			best = res
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return &LookupResult{Reason: err.Error()}, false
+	}
 	if best == nil || !best.Found {
 		return &LookupResult{Reason: "not found"}, false
 	}
+	if !s.Enabled() {
+		return best, false
+	}
 
-	changed, err := UpsertItemMarker(s.db, MarkerPatch{
+	changed, err := UpsertItemMarkerContext(ctx, s.db, MarkerPatch{
 		ItemID:            item.ID,
 		SeriesID:          item.SeriesID,
 		SeasonNum:         item.SeasonNum,
@@ -185,16 +230,22 @@ func (s *Service) LookupOnlineMarkers(ctx context.Context, item *model.Item) (*L
 		AllowSamePriority: false,
 	})
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return best, false
+		}
 		slog.Warn("failed to persist online intro marker", "item_id", item.ID, "source", best.Source, "err", err)
 		return best, false
 	}
-	if changed {
+	if changed && ctx.Err() == nil && s.Enabled() {
 		s.db.BumpLibraryRevision()
 	}
 	return best, changed
 }
 
 func (s *Service) lookupIntroDB(ctx context.Context, cfg Config, item *model.Item, ident itemIdentity) *LookupResult {
+	if err := ctx.Err(); err != nil {
+		return &LookupResult{Reason: err.Error()}
+	}
 	if ident.IMDBID == "" || ident.Season <= 0 || ident.Episode <= 0 {
 		return &LookupResult{Reason: "missing imdb/season/episode"}
 	}
@@ -220,10 +271,13 @@ func (s *Service) lookupIntroDB(ctx context.Context, cfg Config, item *model.Ite
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err := ctx.Err(); err != nil {
+		return &LookupResult{Reason: err.Error()}
+	}
 
 	if resp.StatusCode == http.StatusNotFound {
 		nf := LookupResult{Found: false, Reason: "404"}
-		setProviderCache(s.db, cacheProviderIntroDB, cacheKey, nf, providerCacheTTL)
+		setProviderCacheContext(ctx, s.db, cacheProviderIntroDB, cacheKey, nf, providerCacheTTL)
 		return &nf
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
@@ -264,11 +318,14 @@ func (s *Service) lookupIntroDB(ctx context.Context, cfg Config, item *model.Ite
 			res.Found = true
 		}
 	}
-	setProviderCache(s.db, cacheProviderIntroDB, cacheKey, res, providerCacheTTL)
+	setProviderCacheContext(ctx, s.db, cacheProviderIntroDB, cacheKey, res, providerCacheTTL)
 	return &res
 }
 
 func (s *Service) lookupTheIntroDB(ctx context.Context, cfg Config, item *model.Item, ident itemIdentity) *LookupResult {
+	if err := ctx.Err(); err != nil {
+		return &LookupResult{Reason: err.Error()}
+	}
 	if ident.TMDBID <= 0 && ident.TVDBID <= 0 && ident.IMDBID == "" {
 		return &LookupResult{Reason: "missing provider id"}
 	}
@@ -312,10 +369,13 @@ func (s *Service) lookupTheIntroDB(ctx context.Context, cfg Config, item *model.
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err := ctx.Err(); err != nil {
+		return &LookupResult{Reason: err.Error()}
+	}
 
 	if resp.StatusCode == http.StatusNotFound {
 		nf := LookupResult{Found: false, Reason: "404"}
-		setProviderCache(s.db, cacheProviderTheIntroDB, cacheKey, nf, providerCacheTTL)
+		setProviderCacheContext(ctx, s.db, cacheProviderTheIntroDB, cacheKey, nf, providerCacheTTL)
 		return &nf
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
@@ -369,7 +429,7 @@ func (s *Service) lookupTheIntroDB(ctx context.Context, cfg Config, item *model.
 			break
 		}
 	}
-	setProviderCache(s.db, cacheProviderTheIntroDB, cacheKey, res, providerCacheTTL)
+	setProviderCacheContext(ctx, s.db, cacheProviderTheIntroDB, cacheKey, res, providerCacheTTL)
 	return &res
 }
 
@@ -378,6 +438,9 @@ func (s *Service) lookupTheIntroDB(ctx context.Context, cfg Config, item *model.
 // Reads need no key on either provider, but submissions do, so a provider without
 // a key is skipped rather than failing the whole run.
 func (s *Service) SubmitRecentMarkers(ctx context.Context, days int, libraryIDs []string, report ProgressFunc) (*SubmitStats, error) {
+	if !s.Enabled() {
+		return nil, featuregate.ErrDisabled
+	}
 	if s.db == nil {
 		return &SubmitStats{}, nil
 	}
@@ -395,7 +458,7 @@ func (s *Service) SubmitRecentMarkers(ctx context.Context, days int, libraryIDs 
 		Item   model.Item        `gorm:"embedded;embeddedPrefix:it_"`
 	}
 
-	q := s.db.Read().Model(&model.IntroMarker{}).
+	q := s.db.Read().WithContext(ctx).Model(&model.IntroMarker{}).
 		Joins("JOIN items ON items.id = intro_markers.item_id").
 		Where("items.soft_deleted_at IS NULL AND items.type IN ?", []string{"Movie", "Episode"})
 	if days > 0 {
@@ -407,6 +470,12 @@ func (s *Service) SubmitRecentMarkers(ctx context.Context, days int, libraryIDs 
 	}
 	var markers []model.IntroMarker
 	if err := q.Order("intro_markers.updated_at DESC").Find(&markers).Error; err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -414,6 +483,9 @@ func (s *Service) SubmitRecentMarkers(ctx context.Context, days int, libraryIDs 
 	for i := range markers {
 		if ctx.Err() != nil {
 			return stats, ctx.Err()
+		}
+		if !s.Enabled() {
+			return stats, featuregate.ErrDisabled
 		}
 		mk := &markers[i]
 		var item model.Item
@@ -432,6 +504,9 @@ func (s *Service) SubmitRecentMarkers(ctx context.Context, days int, libraryIDs 
 
 		if theIntroKey != "" && mk.SubmittedTheIntroDBAt == nil {
 			ok, rl, err := s.submitToTheIntroDB(ctx, cfg, theIntroKey, &item, mk, ident)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return stats, ctxErr
+			}
 			if rl {
 				stats.RateLimited = true
 				break
@@ -439,7 +514,12 @@ func (s *Service) SubmitRecentMarkers(ctx context.Context, days int, libraryIDs 
 			if ok {
 				now := time.Now().UTC()
 				mk.SubmittedTheIntroDBAt = &now
-				_ = s.db.Gorm.Model(&model.IntroMarker{}).Where("id = ?", mk.ID).Update("submitted_the_intro_db_at", now).Error
+				if err := s.db.Gorm.WithContext(ctx).Model(&model.IntroMarker{}).Where("id = ?", mk.ID).Update("submitted_the_intro_db_at", now).Error; err != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return stats, ctxErr
+					}
+					return stats, err
+				}
 				submittedAny = true
 			} else if err != nil {
 				failedAny = true
@@ -448,6 +528,9 @@ func (s *Service) SubmitRecentMarkers(ctx context.Context, days int, libraryIDs 
 
 		if introKey != "" && mk.SubmittedIntroDBAt == nil && ident.MediaType == "tv" && ident.IMDBID != "" {
 			ok, rl, err := s.submitToIntroDB(ctx, cfg, introKey, &item, mk, ident)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return stats, ctxErr
+			}
 			if rl {
 				stats.RateLimited = true
 				break
@@ -455,7 +538,12 @@ func (s *Service) SubmitRecentMarkers(ctx context.Context, days int, libraryIDs 
 			if ok {
 				now := time.Now().UTC()
 				mk.SubmittedIntroDBAt = &now
-				_ = s.db.Gorm.Model(&model.IntroMarker{}).Where("id = ?", mk.ID).Update("submitted_intro_db_at", now).Error
+				if err := s.db.Gorm.WithContext(ctx).Model(&model.IntroMarker{}).Where("id = ?", mk.ID).Update("submitted_intro_db_at", now).Error; err != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return stats, ctxErr
+					}
+					return stats, err
+				}
 				submittedAny = true
 			} else if err != nil {
 				failedAny = true
@@ -474,11 +562,20 @@ func (s *Service) SubmitRecentMarkers(ctx context.Context, days int, libraryIDs 
 			report(i+1, len(markers), fmt.Sprintf("共享片头片尾：%d / %d（已提交 %d，跳过 %d，失败 %d）", i+1, len(markers), stats.Submitted, stats.Skipped, stats.Failed))
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
 	return stats, nil
 }
 
 func (s *Service) submitToIntroDB(ctx context.Context, cfg Config, apiKey string, item *model.Item, mk *model.IntroMarker, ident itemIdentity) (submitted bool, rateLimited bool, err error) {
 	postSeg := func(segType string, startSec, endSec float64) (bool, bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, false, err
+		}
+		if !s.Enabled() {
+			return false, false, featuregate.ErrDisabled
+		}
 		payload := map[string]any{
 			"segment_type": segType,
 			"imdb_id":      ident.IMDBID,
@@ -505,6 +602,9 @@ func (s *Service) submitToIntroDB(ctx context.Context, cfg Config, apiKey string
 
 		resp, doErr := s.httpClient().Do(req)
 		if doErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return false, false, ctxErr
+			}
 			return false, false, doErr
 		}
 		defer resp.Body.Close()
@@ -520,6 +620,9 @@ func (s *Service) submitToIntroDB(ctx context.Context, cfg Config, apiKey string
 
 	if mk.IntroEndTicks > mk.IntroStartTicks {
 		ok, rl, e := postSeg("intro", float64(mk.IntroStartTicks)/1e7, float64(mk.IntroEndTicks)/1e7)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return submitted, false, ctxErr
+		}
 		if rl {
 			return submitted, true, nil
 		}
@@ -531,6 +634,9 @@ func (s *Service) submitToIntroDB(ctx context.Context, cfg Config, apiKey string
 	}
 	if mk.CreditsStartTicks > 0 && item.RuntimeTicks > mk.CreditsStartTicks {
 		ok, rl, e := postSeg("outro", float64(mk.CreditsStartTicks)/1e7, float64(item.RuntimeTicks)/1e7)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return submitted, false, ctxErr
+		}
 		if rl {
 			return submitted, true, nil
 		}
@@ -542,7 +648,7 @@ func (s *Service) submitToIntroDB(ctx context.Context, cfg Config, apiKey string
 	}
 	if submitted {
 		cacheKey := fmt.Sprintf("%s&season=%d&episode=%d", ident.IMDBID, ident.Season, ident.Episode)
-		invalidateProviderCache(s.db, cacheProviderIntroDB, cacheKey)
+		invalidateProviderCacheContext(ctx, s.db, cacheProviderIntroDB, cacheKey)
 	}
 	return submitted, false, err
 }
@@ -556,6 +662,12 @@ func (s *Service) submitToTheIntroDB(ctx context.Context, cfg Config, apiKey str
 		return false, false, nil
 	}
 	postSeg := func(segment string, startMs int64, endMs *int64) (bool, bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, false, err
+		}
+		if !s.Enabled() {
+			return false, false, featuregate.ErrDisabled
+		}
 		payload := map[string]any{
 			"type":     ident.MediaType,
 			"segment":  segment,
@@ -594,6 +706,9 @@ func (s *Service) submitToTheIntroDB(ctx context.Context, cfg Config, apiKey str
 
 		resp, doErr := s.httpClient().Do(req)
 		if doErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return false, false, ctxErr
+			}
 			return false, false, doErr
 		}
 		defer resp.Body.Close()
@@ -614,6 +729,9 @@ func (s *Service) submitToTheIntroDB(ctx context.Context, cfg Config, apiKey str
 	if mk.IntroEndTicks > mk.IntroStartTicks {
 		endMs := mk.IntroEndTicks / 10000
 		ok, rl, e := postSeg("intro", mk.IntroStartTicks/10000, &endMs)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return submitted, false, ctxErr
+		}
 		if rl {
 			return submitted, true, nil
 		}
@@ -625,6 +743,9 @@ func (s *Service) submitToTheIntroDB(ctx context.Context, cfg Config, apiKey str
 	}
 	if mk.CreditsStartTicks > 0 {
 		ok, rl, e := postSeg("credits", mk.CreditsStartTicks/10000, nil)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return submitted, false, ctxErr
+		}
 		if rl {
 			return submitted, true, nil
 		}

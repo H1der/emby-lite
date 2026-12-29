@@ -399,12 +399,12 @@ func saveCoverBytes(a *AdminHandler, libID, kind, mime string, data []byte) stri
 // --- Intro & Credits Skip Markers ---
 
 type introMarkerPayload struct {
-	SeriesID          string  `json:"series_id"`
-	SeasonNum         int     `json:"season_num"`
-	ItemID            string  `json:"item_id"`
-	IntroStartSecs    float64 `json:"intro_start_secs"`
-	IntroEndSecs      float64 `json:"intro_end_secs"`
-	CreditsStartSecs  float64 `json:"credits_start_secs"`
+	SeriesID         string  `json:"series_id"`
+	SeasonNum        int     `json:"season_num"`
+	ItemID           string  `json:"item_id"`
+	IntroStartSecs   float64 `json:"intro_start_secs"`
+	IntroEndSecs     float64 `json:"intro_end_secs"`
+	CreditsStartSecs float64 `json:"credits_start_secs"`
 }
 
 // introMarkerRow is the enriched admin view of an IntroMarker: raw IDs are kept

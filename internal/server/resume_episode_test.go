@@ -411,7 +411,9 @@ func TestStrmPlaybackCompletionAndMergedResumeFiltering(t *testing.T) {
 		"kind":  "tvshows",
 		"paths": []string{filepath.Join(tmp, "tv")},
 	})
-	var tvLib struct{ ID string `json:"id"` }
+	var tvLib struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &tvLib)
 
 	rec = doJSON(t, h, http.MethodPost, "/api/admin/libraries", tok, map[string]any{
@@ -419,7 +421,9 @@ func TestStrmPlaybackCompletionAndMergedResumeFiltering(t *testing.T) {
 		"kind":  "movies",
 		"paths": []string{filepath.Join(tmp, "movies")},
 	})
-	var movLib struct{ ID string `json:"id"` }
+	var movLib struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &movLib)
 
 	now := time.Now().UTC()

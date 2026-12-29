@@ -38,6 +38,13 @@ func (c *ConsolidateStats) TotalMerged() int {
 // and multi-version Movies/Episodes (when library.AutoMergeVersions is enabled).
 // It is idempotent and safe to run after scanning, scraping, migration, or on demand.
 func ConsolidateLibrary(db *database.DB, libraryID string) (*ConsolidateStats, error) {
+	return ConsolidateLibraryWithEnhance(db, libraryID, true)
+}
+
+// ConsolidateLibraryWithEnhance is the explicit-gate entrypoint. Passing false
+// makes consolidation ignore the MediaInfoKeeper enhance.config merge scope so a
+// disabled plugin behaves identically to a clean default installation.
+func ConsolidateLibraryWithEnhance(db *database.DB, libraryID string, enhanceEnabled bool) (*ConsolidateStats, error) {
 	stats := &ConsolidateStats{LibraryID: libraryID}
 	if db == nil || libraryID == "" {
 		return stats, nil
@@ -59,7 +66,7 @@ func ConsolidateLibrary(db *database.DB, libraryID string) (*ConsolidateStats, e
 		}
 		if lib.AutoMergeVersions {
 			if lib.Kind == "movies" || lib.Kind == "mixed" {
-				if err := consolidateMoviesTx(tx, db.HasFTS5, &lib, stats); err != nil {
+				if err := consolidateMoviesTx(tx, db.HasFTS5, &lib, stats, enhanceEnabled); err != nil {
 					return err
 				}
 			}
@@ -606,7 +613,7 @@ func mergeSeriesItemTx(tx *gorm.DB, hasFTS bool, lib *model.Library, primary, du
 
 // --- Step 2: Multi-Version Movie Consolidation ---
 
-func consolidateMoviesTx(tx *gorm.DB, hasFTS bool, lib *model.Library, stats *ConsolidateStats) error {
+func consolidateMoviesTx(tx *gorm.DB, hasFTS bool, lib *model.Library, stats *ConsolidateStats, enhanceEnabled bool) error {
 	var movies []model.Item
 	if err := tx.Where("library_id = ? AND type = ? AND soft_deleted_at IS NULL AND disable_auto_merge = ?", lib.ID, "Movie", false).
 		Find(&movies).Error; err != nil || len(movies) < 2 {
@@ -629,8 +636,7 @@ func consolidateMoviesTx(tx *gorm.DB, hasFTS bool, lib *model.Library, stats *Co
 
 	libOpts := lib.EffectiveMetadataOptions()
 	folderScopeOnly := strings.EqualFold(strings.TrimSpace(libOpts.MergeMoviesScope), "folder")
-	if !folderScopeOnly && !strings.Contains(lib.MetadataOptionsJSON, `"merge_movies_scope"`) {
-		// Check global enhance.config fallback without creating a package cycle.
+	if enhanceEnabled && !folderScopeOnly && !strings.Contains(lib.MetadataOptionsJSON, `"merge_movies_scope"`) {
 		var setting model.Setting
 		if tx.Where("key = ?", "enhance.config").First(&setting).Error == nil && strings.TrimSpace(setting.Value) != "" {
 			var g struct {

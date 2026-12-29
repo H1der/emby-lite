@@ -123,6 +123,8 @@ type Service struct {
 	cfg               Config
 	strmResolver      STRMResolveFunc
 	onChaptersApplied func(item *model.Item, chapters []nativeprobe.ChapterInfo)
+	enabledHookMu     sync.RWMutex
+	onEnabledChange   func(enabled bool)
 
 	// Extraction worker queue
 	ctx              context.Context
@@ -302,6 +304,12 @@ func (s *Service) saveConfigLocked(in Config) (Config, error) {
 	s.refreshGate()
 	if wasEnabled && !norm.Enabled {
 		s.stopAllWork()
+	}
+	if wasEnabled != norm.Enabled {
+		if s.db != nil {
+			s.db.BumpLibraryRevision()
+		}
+		s.fireEnabledChange(norm.Enabled)
 	}
 	return norm, nil
 }

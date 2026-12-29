@@ -24,6 +24,7 @@ import (
 	"emby-lite/internal/discovery"
 	"emby-lite/internal/emby"
 	"emby-lite/internal/enhance"
+	"emby-lite/internal/featuregate"
 	"emby-lite/internal/files"
 	imgpipe "emby-lite/internal/image"
 	"emby-lite/internal/introskip"
@@ -152,15 +153,29 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	webhookDisp := webhook.NewDispatcher(db, cfg)
 	webhookDisp.SetHTTPClient(netProxyMgr.NewHTTPClient(10 * time.Second))
 	webhookDisp.SetTakeOverLibraryNewFunc(func() bool {
-		c := enhanceSvc.GetConfig()
+		c := enhanceSvc.EffectiveConfig()
 		return c.EnableNotificationEnhance && c.TakeOverSystemLibraryNew
 	})
 
 	introSkipSvc := introskip.NewService(db, cfg.Storage.DataDir, cfg.Media.FFmpegPath)
 	introSkipSvc.SetHTTPClient(netProxyMgr.NewHTTPClient(12 * time.Second))
 	introSkipSvc.SetSTRMResolver(strmProbeResolve)
+	// All migrated feature runtime behavior follows MediaInfoKeeper's master switch.
+	introSkipSvc.SetEnabledGate(mediaInfoSvc.Enabled)
+	enhanceSvc.SetEnabledGate(mediaInfoSvc.Enabled)
+	logMgr.SetEnabledGate(mediaInfoSvc.Enabled)
+	scraperSvc.SetEnhanceEnabledGate(mediaInfoSvc.Enabled)
+	scanSvc.SetEnhanceEnabledGate(mediaInfoSvc.Enabled)
+	migSvc.SetEnhanceEnabledGate(mediaInfoSvc.Enabled)
+	// On plugin disable, clear in-flight automatic playback-learning sessions and
+	// throttles immediately so stop reports from the old epoch cannot write markers.
+	mediaInfoSvc.SetEnabledChangeHook(func(enabled bool) {
+		if !enabled {
+			introSkipSvc.ClearRuntimeState()
+		}
+	})
 	introSkipSvc.SetMarkerUpdateHook(func(ev introskip.MarkerUpdateEvent) {
-		if ev.Item == nil {
+		if !mediaInfoSvc.Enabled() || ev.Item == nil {
 			return
 		}
 		title := fmt.Sprintf("片头片尾打标更新：%s", ev.Item.Name)
@@ -174,7 +189,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	scanSvc.SetLibraryChangeHook(func(libraryID string, addedItemIDs []string, removed []scanner.RemovedItemSnapshot) {
 		if len(addedItemIDs) > 0 {
 			webhookDisp.EmitLibraryAdded(libraryID, addedItemIDs)
-			if enhanceSvc.GetConfig().EnableNotificationEnhance {
+			if enhanceSvc.EffectiveConfig().EnableNotificationEnhance {
 				emitFavoritesUpdateForAddedEpisodes(db, webhookDisp, libraryID, addedItemIDs)
 			}
 			var lib model.Library
@@ -189,7 +204,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 						}
 					}
 				}
-				if opts.IngestScanIntro || introSkipSvc.GetConfig().ScanIntroOnFavorite {
+				if introSkipSvc.Enabled() && (opts.IngestScanIntro || introSkipSvc.GetConfig().ScanIntroOnFavorite) {
 					var addedEps []model.Item
 					_ = db.Read().Where("id IN ? AND type = 'Episode' AND soft_deleted_at IS NULL", addedItemIDs).Find(&addedEps).Error
 					seenSeasons := make(map[string]bool)
@@ -377,95 +392,6 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		})
 		return err
 	})
-	taskQueue.Register("scan_intro", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
-		var p struct {
-			ItemID    string `json:"item_id"`
-			SeriesID  string `json:"series_id"`
-			SeasonNum *int   `json:"season_num"`
-			LibraryID string `json:"library_id"`
-		}
-		_ = json.Unmarshal(payload, &p)
-		switch {
-		case p.ItemID != "":
-			matched, err := introSkipSvc.ScanItem(ctx, p.ItemID)
-			if err == nil {
-				if matched {
-					report(1, 1, "单条目片头扫描完成：已更新标记")
-				} else {
-					report(1, 1, "单条目片头扫描完成：未发现新标记")
-				}
-			}
-			return err
-		case p.SeriesID != "" && p.SeasonNum != nil:
-			st, err := introSkipSvc.ScanSeason(ctx, p.SeriesID, *p.SeasonNum, func(progress, total int, msg string) {
-				report(progress, total, msg)
-			})
-			if err == nil && st != nil {
-				report(st.EpisodesTotal, st.EpisodesTotal, fmt.Sprintf("季片头扫描完成：命中 %d 集（指纹 %d 集）", st.MatchedEpisodes, st.Fingerprinted))
-			}
-			return err
-		case p.SeriesID != "":
-			matched, err := introSkipSvc.ScanSeries(ctx, p.SeriesID, func(progress, total int, msg string) {
-				report(progress, total, msg)
-			})
-			if err == nil {
-				report(1, 1, fmt.Sprintf("剧集片头扫描完成：共命中 %d 集", matched))
-			}
-			return err
-		case p.LibraryID != "":
-			var seriesIDs []string
-			_ = db.Read().Model(&model.Item{}).
-				Where("library_id = ? AND type = 'Series' AND soft_deleted_at IS NULL", p.LibraryID).
-				Pluck("id", &seriesIDs).Error
-			totalMatched := 0
-			for idx, sid := range seriesIDs {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				m, _ := introSkipSvc.ScanSeries(ctx, sid, nil)
-				totalMatched += m
-				report(idx+1, len(seriesIDs), fmt.Sprintf("媒体库片头扫描：%d / %d 部剧（命中 %d 集）", idx+1, len(seriesIDs), totalMatched))
-			}
-			return nil
-		default:
-			return nil
-		}
-	})
-	taskQueue.Register("submit_intro_markers", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
-		var p struct {
-			Days       int      `json:"days"`
-			LibraryIDs []string `json:"library_ids"`
-		}
-		_ = json.Unmarshal(payload, &p)
-		st, err := introSkipSvc.SubmitRecentMarkers(ctx, p.Days, p.LibraryIDs, func(progress, total int, msg string) {
-			report(progress, total, msg)
-		})
-		if err == nil && st != nil {
-			report(st.Total, st.Total, fmt.Sprintf("片头片尾共享完成：已提交 %d，跳过 %d，失败 %d", st.Submitted, st.Skipped, st.Failed))
-		}
-		return err
-	})
-	taskQueue.Register("refresh_recent_metadata", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
-		opts := scraperSvc.GetRecentRefreshConfig()
-		_ = json.Unmarshal(payload, &opts)
-		st, err := scraperSvc.RefreshRecentMetadata(ctx, opts, func(progress, total int, msg string) {
-			report(progress, total, msg)
-		})
-		if err == nil && st != nil {
-			report(st.Total, st.Total, fmt.Sprintf("最近入库元数据刷新完成：刷新 %d，剧集 %d，跳过 %d，失败 %d", st.Refreshed, st.EpisodesRefreshed, st.Skipped, st.Failed))
-		}
-		return err
-	})
-	taskQueue.Register("maintain_database", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
-		rep, err := enhanceSvc.MaintainDatabase(ctx, func(progress, total int, msg string) {
-			report(progress, total, msg)
-		})
-		if err == nil && rep != nil {
-			report(rep.ItemsProcessed, rep.ItemsProcessed, fmt.Sprintf("数据库维护完成：更新排序 %d，失效图片 %d，合并重复演职员 %d",
-				rep.SortNamesUpdated, rep.BrokenImagesRemoved, rep.DuplicatePeopleRemoved))
-		}
-		return err
-	})
 	taskQueue.Register("migrate_emby", func(ctx context.Context, payload []byte, report task.ProgressReporter) error {
 		var req migration.EmbyMigrationRequest
 		if err := json.Unmarshal(payload, &req); err != nil {
@@ -578,7 +504,138 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	// state, admin routes, web routes and background tasks are wired through one
 	// manager instead of being assembled ad hoc below.
 	pluginMgr := plugin.NewManager(db)
-	registerPlugin(pluginMgr, withRoutes(mediainfo.NewPlugin(mediaInfoSvc), adminHandler.registerMediaInfoAdminRoutes, nil))
+	mediaInfoPlugin := mediainfo.NewPlugin(mediaInfoSvc)
+	mediaInfoPlugin.SetExtraTasks([]mediainfo.ExtraTask{
+		{
+			Type:        "scan_intro",
+			Description: "扫描片头片尾标记",
+			Handler: func(ctx context.Context, payload []byte, report plugin.ProgressReporter) error {
+				var p struct {
+					ItemID     string   `json:"item_id"`
+					SeriesID   string   `json:"series_id"`
+					SeasonNum  *int     `json:"season_num"`
+					LibraryID  string   `json:"library_id"`
+					LibraryIDs []string `json:"library_ids"`
+				}
+				_ = json.Unmarshal(payload, &p)
+				scanIntroLibraries := func(ctx context.Context, libIDs []string, report plugin.ProgressReporter) error {
+					totalMatched := 0
+					for li, libID := range libIDs {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						if !introSkipSvc.Enabled() {
+							return featuregate.ErrDisabled
+						}
+						var seriesIDs []string
+						if err := db.Read().WithContext(ctx).Model(&model.Item{}).
+							Where("library_id = ? AND type = 'Series' AND soft_deleted_at IS NULL", libID).
+							Pluck("id", &seriesIDs).Error; err != nil {
+							return err
+						}
+						for idx, sid := range seriesIDs {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+							if !introSkipSvc.Enabled() {
+								return featuregate.ErrDisabled
+							}
+							m, err := introSkipSvc.ScanSeries(ctx, sid, nil)
+							if err != nil {
+								return err
+							}
+							totalMatched += m
+							report(idx+1, len(seriesIDs), fmt.Sprintf("媒体库片头扫描：%d / %d 部剧（命中 %d 集）", idx+1, len(seriesIDs), totalMatched))
+						}
+						report(li+1, len(libIDs), fmt.Sprintf("媒体库片头扫描完成：%d / %d 个媒体库（命中 %d 集）", li+1, len(libIDs), totalMatched))
+					}
+					return nil
+				}
+				switch {
+				case p.ItemID != "":
+					matched, err := introSkipSvc.ScanItem(ctx, p.ItemID)
+					if err == nil {
+						if matched {
+							report(1, 1, "单条目片头扫描完成：已更新标记")
+						} else {
+							report(1, 1, "单条目片头扫描完成：未发现新标记")
+						}
+					}
+					return err
+				case p.SeriesID != "" && p.SeasonNum != nil:
+					st, err := introSkipSvc.ScanSeason(ctx, p.SeriesID, *p.SeasonNum, func(progress, total int, msg string) {
+						report(progress, total, msg)
+					})
+					if err == nil && st != nil {
+						report(st.EpisodesTotal, st.EpisodesTotal, fmt.Sprintf("季片头扫描完成：命中 %d 集（指纹 %d 集）", st.MatchedEpisodes, st.Fingerprinted))
+					}
+					return err
+				case p.SeriesID != "":
+					matched, err := introSkipSvc.ScanSeries(ctx, p.SeriesID, func(progress, total int, msg string) {
+						report(progress, total, msg)
+					})
+					if err == nil {
+						report(1, 1, fmt.Sprintf("剧集片头扫描完成：共命中 %d 集", matched))
+					}
+					return err
+				case p.LibraryID != "":
+					return scanIntroLibraries(ctx, []string{p.LibraryID}, report)
+				case len(p.LibraryIDs) > 0:
+					return scanIntroLibraries(ctx, p.LibraryIDs, report)
+				default:
+					return fmt.Errorf("no scan target provided")
+				}
+			},
+		},
+		{
+			Type:        "submit_intro_markers",
+			Description: "共享片头片尾到 IntroDB / TheIntroDB",
+			Handler: func(ctx context.Context, payload []byte, report plugin.ProgressReporter) error {
+				var p struct {
+					Days       int      `json:"days"`
+					LibraryIDs []string `json:"library_ids"`
+				}
+				_ = json.Unmarshal(payload, &p)
+				st, err := introSkipSvc.SubmitRecentMarkers(ctx, p.Days, p.LibraryIDs, func(progress, total int, msg string) {
+					report(progress, total, msg)
+				})
+				if err == nil && st != nil {
+					report(st.Total, st.Total, fmt.Sprintf("片头片尾共享完成：已提交 %d，跳过 %d，失败 %d", st.Submitted, st.Skipped, st.Failed))
+				}
+				return err
+			},
+		},
+		{
+			Type:        "refresh_recent_metadata",
+			Description: "刷新最近入库元数据",
+			Handler: func(ctx context.Context, payload []byte, report plugin.ProgressReporter) error {
+				opts := scraperSvc.GetRecentRefreshConfig()
+				_ = json.Unmarshal(payload, &opts)
+				st, err := scraperSvc.RefreshRecentMetadata(ctx, opts, func(progress, total int, msg string) {
+					report(progress, total, msg)
+				})
+				if err == nil && st != nil {
+					report(st.Total, st.Total, fmt.Sprintf("最近入库元数据刷新完成：刷新 %d，剧集 %d，跳过 %d，失败 %d", st.Refreshed, st.EpisodesRefreshed, st.Skipped, st.Failed))
+				}
+				return err
+			},
+		},
+		{
+			Type:        "maintain_database",
+			Description: "一键数据库维护",
+			Handler: func(ctx context.Context, payload []byte, report plugin.ProgressReporter) error {
+				rep, err := enhanceSvc.MaintainDatabase(ctx, func(progress, total int, msg string) {
+					report(progress, total, msg)
+				})
+				if err == nil && rep != nil {
+					report(rep.ItemsProcessed, rep.ItemsProcessed, fmt.Sprintf("数据库维护完成：更新排序 %d，失效图片 %d，合并重复演职员 %d",
+						rep.SortNamesUpdated, rep.BrokenImagesRemoved, rep.DuplicatePeopleRemoved))
+				}
+				return err
+			},
+		},
+	})
+	registerPlugin(pluginMgr, withRoutes(mediaInfoPlugin, adminHandler.registerMediaInfoAdminRoutes, nil))
 	registerPlugin(pluginMgr, withRoutes(danmaku.NewPlugin(danmakuSvc), adminHandler.registerDanmakuAdminRoutes, adminHandler.registerDanmakuWebRoutes))
 	registerPlugin(pluginMgr, withRoutes(strm302.NewPlugin(strmMgr), adminHandler.registerSTRM302AdminRoutes, nil))
 	registerPlugin(pluginMgr, withRoutes(metatubePlugin, adminHandler.registerMetaTubeAdminRoutes, nil))
@@ -676,7 +733,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		adminAPI.PUT("/scraper/enhance", adminHandler.UpdateScraperEnhanceConfig)
 		adminAPI.GET("/scraper/recent-refresh/config", adminHandler.GetRecentRefreshConfig)
 		adminAPI.PUT("/scraper/recent-refresh/config", adminHandler.UpdateRecentRefreshConfig)
-		adminAPI.POST("/scraper/recent-refresh/run", adminHandler.RunRecentMetadataRefresh)
+		adminAPI.POST("/scraper/recent-refresh/run", adminHandler.requireMediaInfoEnabled(), adminHandler.RunRecentMetadataRefresh)
 		adminAPI.POST("/items/:id/scrape-episodes", adminHandler.ScrapeSeriesEpisodes)
 
 		adminAPI.GET("/metadata/:itemId", adminHandler.GetItemMetadata)
@@ -728,17 +785,18 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		adminAPI.POST("/netproxy/test", adminHandler.TestNetProxy)
 		adminAPI.GET("/introskip/config", adminHandler.GetIntroSkipConfig)
 		adminAPI.PUT("/introskip/config", adminHandler.UpdateIntroSkipConfig)
-		adminAPI.POST("/introskip/scan", adminHandler.ScanIntroSkip)
-		adminAPI.POST("/introskip/submit", adminHandler.SubmitIntroSkipMarkers)
+		adminAPI.POST("/introskip/scan", adminHandler.requireMediaInfoEnabled(), adminHandler.ScanIntroSkip)
+		adminAPI.POST("/introskip/submit", adminHandler.requireMediaInfoEnabled(), adminHandler.SubmitIntroSkipMarkers)
 		adminAPI.POST("/items/:id/intro/set", adminHandler.SetItemIntroManual)
 		adminAPI.DELETE("/items/:id/intro", adminHandler.ClearItemIntro)
 
 		adminAPI.GET("/enhance/config", adminHandler.GetEnhanceConfig)
 		adminAPI.PUT("/enhance/config", adminHandler.UpdateEnhanceConfig)
+		adminAPI.PATCH("/enhance/config", adminHandler.PatchEnhanceConfig)
 		adminAPI.GET("/logging/config", adminHandler.GetLoggingConfig)
 		adminAPI.PUT("/logging/config", adminHandler.UpdateLoggingConfig)
 		adminAPI.GET("/logging/entries", adminHandler.GetLoggingEntries)
-		adminAPI.POST("/maintenance/run", adminHandler.RunDatabaseMaintenance)
+		adminAPI.POST("/maintenance/run", adminHandler.requireMediaInfoEnabled(), adminHandler.RunDatabaseMaintenance)
 		adminAPI.DELETE("/items/:id", adminHandler.DeleteAdminItem)
 
 		// Plugin-owned admin APIs (config stays reachable while disabled).

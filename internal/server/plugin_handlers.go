@@ -223,14 +223,19 @@ func (a *AdminHandler) requireMediaInfoEnabled() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"error":     "plugin disabled: MediaInfoKeeper",
-			"plugin_id": mediainfo.PluginID,
-			"plugin":    "MediaInfoKeeper",
-			"reason":    "plugin_disabled",
-		})
+		a.writeMediaInfoDisabled(c)
 		c.Abort()
 	}
+}
+
+// writeMediaInfoDisabled emits the standard 503 plugin_disabled payload.
+func (a *AdminHandler) writeMediaInfoDisabled(c *gin.Context) {
+	c.JSON(http.StatusServiceUnavailable, gin.H{
+		"error":     "plugin disabled: MediaInfoKeeper",
+		"plugin_id": mediainfo.PluginID,
+		"plugin":    "MediaInfoKeeper",
+		"reason":    "plugin_disabled",
+	})
 }
 
 // mediainfoActive reports whether the MediaInfo plugin allows action work.

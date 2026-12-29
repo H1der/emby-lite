@@ -132,7 +132,6 @@ async function ensureSectionLoaded(sectionKey: AdminSectionKey, force = false) {
       if (force) await activePanelRef.value?.load?.(true)
       break
     case 'media-files':
-    case 'playback-display':
     case 'access-sessions':
     case 'access-api-keys':
     case 'ops-logs':

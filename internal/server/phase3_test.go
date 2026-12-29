@@ -33,15 +33,15 @@ func TestPhase3EnhanceMissingEpisodesAndMetadataProviderIDs(t *testing.T) {
 
 	// 1. Update scraper enhance config (enable local episodegroup + missing episodes)
 	putEnh := doJSON(t, h, http.MethodPut, "/api/admin/scraper/enhance", token, map[string]any{
-		"max_concurrent_count":             4,
+		"max_concurrent_count":              4,
 		"enable_alternative_title_fallback": true,
-		"fallback_languages":               []string{"zh-sg", "zh-hk", "zh-tw"},
-		"block_non_fallback_language":      true,
-		"enable_original_poster":           true,
-		"enable_moviedb_episode_group":     true,
-		"enable_missing_episodes_enhance":  true,
-		"enable_local_episode_group":       true,
-		"enable_douban_role":               false,
+		"fallback_languages":                []string{"zh-sg", "zh-hk", "zh-tw"},
+		"block_non_fallback_language":       true,
+		"enable_original_poster":            true,
+		"enable_moviedb_episode_group":      true,
+		"enable_missing_episodes_enhance":   true,
+		"enable_local_episode_group":        true,
+		"enable_douban_role":                false,
 	})
 	if putEnh.Code != http.StatusOK {
 		t.Fatalf("PUT scraper enhance failed: %d %s", putEnh.Code, putEnh.Body.String())

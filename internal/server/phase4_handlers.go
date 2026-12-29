@@ -1,16 +1,18 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
 	"emby-lite/internal/auth"
 	"emby-lite/internal/enhance"
+	"emby-lite/internal/featuregate"
 	"emby-lite/internal/logging"
 	"emby-lite/internal/model"
-
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -47,15 +49,52 @@ func (a *AdminHandler) UpdateEnhanceConfig(c *gin.Context) {
 		return
 	}
 	a.recordAudit(c, "enhance.config.update", "settings", enhance.SettingConfigKey, map[string]any{
-		"enable_deep_delete":       saved.EnableDeepDelete,
-		"merge_multi_version":      saved.MergeMultiVersion,
-		"merge_movies_scope":       saved.MergeMoviesScope,
-		"merge_series_scope":       saved.MergeSeriesScope,
-		"enable_pinyin_sort_name":  saved.EnablePinyinSortName,
-		"enforce_library_order":    saved.EnforceLibraryOrder,
-		"take_over_library_new":    saved.TakeOverSystemLibraryNew,
+		"enable_deep_delete":      saved.EnableDeepDelete,
+		"merge_multi_version":     saved.MergeMultiVersion,
+		"merge_movies_scope":      saved.MergeMoviesScope,
+		"merge_series_scope":      saved.MergeSeriesScope,
+		"enable_pinyin_sort_name": saved.EnablePinyinSortName,
+		"enforce_library_order":   saved.EnforceLibraryOrder,
+		"take_over_library_new":   saved.TakeOverSystemLibraryNew,
 	})
 	c.JSON(http.StatusOK, saved)
+}
+
+// PatchEnhanceConfig applies a partial JSON update (only submitted fields change).
+// DisplayEnhanceTab and AdminDeepDeleteCard both persist subsets of enhance.config;
+// PATCH prevents one panel from clobbering the other's fields.
+func (a *AdminHandler) PatchEnhanceConfig(c *gin.Context) {
+	if a.enhance == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "enhance service unavailable"})
+		return
+	}
+	var patch map[string]json.RawMessage
+	if err := c.ShouldBindJSON(&patch); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if patch == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "JSON object body required"})
+		return
+	}
+	saved, err := a.enhance.PatchConfig(patch)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	a.recordAudit(c, "enhance.config.patch", "settings", enhance.SettingConfigKey, map[string]any{
+		"fields": patchKeys(patch),
+	})
+	c.JSON(http.StatusOK, saved)
+}
+
+func patchKeys(m map[string]json.RawMessage) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func (a *AdminHandler) GetLoggingConfig(c *gin.Context) {
@@ -105,7 +144,7 @@ func (a *AdminHandler) GetLoggingEntries(c *gin.Context) {
 		}
 	}
 	entries := a.logging.Entries(rev, limit)
-	effRev := a.logging.GetConfig().EnableSystemLogReverse
+	effRev := a.logging.EffectiveConfig().EnableSystemLogReverse
 	if rev != nil {
 		effRev = *rev
 	}
@@ -141,7 +180,10 @@ func (a *AdminHandler) DeleteAdminItem(c *gin.Context) {
 		return
 	}
 	deep := strings.EqualFold(strings.TrimSpace(c.Query("deep")), "true") || strings.TrimSpace(c.Query("deep")) == "1"
-
+	if deep && !a.mediainfoActive() {
+		a.writeMediaInfoDisabled(c)
+		return
+	}
 	var itemSnap model.Item
 	if err := a.db.Read().Where("id = ? AND soft_deleted_at IS NULL", itemID).First(&itemSnap).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -154,6 +196,10 @@ func (a *AdminHandler) DeleteAdminItem(c *gin.Context) {
 
 	report, err := a.enhance.DeepDeleteItem(c.Request.Context(), itemID, deep)
 	if err != nil {
+		if errors.Is(err, featuregate.ErrDisabled) {
+			a.writeMediaInfoDisabled(c)
+			return
+		}
 		if errors.Is(err, enhance.ErrDeepDeleteDisabled) {
 			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 			return

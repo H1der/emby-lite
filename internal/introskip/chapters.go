@@ -1,6 +1,7 @@
 package introskip
 
 import (
+	"context"
 	"regexp"
 	"sort"
 	"strings"
@@ -28,24 +29,28 @@ var (
 	}
 
 	creditsChapterNames = map[string]bool{
-		"credits":     true,
-		"end credits": true,
-		"outro":       true,
-		"ending":      true,
-		"ed":          true,
+		"credits":      true,
+		"end credits":  true,
+		"outro":        true,
+		"ending":       true,
+		"ed":           true,
 		"ending theme": true,
-		"片尾":          true,
-		"片尾曲":         true,
-		"演职员表":        true,
-		"エンディング":      true,
-		"スタッフロール":     true,
-		"abspann":     true,
-		"엔딩":          true,
-		"크레딧":         true,
+		"片尾":           true,
+		"片尾曲":          true,
+		"演职员表":         true,
+		"エンディング":       true,
+		"スタッフロール":      true,
+		"abspann":      true,
+		"엔딩":           true,
+		"크레딧":          true,
 	}
 
 	plainChapterRe = regexp.MustCompile(`(?i)^(chapter|chap|ch|scene|part|track|第)\s*[\d一二三四五六七八九十百]+(\s*(章|节|部分))?$|^(\d{1,2}:)?\d{2}:\d{2}(\.\d+)?$|^\d{1,3}$`)
 )
+
+// testHookAfterMarkerLookup lets tests pause an automatic marker upsert after
+// the existing-marker query returns and before any insert/update.
+var testHookAfterMarkerLookup func()
 
 // SourcePriority defines the marker overwrite protection hierarchy:
 // manual (100) > audio_fingerprint (80) > chapter_map (60) > theintrodb/introdb (50) > play_behavior (30).
@@ -155,8 +160,22 @@ type MarkerPatch struct {
 }
 
 // UpsertItemMarker writes or merges an item-level IntroMarker respecting the source priority hierarchy.
-// Returns (true, nil) if the database row was created or updated.
+// Returns (true, nil) if the database row was created or updated. It is used by
+// manual marker writes and callers without a cancellable task context.
 func UpsertItemMarker(db *database.DB, patch MarkerPatch) (bool, error) {
+	return UpsertItemMarkerContext(context.Background(), db, patch)
+}
+
+// UpsertItemMarkerContext is the context-aware variant used by automatic
+// detection/scan paths so cancellation and plugin disable abort before any DB
+// read or write. Manual marker writes keep using UpsertItemMarker.
+func UpsertItemMarkerContext(ctx context.Context, db *database.DB, patch MarkerPatch) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if db == nil || strings.TrimSpace(patch.ItemID) == "" {
 		return false, nil
 	}
@@ -165,11 +184,21 @@ func UpsertItemMarker(db *database.DB, patch MarkerPatch) (bool, error) {
 	if !hasIntro && !hasCredits {
 		return false, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
 	now := time.Now().UTC()
 	var existing model.IntroMarker
-	err := db.Gorm.Where("item_id = ?", patch.ItemID).First(&existing).Error
+	gormDB := db.Gorm.WithContext(ctx)
+	err := gormDB.Where("item_id = ?", patch.ItemID).First(&existing).Error
+	if hook := testHookAfterMarkerLookup; hook != nil {
+		hook()
+	}
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
 		mk := model.IntroMarker{
 			ID:         "intro-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
 			ItemID:     patch.ItemID,
@@ -188,7 +217,13 @@ func UpsertItemMarker(db *database.DB, patch MarkerPatch) (bool, error) {
 		if hasCredits {
 			mk.CreditsStartTicks = *patch.CreditsStartTicks
 		}
-		if createErr := db.Gorm.Create(&mk).Error; createErr != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if createErr := gormDB.Create(&mk).Error; createErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return false, ctxErr
+			}
 			return false, createErr
 		}
 		return true, nil
@@ -240,7 +275,13 @@ func UpsertItemMarker(db *database.DB, patch MarkerPatch) (bool, error) {
 		existing.SeasonNum = patch.SeasonNum
 	}
 	existing.UpdatedAt = now
-	if saveErr := db.Gorm.Save(&existing).Error; saveErr != nil {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if saveErr := gormDB.Save(&existing).Error; saveErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
 		return false, saveErr
 	}
 	return true, nil

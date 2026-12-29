@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"emby-lite/internal/featuregate"
 	"emby-lite/internal/model"
 )
 
@@ -39,7 +40,10 @@ func (s *Service) DeepDeleteItem(ctx context.Context, itemID string, deep bool) 
 	if s == nil || s.db == nil {
 		return nil, errors.New("enhance service unavailable")
 	}
-	cfg := s.GetConfig()
+	if deep && !s.Enabled() {
+		return nil, featuregate.ErrDisabled
+	}
+	cfg := s.EffectiveConfig()
 	if deep && !cfg.EnableDeepDelete {
 		return nil, ErrDeepDeleteDisabled
 	}

@@ -1,9 +1,20 @@
 <template>
   <n-card size="small" title="受控白名单深度删除策略 (DeepDelete)">
     <template #header-extra>
-      <n-button size="tiny" type="primary" :loading="ddSaving" @click="saveDeepDeleteCfg">保存安全策略</n-button>
+      <n-button size="tiny" type="primary" :loading="ddSaving" :disabled="!loaded || !!loadError" @click="saveDeepDeleteCfg">保存安全策略</n-button>
     </template>
-    <div class="rounded-2xl neu-inset p-3.5 space-y-2.5">
+    <div v-if="masterEnabled === false" class="mb-3 rounded-lg neu-inset px-3 py-2 text-xs text-ink-muted">
+      插件当前处于禁用状态：深度删除运行态已停用，安全策略仍可编辑并保存。
+    </div>
+    <div v-if="loadError" class="mb-3 rounded-lg neu-inset px-3 py-2 text-xs text-error flex items-center justify-between gap-3">
+      <span>加载失败：{{ loadError }}</span>
+      <n-button size="tiny" secondary @click="load">重试</n-button>
+    </div>
+    <div
+      :inert="!loaded || !!loadError"
+      :class="(!loaded || !!loadError) ? 'opacity-60 pointer-events-none select-none' : ''"
+      class="rounded-2xl neu-inset p-3.5 space-y-2.5"
+    >
       <div class="flex items-center justify-between gap-2">
         <div>
           <div class="text-sm font-semibold text-ink">允许管理员执行深度物理删除 (DeepDelete)</div>
@@ -44,18 +55,56 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { reactive, ref, watch } from 'vue'
 import { NButton, NCard, NSwitch, useMessage } from 'naive-ui'
-import { getEnhanceConfig, updateEnhanceConfig } from '../../../api/client'
+import { getEnhanceConfig, patchEnhanceConfig } from '../../../api/client'
 import DirectoryPicker from '../../DirectoryPicker.vue'
 
+withDefaults(defineProps<{ embedded?: boolean; masterEnabled?: boolean }>(), {
+  embedded: false,
+  masterEnabled: true,
+})
 const message = useMessage()
 const pickerOpen = ref(false)
+const loading = ref(false)
+const loaded = ref(false)
+const loadError = ref('')
 const ddSaving = ref(false)
+const dirty = ref(false)
+let responseSeq = 0
+let applying = false
+let editVersion = 0
 const ddCfg = reactive({
   enable_deep_delete: false,
   deep_delete_allowed_paths: [] as string[],
 })
+
+watch(
+  ddCfg,
+  () => {
+    if (!applying) {
+      editVersion += 1
+      dirty.value = true
+    }
+  },
+  { deep: true, flush: 'sync' },
+)
+
+function applyDeepDelete(src: any) {
+  applying = true
+  try {
+    if (src && Object.prototype.hasOwnProperty.call(src, 'enable_deep_delete')) {
+      ddCfg.enable_deep_delete = Boolean(src.enable_deep_delete)
+    }
+    if (src && Object.prototype.hasOwnProperty.call(src, 'deep_delete_allowed_paths')) {
+      ddCfg.deep_delete_allowed_paths = Array.isArray(src.deep_delete_allowed_paths)
+        ? [...src.deep_delete_allowed_paths]
+        : []
+    }
+  } finally {
+    applying = false
+  }
+}
 
 function onPickerSelect(path: string) {
   if (path && !ddCfg.deep_delete_allowed_paths.includes(path)) {
@@ -65,28 +114,50 @@ function onPickerSelect(path: string) {
 }
 
 async function load() {
-  const enh = await getEnhanceConfig().catch(() => null)
-  if (enh) {
-    ddCfg.enable_deep_delete = Boolean(enh.enable_deep_delete)
-    ddCfg.deep_delete_allowed_paths = Array.isArray(enh.deep_delete_allowed_paths)
-      ? [...enh.deep_delete_allowed_paths]
-      : []
+  if (dirty.value) return
+  const seq = ++responseSeq
+  const versionAtStart = editVersion
+  loading.value = true
+  loaded.value = false
+  loadError.value = ''
+  try {
+    const enh = await getEnhanceConfig()
+    if (seq !== responseSeq) return
+    if (!dirty.value && editVersion === versionAtStart) {
+      applyDeepDelete(enh)
+      dirty.value = false
+    }
+    loaded.value = true
+  } catch (e: any) {
+    if (seq !== responseSeq) return
+    loadError.value = e?.message || '加载深度删除配置失败'
+    loaded.value = false
+    message.error(loadError.value)
+  } finally {
+    if (seq === responseSeq) loading.value = false
   }
 }
 
 async function saveDeepDeleteCfg() {
+  if (!loaded.value || loadError.value) {
+    message.warning('配置尚未加载成功，暂不能保存')
+    return
+  }
   ddSaving.value = true
+  const versionAtSave = editVersion
   try {
-    const latest = await getEnhanceConfig()
-    const saved = await updateEnhanceConfig({
-      ...latest,
+    const saved = await patchEnhanceConfig({
       enable_deep_delete: ddCfg.enable_deep_delete,
-      deep_delete_allowed_paths: ddCfg.deep_delete_allowed_paths,
+      deep_delete_allowed_paths: [...ddCfg.deep_delete_allowed_paths],
     })
-    ddCfg.enable_deep_delete = Boolean(saved.enable_deep_delete)
-    ddCfg.deep_delete_allowed_paths = Array.isArray(saved.deep_delete_allowed_paths)
-      ? [...saved.deep_delete_allowed_paths]
-      : []
+    responseSeq += 1
+    loading.value = false
+    if (editVersion === versionAtSave) {
+      applyDeepDelete(saved)
+      dirty.value = false
+    }
+    loaded.value = true
+    loadError.value = ''
     message.success('深度删除安全策略已保存')
   } catch (e: any) {
     message.error(e.message || '保存失败')
@@ -96,5 +167,4 @@ async function saveDeepDeleteCfg() {
 }
 
 defineExpose({ load })
-onMounted(load)
 </script>

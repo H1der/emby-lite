@@ -282,7 +282,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import {
   NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NModal, NSelect, NSwitch, NTag, useMessage,
 } from 'naive-ui'
-import { apiFetch, getEnhanceConfig, updateEnhanceConfig } from '../api/client'
+import { apiFetch, getEnhanceConfig, patchEnhanceConfig } from '../api/client'
 import { useConfirm } from '../composables/useConfirm'
 
 interface EventMeta {
@@ -356,9 +356,7 @@ async function loadNotifPolicy() {
 async function saveNotifPolicy() {
   savingNotifPolicy.value = true
   try {
-    const latest = await getEnhanceConfig()
-    const saved = await updateEnhanceConfig({
-      ...latest,
+    const saved = await patchEnhanceConfig({
       enable_notification_enhance: notifPolicy.enable_notification_enhance,
       take_over_system_library_new: notifPolicy.take_over_system_library_new,
     })

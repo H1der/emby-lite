@@ -315,7 +315,7 @@ func (s *Service) searchProvider(ctx context.Context, p MetadataProvider, provid
 
 func (s *Service) scrapeItem(ctx context.Context, itemID string, force bool, source string) (string, error) {
 	var item model.Item
-	if err := s.db.Gorm.Where("id = ? AND soft_deleted_at IS NULL", itemID).First(&item).Error; err != nil {
+	if err := s.db.Gorm.WithContext(ctx).Where("id = ? AND soft_deleted_at IS NULL", itemID).First(&item).Error; err != nil {
 		return "", err
 	}
 	source = normalizeProviderID(source)
@@ -432,6 +432,9 @@ func (s *Service) scrapeItem(ctx context.Context, itemID string, force bool, sou
 	}
 
 	for _, attempt := range attempts {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
 		id := normalizeProviderID(attempt.id)
 		if !attempt.meta && attempt.img {
 			if isMetaTubeProviderID(id) && !metaTubeSupportsItemType(item.Type) {
@@ -462,7 +465,7 @@ func (s *Service) scrapeItem(ctx context.Context, itemID string, force bool, sou
 			res := &MetadataResult{Provider: id}
 			outcome := s.applyImageFetchersDetailed(ctx, &item, opts, id, res, nil, imageOrder, force || source != "")
 			if outcome.Saved > 0 {
-				s.markQueueResolved(item.ID)
+				s.markQueueResolved(ctx, item.ID)
 				return "matched", nil
 			}
 			if outcome.Err != nil {
@@ -490,12 +493,15 @@ func (s *Service) scrapeItem(ctx context.Context, itemID string, force bool, sou
 				if err := s.applyTMDBMatchWithOptions(ctx, &item, mediaType, tmdbID, attempt.meta, attempt.img, nil, imageOrder, overwriteCache); err != nil {
 					return err
 				}
-				s.markQueueResolved(item.ID)
+				s.markQueueResolved(ctx, item.ID)
 				return nil
 			}
 			if rawID := providerItemRefFromPIDs(pids, model.FetcherTMDB); rawID != "" {
 				if tmdbID, err := strconv.Atoi(rawID); err == nil && tmdbID > 0 {
 					if err := applyTMDB(tmdbID); err != nil {
+						if ctxErr := ctx.Err(); ctxErr != nil {
+							return "", ctxErr
+						}
 						lastErr = err
 					} else {
 						return "matched", nil
@@ -511,6 +517,9 @@ func (s *Service) scrapeItem(ctx context.Context, itemID string, force bool, sou
 			if len(candidates) > 0 {
 				if candidates[0].Score >= cfg.AutoThreshold {
 					if err := applyTMDB(candidates[0].ProviderID); err != nil {
+						if ctxErr := ctx.Err(); ctxErr != nil {
+							return "", ctxErr
+						}
 						lastErr = err
 					} else {
 						return "matched", nil
@@ -555,7 +564,7 @@ func (s *Service) scrapeItem(ctx context.Context, itemID string, force bool, sou
 						lastErr = err
 					} else {
 						s.callAfterApply(ctx, p, &item, res)
-						s.markQueueResolved(item.ID)
+						s.markQueueResolved(ctx, item.ID)
 						return "matched", nil
 					}
 				}
@@ -588,7 +597,7 @@ func (s *Service) scrapeItem(ctx context.Context, itemID string, force bool, sou
 						lastErr = err
 					} else {
 						s.callAfterApply(ctx, p, &item, res)
-						s.markQueueResolved(item.ID)
+						s.markQueueResolved(ctx, item.ID)
 						return "matched", nil
 					}
 				}
@@ -625,7 +634,7 @@ func (s *Service) scrapeItem(ctx context.Context, itemID string, force bool, sou
 		res := &MetadataResult{Provider: id}
 		outcome := s.applyImageFetchersDetailed(ctx, &item, opts, id, res, nil, imageOrder, force || source != "")
 		if outcome.Saved > 0 {
-			s.markQueueResolved(item.ID)
+			s.markQueueResolved(ctx, item.ID)
 			return "matched", nil
 		}
 		if outcome.Err != nil {
@@ -661,7 +670,7 @@ func (s *Service) scrapeItem(ctx context.Context, itemID string, force bool, sou
 	}
 
 	if len(bestCandidates) > 0 {
-		if err := s.enqueueMatchQueue(&item, bestProvider, bestExternalID, bestCandidates); err != nil {
+		if err := s.enqueueMatchQueue(ctx, &item, bestProvider, bestExternalID, bestCandidates); err != nil {
 			return "", err
 		}
 		return "queued", nil
@@ -669,13 +678,19 @@ func (s *Service) scrapeItem(ctx context.Context, itemID string, force bool, sou
 	if lastErr != nil {
 		return "", lastErr
 	}
-	if err := s.enqueueMatchQueue(&item, lastProvider, "", nil); err != nil {
+	if err := s.enqueueMatchQueue(ctx, &item, lastProvider, "", nil); err != nil {
 		return "", err
 	}
 	return "queued", nil
 }
 
-func (s *Service) enqueueMatchQueue(item *model.Item, provider, externalID string, candidates []MatchCandidate) error {
+func (s *Service) enqueueMatchQueue(ctx context.Context, item *model.Item, provider, externalID string, candidates []MatchCandidate) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	bestScore := 0.0
 	if len(candidates) > 0 {
 		bestScore = candidates[0].Score
@@ -691,8 +706,8 @@ func (s *Service) enqueueMatchQueue(item *model.Item, provider, externalID strin
 	provider = normalizeProviderID(provider)
 	externalID = strings.TrimSpace(externalID)
 	var existing model.ScrapeMatchQueue
-	if err := s.db.Gorm.Where("item_id = ?", item.ID).First(&existing).Error; errors.Is(err, gorm.ErrRecordNotFound) {
-		return s.db.Gorm.Create(&model.ScrapeMatchQueue{
+	if err := s.db.Gorm.WithContext(ctx).Where("item_id = ?", item.ID).First(&existing).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+		return s.db.Gorm.WithContext(ctx).Create(&model.ScrapeMatchQueue{
 			ID:             strings.ReplaceAll(uuid.NewString(), "-", ""),
 			ItemID:         item.ID,
 			LibraryID:      item.LibraryID,
@@ -710,7 +725,7 @@ func (s *Service) enqueueMatchQueue(item *model.Item, provider, externalID strin
 	} else if err != nil {
 		return err
 	}
-	return s.db.Gorm.Model(&existing).Updates(map[string]any{
+	return s.db.Gorm.WithContext(ctx).Model(&existing).Updates(map[string]any{
 		"item_name":       item.Name,
 		"item_year":       item.Year,
 		"status":          "pending",
@@ -722,8 +737,14 @@ func (s *Service) enqueueMatchQueue(item *model.Item, provider, externalID strin
 	}).Error
 }
 
-func (s *Service) markQueueResolved(itemID string) {
-	_ = s.db.Gorm.Model(&model.ScrapeMatchQueue{}).
+func (s *Service) markQueueResolved(ctx context.Context, itemID string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	_ = s.db.Gorm.WithContext(ctx).Model(&model.ScrapeMatchQueue{}).
 		Where("item_id = ?", itemID).
 		Updates(map[string]any{"status": "resolved", "updated_at": time.Now().UTC()}).Error
 }
@@ -750,7 +771,7 @@ func (s *Service) ResolveManualMatchByProvider(ctx context.Context, itemID, prov
 		return s.ResolveManualMatch(ctx, itemID, mediaType, id)
 	}
 	var item model.Item
-	if err := s.db.Gorm.Where("id = ? AND soft_deleted_at IS NULL", itemID).First(&item).Error; err != nil {
+	if err := s.db.Gorm.WithContext(ctx).Where("id = ? AND soft_deleted_at IS NULL", itemID).First(&item).Error; err != nil {
 		return err
 	}
 	if isMetaTubeProviderID(provider) && !metaTubeSupportsItemType(item.Type) {
@@ -795,8 +816,8 @@ func (s *Service) ResolveManualMatchByProvider(ctx context.Context, itemID, prov
 		return err
 	}
 	s.callAfterApply(ctx, p, &item, res)
-	s.markQueueResolved(item.ID)
-	_, _ = scanner.ConsolidateLibrary(s.db, item.LibraryID)
+	s.markQueueResolved(ctx, item.ID)
+	_, _ = scanner.ConsolidateLibraryWithEnhance(s.db, item.LibraryID, s.EnhanceEnabled())
 	s.db.BumpLibraryRevision()
 	return nil
 }
@@ -910,6 +931,12 @@ func (s *Service) SearchManualCandidates(ctx context.Context, query string, year
 }
 
 func (s *Service) applyMetadataResult(ctx context.Context, item *model.Item, providerID string, result *MetadataResult, imageOverride []string, overwriteCache bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if item == nil || result == nil {
 		return errors.New("empty metadata result")
 	}
@@ -1043,7 +1070,30 @@ func (s *Service) applyMetadataResult(ctx context.Context, item *model.Item, pro
 			saveTitleState = true
 		}
 	}
-	if err := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
+	var genreNames []string
+	if !isLocked("genres") && len(result.Genres) > 0 {
+		seenGenres := make(map[string]struct{}, len(result.Genres))
+		for _, g := range result.Genres {
+			n := strings.TrimSpace(g)
+			if n == "" {
+				continue
+			}
+			if _, ok := seenGenres[n]; ok {
+				continue
+			}
+			seenGenres[n] = struct{}{}
+			genreNames = append(genreNames, n)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		*item = originalItem
+		return err
+	}
+	if err := s.db.Gorm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		tx = tx.WithContext(ctx)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := tx.Save(item).Error; err != nil {
 			return err
 		}
@@ -1052,110 +1102,182 @@ func (s *Service) applyMetadataResult(ctx context.Context, item *model.Item, pro
 				return err
 			}
 		}
-		return nil
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.db.HasFTS5 {
+			if err := tx.Exec("DELETE FROM items_fts WHERE item_id = ?", item.ID).Error; err != nil {
+				return err
+			}
+			if err := tx.Exec("INSERT INTO items_fts(item_id, name, original_name, pinyin_initials) VALUES (?, ?, ?, ?)",
+				item.ID, item.Name, item.OriginalName, item.PinyinInitials).Error; err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+
+		if len(genreNames) > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := tx.Where("item_id = ?", item.ID).Delete(&model.ItemGenre{}).Error; err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			for _, n := range genreNames {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := tx.Create(&model.ItemGenre{ItemID: item.ID, Genre: n}).Error; err != nil {
+					return err
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+		}
+
+		if !isLocked("people") && len(result.People) > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := tx.Where("item_id = ?", item.ID).Delete(&model.ItemPerson{}).Error; err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			now := time.Now().UTC()
+			type personRoleKey struct{ personID, roleType string }
+			resolvedLinks := make([]model.ItemPerson, 0, len(result.People))
+			linkIndex := make(map[personRoleKey]int, len(result.People))
+			idx := 0
+			for _, p := range result.People {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if idx >= 30 {
+					break
+				}
+				name := strings.TrimSpace(p.Name)
+				if name == "" {
+					continue
+				}
+				pid := scanner.StableID("person", strings.ToLower(name))
+				roleType := strings.TrimSpace(p.RoleType)
+				if roleType == "" {
+					roleType = "Actor"
+				}
+				incomingPIDs := map[string]string{}
+				for k, v := range p.ProviderIDs {
+					key := strings.TrimSpace(k)
+					val := strings.TrimSpace(v)
+					if key != "" && val != "" {
+						incomingPIDs[key] = val
+					}
+				}
+				locsJSON := ""
+				if len(p.ProductionLocations) > 0 {
+					b, err := json.Marshal(p.ProductionLocations)
+					if err != nil {
+						return err
+					}
+					locsJSON = string(b)
+				}
+				existing, found, err := findPersonForUpsertWithDB(tx, ctx, pid, name)
+				if err != nil {
+					return err
+				}
+				if found {
+					pid = existing.ID
+					updates := map[string]any{"name": name, "updated_at": now}
+					if v := strings.TrimSpace(p.Overview); v != "" {
+						updates["overview"] = v
+					}
+					if v := strings.TrimSpace(p.PremiereDate); v != "" {
+						updates["premiere_date"] = v
+					}
+					if len(incomingPIDs) > 0 {
+						updates["provider_ids_json"] = mergeProviderIDsJSON(existing.ProviderIDsJSON, incomingPIDs)
+					}
+					if locsJSON != "" {
+						updates["production_locations_json"] = locsJSON
+					}
+					if providerID != "" {
+						updates["metadata_source"] = providerID
+					}
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if err := tx.Model(&model.Person{}).Where("id = ?", pid).Updates(updates).Error; err != nil {
+						return err
+					}
+				} else {
+					providerIDsJSON := ""
+					if len(incomingPIDs) > 0 {
+						providerIDsJSON = mergeProviderIDsJSON("", incomingPIDs)
+					}
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if err := tx.Create(&model.Person{
+						ID:                      pid,
+						Name:                    name,
+						Overview:                strings.TrimSpace(p.Overview),
+						PremiereDate:            strings.TrimSpace(p.PremiereDate),
+						ProductionLocationsJSON: locsJSON,
+						ProviderIDsJSON:         providerIDsJSON,
+						MetadataSource:          providerID,
+						UpdatedAt:               now,
+					}).Error; err != nil {
+						return err
+					}
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				link := model.ItemPerson{
+					ItemID:   item.ID,
+					PersonID: pid,
+					RoleType: roleType,
+					RoleName: strings.TrimSpace(p.RoleName),
+					SortIdx:  idx,
+				}
+				key := personRoleKey{personID: pid, roleType: roleType}
+				if existingIdx, ok := linkIndex[key]; ok {
+					resolvedLinks[existingIdx].RoleName = mergeRoleName(resolvedLinks[existingIdx].RoleName, link.RoleName)
+				} else {
+					linkIndex[key] = len(resolvedLinks)
+					resolvedLinks = append(resolvedLinks, link)
+				}
+				idx++
+			}
+			for i := range resolvedLinks {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := tx.Create(&resolvedLinks[i]).Error; err != nil {
+					return err
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+		}
+		return ctx.Err()
 	}); err != nil {
 		*item = originalItem
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return err
 	}
 	if saveTitleState {
 		SyncTitleOrganizeStateCache(s.db, item.ID, titleState)
-	}
-	if s.db.HasFTS5 {
-		_ = s.db.Gorm.Exec("DELETE FROM items_fts WHERE item_id = ?", item.ID).Error
-		_ = s.db.Gorm.Exec("INSERT INTO items_fts(item_id, name, original_name, pinyin_initials) VALUES (?, ?, ?, ?)",
-			item.ID, item.Name, item.OriginalName, item.PinyinInitials).Error
-	}
-
-	if !isLocked("genres") && len(result.Genres) > 0 {
-		_ = s.db.Gorm.Where("item_id = ?", item.ID).Delete(&model.ItemGenre{}).Error
-		for _, g := range result.Genres {
-			if n := strings.TrimSpace(g); n != "" {
-				_ = s.db.Gorm.Create(&model.ItemGenre{ItemID: item.ID, Genre: n}).Error
-			}
-		}
-	}
-
-	if !isLocked("people") && len(result.People) > 0 {
-		_ = s.db.Gorm.Where("item_id = ?", item.ID).Delete(&model.ItemPerson{}).Error
-		now := time.Now().UTC()
-		idx := 0
-		for _, p := range result.People {
-			if idx >= 30 {
-				break
-			}
-			name := strings.TrimSpace(p.Name)
-			if name == "" {
-				continue
-			}
-			pid := scanner.StableID("person", strings.ToLower(name))
-			roleType := strings.TrimSpace(p.RoleType)
-			if roleType == "" {
-				roleType = "Actor"
-			}
-			incomingPIDs := map[string]string{}
-			for k, v := range p.ProviderIDs {
-				key := strings.TrimSpace(k)
-				val := strings.TrimSpace(v)
-				if key != "" && val != "" {
-					incomingPIDs[key] = val
-				}
-			}
-			locsJSON := ""
-			if len(p.ProductionLocations) > 0 {
-				if b, err := json.Marshal(p.ProductionLocations); err == nil {
-					locsJSON = string(b)
-				}
-			}
-			var existing model.Person
-			found := false
-			if ex, ok, err := s.findPersonForUpsert(pid, name); err == nil && ok {
-				existing = ex
-				pid = existing.ID
-				found = true
-			}
-			if found {
-				updates := map[string]any{"name": name, "updated_at": now}
-				if v := strings.TrimSpace(p.Overview); v != "" {
-					updates["overview"] = v
-				}
-				if v := strings.TrimSpace(p.PremiereDate); v != "" {
-					updates["premiere_date"] = v
-				}
-				if len(incomingPIDs) > 0 {
-					updates["provider_ids_json"] = mergeProviderIDsJSON(existing.ProviderIDsJSON, incomingPIDs)
-				}
-				if locsJSON != "" {
-					updates["production_locations_json"] = locsJSON
-				}
-				if providerID != "" {
-					updates["metadata_source"] = providerID
-				}
-				_ = s.db.Gorm.Model(&model.Person{}).Where("id = ?", pid).Updates(updates).Error
-			} else {
-				providerIDsJSON := ""
-				if len(incomingPIDs) > 0 {
-					providerIDsJSON = mergeProviderIDsJSON("", incomingPIDs)
-				}
-				_ = s.db.Gorm.Create(&model.Person{
-					ID:                      pid,
-					Name:                    name,
-					Overview:                strings.TrimSpace(p.Overview),
-					PremiereDate:            strings.TrimSpace(p.PremiereDate),
-					ProductionLocationsJSON: locsJSON,
-					ProviderIDsJSON:         providerIDsJSON,
-					MetadataSource:          providerID,
-					UpdatedAt:               now,
-				}).Error
-			}
-			_ = s.db.Gorm.Create(&model.ItemPerson{
-				ItemID:   item.ID,
-				PersonID: pid,
-				RoleType: roleType,
-				RoleName: strings.TrimSpace(p.RoleName),
-				SortIdx:  idx,
-			}).Error
-			idx++
-		}
 	}
 
 	imageOrder := imageOverride
@@ -1164,11 +1286,19 @@ func (s *Service) applyMetadataResult(ctx context.Context, item *model.Item, pro
 	}
 	s.applyImageFetchers(ctx, item, opts, providerID, result, nil, imageOrder, overwriteCache)
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if collectionChanged {
 		_, _ = collections.AutoCollect(s.db)
 	}
 	if cfg.WriteNFO {
-		_ = s.WriteItemNFO(item)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.WriteItemNFOCtx(ctx, item); err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 	}
 	return nil
 }
@@ -1190,9 +1320,15 @@ func (s *Service) isProviderCacheImage(path string) bool {
 	return rel != "." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != ".."
 }
 
-func (s *Service) canWriteProviderImage(itemID, kind string, index int, overwriteCache bool) bool {
+func (s *Service) canWriteProviderImage(ctx context.Context, itemID, kind string, index int, overwriteCache bool) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
 	var existing model.ItemImage
-	if err := s.db.Gorm.Where("item_id = ? AND kind = ? AND index_num = ?", itemID, kind, index).First(&existing).Error; err == nil {
+	if err := s.db.Gorm.WithContext(ctx).Where("item_id = ? AND kind = ? AND index_num = ?", itemID, kind, index).First(&existing).Error; err == nil {
 		switch existing.SourceType {
 		case "upload":
 			return false
@@ -1248,6 +1384,12 @@ func (s *Service) applyImageFetchers(ctx context.Context, item *model.Item, opts
 }
 
 func (s *Service) applyImageFetchersDetailed(ctx context.Context, item *model.Item, opts model.LibraryMetadataOptions, providerID string, result *MetadataResult, tmdbDetail *TMDBDetail, imageOrder []string, overwriteCache bool) imageApplyOutcome {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return imageApplyOutcome{RemoteFailed: true, Err: err}
+	}
 	var outcome imageApplyOutcome
 	if item == nil {
 		return outcome
@@ -1298,7 +1440,12 @@ func (s *Service) applyImageFetchersDetailed(ctx context.Context, item *model.It
 				if tmdbID > 0 {
 					outcome.IdentityKnown = true
 				}
-				if !s.canWriteProviderImage(item.ID, canon, 0, overwriteCache) {
+				if err := ctx.Err(); err != nil {
+					outcome.Err = err
+					outcome.RemoteFailed = true
+					return outcome
+				}
+				if !s.canWriteProviderImage(ctx, item.ID, canon, 0, overwriteCache) {
 					continue
 				}
 				detail := tmdbDetail
@@ -1322,7 +1469,7 @@ func (s *Service) applyImageFetchersDetailed(ctx context.Context, item *model.It
 						outcome.IdentityUnknown = true
 						continue
 					}
-					d, err := s.Client().FetchDetailEnhanced(ctx, mediaType, tmdbID, s.GetEnhanceConfig())
+					d, err := s.Client().FetchDetailEnhanced(ctx, mediaType, tmdbID, s.EffectiveEnhanceConfig())
 					if err != nil || d == nil {
 						if err == nil {
 							err = errors.New("TMDB detail is empty")
@@ -1347,10 +1494,10 @@ func (s *Service) applyImageFetchersDetailed(ctx context.Context, item *model.It
 					}
 				}
 				if remoteURL != "" {
-					if s.upsertRemoteImageIfMissingWithOptions(item.ID, canon, remoteURL, overwriteCache) {
+					if s.upsertRemoteImageIfMissingWithOptionsContext(ctx, item.ID, canon, remoteURL, overwriteCache) {
 						outcome.Saved++
 						kindSaved++
-					} else if s.canWriteProviderImage(item.ID, canon, 0, overwriteCache) {
+					} else if s.canWriteProviderImage(ctx, item.ID, canon, 0, overwriteCache) {
 						outcome.RemoteFailed = true
 						if outcome.Err == nil {
 							outcome.Err = errors.New("save TMDB image failed")
@@ -1373,7 +1520,12 @@ func (s *Service) applyImageFetchersDetailed(ctx context.Context, item *model.It
 			if explicitRef == "" {
 				explicitRef = providerItemRefFromPIDs(pids, imgID)
 			}
-			canWrite := s.canWriteProviderImage(item.ID, canon, 0, overwriteCache)
+			if err := ctx.Err(); err != nil {
+				outcome.Err = err
+				outcome.RemoteFailed = true
+				return outcome
+			}
+			canWrite := s.canWriteProviderImage(ctx, item.ID, canon, 0, overwriteCache)
 			ref := explicitRef
 			if ref != "" {
 				outcome.IdentityKnown = true
@@ -1421,10 +1573,10 @@ func (s *Service) applyImageFetchersDetailed(ctx context.Context, item *model.It
 				continue
 			}
 			for idx, im := range imgs {
-				if idx > 0 && !s.canWriteProviderImage(item.ID, canon, idx, overwriteCache) {
+				if idx > 0 && !s.canWriteProviderImage(ctx, item.ID, canon, idx, overwriteCache) {
 					continue
 				}
-				if err := s.saveProviderImageLocal(item.ID, canon, idx, im); err != nil {
+				if err := s.saveProviderImageLocal(ctx, item.ID, canon, idx, im); err != nil {
 					outcome.RemoteFailed = true
 					if outcome.Err == nil {
 						outcome.Err = err
@@ -1485,12 +1637,18 @@ func shortStableID(prefix, value string) string {
 	return id
 }
 
-func (s *Service) saveProviderImageLocal(itemID, kind string, index int, img ProviderImage) error {
+func (s *Service) saveProviderImageLocal(ctx context.Context, itemID, kind string, index int, img ProviderImage) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	data := img.Data
 	if len(data) == 0 && strings.TrimSpace(img.URL) != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(img.URL), nil)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimSpace(img.URL), nil)
 		if err != nil {
 			return err
 		}
@@ -1528,6 +1686,9 @@ func (s *Service) saveProviderImageLocal(itemID, kind string, index int, img Pro
 	kindCanon := canonicalImageKind(kind)
 	filename := fmt.Sprintf("%s_%d%s", strings.ToLower(kindCanon), index, imageExtFromContentType(ct))
 	path := filepath.Join(dir, filename)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		return err
 	}
@@ -1535,7 +1696,10 @@ func (s *Service) saveProviderImageLocal(itemID, kind string, index int, img Pro
 	imgID := scanner.StableID("img", itemID+"|"+kindCanon+"|"+strconv.Itoa(index))
 	sum := sha256.Sum256(data)
 	tag := fmt.Sprintf("%x", sum[:8])
-	return s.db.Gorm.Save(&model.ItemImage{
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.db.Gorm.WithContext(ctx).Save(&model.ItemImage{
 		ID:         imgID,
 		ItemID:     itemID,
 		Kind:       kindCanon,

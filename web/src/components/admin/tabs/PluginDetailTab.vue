@@ -84,10 +84,11 @@
           embedded
           :master-enabled="plugin.enabled"
         />
-        <AdminMediaInfoCard
+        <AdminMediaInfoKeeperPanel
           v-else-if="pluginId === 'mediainfo-keeper'"
           ref="mediainfoRef"
-          :plugin-enabled="plugin.enabled"
+          embedded
+          :master-enabled="plugin.enabled"
         />
         <div v-else class="glass-panel rounded-xl p-6 text-center text-xs text-ink-muted">
           该插件暂无可视化配置面板，可通过上方总开关启用或禁用它。
@@ -106,7 +107,7 @@ import { clearStrm302Cache, type PluginInfo } from '../../../api/client'
 import { useAdminPluginsStore } from '../../../stores/adminPlugins'
 import DanmakuTab from './DanmakuTab.vue'
 import AdminStrm302Panel from '../../AdminStrm302Panel.vue'
-import AdminMediaInfoCard from './AdminMediaInfoCard.vue'
+import AdminMediaInfoKeeperPanel from './AdminMediaInfoKeeperPanel.vue'
 import AdminMetaTubePanel from './AdminMetaTubePanel.vue'
 
 const route = useRoute()
@@ -134,7 +135,7 @@ let retryToken = 0
 let active = true
 const danmakuRef = ref<InstanceType<typeof DanmakuTab> | null>(null)
 const strm302Ref = ref<InstanceType<typeof AdminStrm302Panel> | null>(null)
-const mediainfoRef = ref<InstanceType<typeof AdminMediaInfoCard> | null>(null)
+const mediainfoRef = ref<InstanceType<typeof AdminMediaInfoKeeperPanel> | null>(null)
 const metatubeRef = ref<InstanceType<typeof AdminMetaTubePanel> | null>(null)
 
 function categoryLabel(category: string) {

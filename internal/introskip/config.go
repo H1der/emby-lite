@@ -13,9 +13,9 @@ import (
 )
 
 const (
-	SettingConfigKey       = "introskip.config"
-	DefaultIntroDBURL      = "https://api.introdb.app"
-	DefaultTheIntroDBURL   = "https://api.theintrodb.org/v4"
+	SettingConfigKey     = "introskip.config"
+	DefaultIntroDBURL    = "https://api.introdb.app"
+	DefaultTheIntroDBURL = "https://api.theintrodb.org/v4"
 
 	ModeCurrentOnly = "CurrentOnly"
 	ModeFillMissing = "FillMissing"

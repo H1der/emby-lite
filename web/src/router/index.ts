@@ -109,8 +109,7 @@ const router = createRouter({
             {
               path: 'playback/display',
               name: 'admin-playback-display',
-              component: () => import('../components/admin/tabs/DisplayEnhanceTab.vue'),
-              meta: { admin: true, adminGroup: 'playback', adminSection: 'playback-display', title: '展示与搜索 · 管理控制台' },
+              redirect: { name: 'admin-plugin-detail', params: { id: 'mediainfo-keeper' }, query: { tab: 'enhance' } },
             },
             {
               path: 'playback/danmaku',

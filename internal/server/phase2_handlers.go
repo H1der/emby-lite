@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"emby-lite/internal/introskip"
+	"emby-lite/internal/model"
 
 	"github.com/gin-gonic/gin"
 )
@@ -56,10 +57,11 @@ func (a *AdminHandler) UpdateIntroSkipConfig(c *gin.Context) {
 }
 
 type introSkipScanRequest struct {
-	ItemID    string `json:"item_id"`
-	SeriesID  string `json:"series_id"`
-	SeasonNum *int   `json:"season_num"`
-	LibraryID string `json:"library_id"`
+	ItemID       string `json:"item_id"`
+	SeriesID     string `json:"series_id"`
+	SeasonNum    *int   `json:"season_num"`
+	LibraryID    string `json:"library_id"`
+	AllLibraries bool   `json:"all_libraries"`
 }
 
 func (a *AdminHandler) ScanIntroSkip(c *gin.Context) {
@@ -90,8 +92,28 @@ func (a *AdminHandler) ScanIntroSkip(c *gin.Context) {
 		payload["library_id"] = strings.TrimSpace(body.LibraryID)
 		msg = "扫描媒体库片头片尾"
 	default:
-		c.JSON(http.StatusBadRequest, gin.H{"error": "item_id, series_id, or library_id is required"})
-		return
+		// "All TV libraries" is a real supported target: explicitly via
+		// all_libraries=true, or implicitly when no scope was supplied (the panel's
+		// default "scan" button). Validate that at least one scannable TV library
+		// exists instead of queueing a task that can only no-op or fail later.
+		if a.db == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "database unavailable"})
+			return
+		}
+		var libIDs []string
+		if err := a.db.Read().Model(&model.Library{}).
+			Where("kind IN ?", []string{"tvshows", "mixed"}).
+			Order("sort_order ASC, id ASC").
+			Pluck("id", &libIDs).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		if len(libIDs) == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "没有可扫描的剧集媒体库（tvshows/mixed）"})
+			return
+		}
+		payload["library_ids"] = libIDs
+		msg = "扫描全部剧集库片头片尾"
 	}
 
 	taskObj, _, err := a.tasks.Enqueue("scan_intro", 4, payload, msg)

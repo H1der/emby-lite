@@ -116,11 +116,32 @@ type ImportReport struct {
 }
 
 type Service struct {
-	db *database.DB
+	db             *database.DB
+	enhanceEnabled func() bool
 }
 
 func NewService(db *database.DB) *Service {
 	return &Service{db: db}
+}
+
+// SetEnhanceEnabledGate binds MediaInfoKeeper's master switch for migration consolidation.
+func (s *Service) SetEnhanceEnabledGate(fn func() bool) {
+	s.enhanceEnabled = fn
+}
+
+func (s *Service) enhanceIsEnabled() bool {
+	if s.enhanceEnabled == nil {
+		return true
+	}
+	return s.enhanceEnabled()
+}
+
+func (s *Service) consolidateLibrary(libraryID string) *scanner.ConsolidateStats {
+	stats, err := scanner.ConsolidateLibraryWithEnhance(s.db, libraryID, s.enhanceIsEnabled())
+	if err != nil {
+		return nil
+	}
+	return stats
 }
 
 type embyLibraryDef struct {
@@ -1213,7 +1234,7 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 				continue
 			}
 			seenLibID[ex.ID] = true
-			if cStats, cErr := scanner.ConsolidateLibrary(s.db, ex.ID); cErr == nil && cStats != nil {
+			if cStats := s.consolidateLibrary(ex.ID); cStats != nil {
 				report.SeriesMerged += cStats.SeriesMerged
 				report.SeasonsMerged += cStats.SeasonsMerged
 				report.MoviesMerged += cStats.MoviesMerged
@@ -1221,7 +1242,7 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 			}
 		}
 		if fallbackLibID != "" && !seenLibID[fallbackLibID] {
-			if cStats, cErr := scanner.ConsolidateLibrary(s.db, fallbackLibID); cErr == nil && cStats != nil {
+			if cStats := s.consolidateLibrary(fallbackLibID); cStats != nil {
 				report.SeriesMerged += cStats.SeriesMerged
 				report.SeasonsMerged += cStats.SeasonsMerged
 				report.MoviesMerged += cStats.MoviesMerged

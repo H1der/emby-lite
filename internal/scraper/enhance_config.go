@@ -120,6 +120,56 @@ func (c RecentRefreshConfig) Normalize() RecentRefreshConfig {
 	return c
 }
 
+// Disabled returns the neutral metadata-enhancement configuration used while
+// the MediaInfoKeeper plugin is switched off. General scraping (TMDB
+// credentials, queue, search, manual scrape, cover extraction) is unaffected.
+func (c EnhanceConfig) Disabled() EnhanceConfig {
+	c.EnableAlternativeTitleFallback = false
+	c.FallbackLanguages = []string{}
+	c.BlockNonFallbackLanguage = false
+	c.EnableOriginalPoster = false
+	c.EnableMovieDbEpisodeGroup = false
+	c.EnableMissingEpisodesEnhance = false
+	c.EnableLocalEpisodeGroup = false
+	c.EnableDoubanRole = false
+	return c
+}
+
+// SetEnhanceEnabledGate attaches the MediaInfoKeeper master switch for
+// metadata enhancement runtime behavior.
+func (s *Service) SetEnhanceEnabledGate(fn func() bool) {
+	if s == nil {
+		return
+	}
+	s.enhanceGateMu.Lock()
+	s.enhanceGate = fn
+	s.enhanceGateMu.Unlock()
+}
+
+// EnhanceEnabled reports whether MediaInfoKeeper metadata enhancements are on.
+func (s *Service) EnhanceEnabled() bool {
+	if s == nil {
+		return false
+	}
+	s.enhanceGateMu.RLock()
+	fn := s.enhanceGate
+	s.enhanceGateMu.RUnlock()
+	return fn == nil || fn()
+}
+
+// EffectiveEnhanceConfig returns persisted enhancement settings while enabled,
+// or all enhancement toggles disabled while MediaInfoKeeper is off.
+func (s *Service) EffectiveEnhanceConfig() EnhanceConfig {
+	if s == nil {
+		return DefaultEnhanceConfig().Disabled()
+	}
+	cfg := s.GetEnhanceConfig()
+	if !s.EnhanceEnabled() {
+		return cfg.Disabled()
+	}
+	return cfg
+}
+
 // GetEnhanceConfig loads persisted metadata enhancement config.
 func (s *Service) GetEnhanceConfig() EnhanceConfig {
 	def := DefaultEnhanceConfig()

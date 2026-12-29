@@ -117,21 +117,21 @@ func TestPhase4EnhancementsCrossLibDeepDeleteLogsAndDiscovery(t *testing.T) {
 
 	// 2. Enable Phase 4 enhancements via admin API.
 	putCfg := doJSON(t, h, http.MethodPut, "/api/admin/enhance/config", adminToken, map[string]any{
-		"enable_playback_mediasource_name":          true,
-		"enable_intro_marker_cards":                 true,
-		"enable_episode_backdrop_fallback":          true,
+		"enable_playback_mediasource_name":           true,
+		"enable_intro_marker_cards":                  true,
+		"enable_episode_backdrop_fallback":           true,
 		"enable_episode_image_aspect_ratio_optimize": true,
-		"hide_person_no_image":                      true,
-		"hide_person_preference":                    []string{"no_image", "actor_only"},
-		"enable_pinyin_sort_name":                   true,
-		"enable_series_total_episode_count":         true,
-		"enforce_library_order":                     true,
-		"exclude_original_title_from_search":        true,
-		"search_scope":                              []string{"Movie", "Series"},
-		"merge_multi_version":                       true,
-		"merge_movies_scope":                        "global",
-		"merge_series_scope":                        "global",
-		"enable_deep_delete":                        false,
+		"hide_person_no_image":                       true,
+		"hide_person_preference":                     []string{"no_image", "actor_only"},
+		"enable_pinyin_sort_name":                    true,
+		"enable_series_total_episode_count":          true,
+		"enforce_library_order":                      true,
+		"exclude_original_title_from_search":         true,
+		"search_scope":                               []string{"Movie", "Series"},
+		"merge_multi_version":                        true,
+		"merge_movies_scope":                         "global",
+		"merge_series_scope":                         "global",
+		"enable_deep_delete":                         false,
 	})
 	if putCfg.Code != http.StatusOK {
 		t.Fatalf("PUT enhance config failed: %d %s", putCfg.Code, putCfg.Body.String())
@@ -288,9 +288,9 @@ func TestPhase4EnhancementsCrossLibDeepDeleteLogsAndDiscovery(t *testing.T) {
 	srv.Logging.Record("INFO", "Scanner", "line-one", nil)
 	srv.Logging.Record("INFO", "Scanner", "line-two", nil)
 	putLog := doJSON(t, h, http.MethodPut, "/api/admin/logging/config", adminToken, map[string]any{
-		"system_log_name_blacklist":                "HttpClient;",
-		"enable_detailed_network_request_logging":  false,
-		"enable_system_log_reverse":                true,
+		"system_log_name_blacklist":               "HttpClient;",
+		"enable_detailed_network_request_logging": false,
+		"enable_system_log_reverse":               true,
 	})
 	if putLog.Code != http.StatusOK {
 		t.Fatalf("PUT logging config failed: %d", putLog.Code)

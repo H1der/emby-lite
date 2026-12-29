@@ -253,6 +253,8 @@ export const getItemMissingEpisodes = (id: string) =>
 export const getEnhanceConfig = () => apiFetch('/api/admin/enhance/config')
 export const updateEnhanceConfig = (body: any) =>
   apiFetch('/api/admin/enhance/config', { method: 'PUT', body: JSON.stringify(body) })
+export const patchEnhanceConfig = (body: any) =>
+  apiFetch('/api/admin/enhance/config', { method: 'PATCH', body: JSON.stringify(body) })
 export const getLoggingConfig = () => apiFetch('/api/admin/logging/config')
 export const updateLoggingConfig = (body: any) =>
   apiFetch('/api/admin/logging/config', { method: 'PUT', body: JSON.stringify(body) })

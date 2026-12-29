@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"emby-lite/internal/featuregate"
 	"emby-lite/internal/model"
 )
 
@@ -28,14 +29,17 @@ func (s *Service) RefreshRecentMetadata(ctx context.Context, opts RecentRefreshC
 	if s.db == nil {
 		return nil, errors.New("database unavailable")
 	}
+	if !s.EnhanceEnabled() {
+		return nil, featuregate.ErrDisabled
+	}
 	if !s.Client().HasCredentials() {
 		return nil, errors.New("TMDB credentials not configured")
 	}
 
 	opts = opts.Normalize()
-	enh := s.GetEnhanceConfig()
+	enh := s.EffectiveEnhanceConfig()
 
-	q := s.db.Read().Where("soft_deleted_at IS NULL AND type IN ?", []string{"Movie", "Series"})
+	q := s.db.Read().WithContext(ctx).Where("soft_deleted_at IS NULL AND type IN ?", []string{"Movie", "Series"})
 	var cutoff time.Time
 	var cutoffDate string
 	if opts.Days > 0 {
@@ -49,6 +53,12 @@ func (s *Service) RefreshRecentMetadata(ctx context.Context, opts RecentRefreshC
 
 	var candidates []model.Item
 	if err := q.Order("added_at DESC").Find(&candidates).Error; err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -86,16 +96,26 @@ func (s *Service) RefreshRecentMetadata(ctx context.Context, opts RecentRefreshC
 	for _, it := range filtered {
 		jobs <- it
 	}
-	close(jobs)
-
 	var doneCount, refreshedCount, epRefreshedCount, skippedCount, failedCount atomic.Int32
+	abortCh := make(chan error, 1)
+	recordAbort := func(err error) {
+		select {
+		case abortCh <- err:
+		default:
+		}
+	}
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for it := range jobs {
-				if ctx.Err() != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					recordAbort(ctxErr)
+					return
+				}
+				if !s.EnhanceEnabled() {
+					recordAbort(featuregate.ErrDisabled)
 					return
 				}
 				force := opts.Mode == RefreshModeReplace
@@ -106,22 +126,53 @@ func (s *Service) RefreshRecentMetadata(ctx context.Context, opts RecentRefreshC
 				}
 				prevStatus := strings.ToLower(strings.TrimSpace(it.Status))
 				if opts.ReplaceExistingImages {
-					_ = s.db.Gorm.Where("item_id = ? AND source_type = 'remote'", it.ID).Delete(&model.ItemImage{}).Error
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						recordAbort(ctxErr)
+						return
+					}
+					if err := s.db.Gorm.WithContext(ctx).Where("item_id = ? AND source_type = 'remote'", it.ID).Delete(&model.ItemImage{}).Error; err != nil {
+						if ctxErr := ctx.Err(); ctxErr != nil {
+							recordAbort(ctxErr)
+							return
+						}
+					}
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					recordAbort(ctxErr)
+					return
 				}
 				outcome, err := s.ScrapeItem(ctx, it.ID, force)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					recordAbort(ctxErr)
+					return
+				}
 				if err != nil {
+					if errors.Is(err, featuregate.ErrDisabled) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						recordAbort(err)
+						return
+					}
 					failedCount.Add(1)
 				} else if outcome == "matched" {
 					refreshedCount.Add(1)
 					if it.Type == "Series" {
 						var fresh model.Item
-						if s.db.Read().Where("id = ?", it.ID).First(&fresh).Error == nil {
+						if s.db.Read().WithContext(ctx).Where("id = ?", it.ID).First(&fresh).Error == nil {
 							newStatus := strings.ToLower(strings.TrimSpace(fresh.Status))
 							shouldRefreshEps := opts.RefreshCompletedSeriesEpisodes &&
 								(newStatus == "ended" || newStatus == "canceled") &&
 								(prevStatus != newStatus || force)
 							if shouldRefreshEps || opts.Mode == RefreshModeReplace {
-								if n, epErr := s.ScrapeSeriesEpisodes(ctx, &fresh, opts.ReplaceExistingImages || opts.ReplaceExistingThumbnails); epErr == nil {
+								n, epErr := s.ScrapeSeriesEpisodes(ctx, &fresh, opts.ReplaceExistingImages || opts.ReplaceExistingThumbnails)
+								if ctxErr := ctx.Err(); ctxErr != nil {
+									recordAbort(ctxErr)
+									return
+								}
+								if epErr != nil {
+									if errors.Is(epErr, featuregate.ErrDisabled) || errors.Is(epErr, context.Canceled) || errors.Is(epErr, context.DeadlineExceeded) {
+										recordAbort(epErr)
+										return
+									}
+								} else {
 									epRefreshedCount.Add(int32(n))
 								}
 							}
@@ -139,14 +190,23 @@ func (s *Service) RefreshRecentMetadata(ctx context.Context, opts RecentRefreshC
 			}
 		}()
 	}
+	close(jobs)
 	wg.Wait()
 
 	stats.Refreshed = int(refreshedCount.Load())
 	stats.EpisodesRefreshed = int(epRefreshedCount.Load())
 	stats.Skipped += int(skippedCount.Load())
 	stats.Failed = int(failedCount.Load())
+	select {
+	case err := <-abortCh:
+		return stats, err
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
 	if stats.Refreshed > 0 || stats.EpisodesRefreshed > 0 {
 		s.db.BumpLibraryRevision()
 	}
-	return stats, ctx.Err()
+	return stats, nil
 }

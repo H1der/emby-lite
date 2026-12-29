@@ -221,10 +221,18 @@ func TestLibraryOrderingAndHomeSectionVisibility(t *testing.T) {
 		t.Fatalf("WebHome failed: %d %s", rec.Code, rec.Body.String())
 	}
 	var homeResp struct {
-		Views  []struct{ ID string `json:"Id"` } `json:"views"`
-		Resume []struct{ ID string `json:"Id"` } `json:"resume"`
-		NextUp []struct{ ID string `json:"Id"` } `json:"next_up"`
-		Latest []struct{ ID string `json:"Id"` } `json:"latest"`
+		Views []struct {
+			ID string `json:"Id"`
+		} `json:"views"`
+		Resume []struct {
+			ID string `json:"Id"`
+		} `json:"resume"`
+		NextUp []struct {
+			ID string `json:"Id"`
+		} `json:"next_up"`
+		Latest []struct {
+			ID string `json:"Id"`
+		} `json:"latest"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &homeResp)
 	if len(homeResp.Views) != 2 || homeResp.Views[0].ID != libMovie || len(homeResp.Resume) != 0 || len(homeResp.NextUp) != 0 || len(homeResp.Latest) != 1 || homeResp.Latest[0].ID != series.ID {
@@ -259,10 +267,18 @@ func TestLibraryOrderingAndHomeSectionVisibility(t *testing.T) {
 
 	rec = doJSON(t, h, http.MethodGet, "/api/web/home", adminTok, nil)
 	homeResp = struct {
-		Views  []struct{ ID string `json:"Id"` } `json:"views"`
-		Resume []struct{ ID string `json:"Id"` } `json:"resume"`
-		NextUp []struct{ ID string `json:"Id"` } `json:"next_up"`
-		Latest []struct{ ID string `json:"Id"` } `json:"latest"`
+		Views []struct {
+			ID string `json:"Id"`
+		} `json:"views"`
+		Resume []struct {
+			ID string `json:"Id"`
+		} `json:"resume"`
+		NextUp []struct {
+			ID string `json:"Id"`
+		} `json:"next_up"`
+		Latest []struct {
+			ID string `json:"Id"`
+		} `json:"latest"`
 	}{}
 	_ = json.Unmarshal(rec.Body.Bytes(), &homeResp)
 	// Global order restored to [libBox, libMovie] (libTV hidden globally from MyMedia & NextUp), movie back in Resume!

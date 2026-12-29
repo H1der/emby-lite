@@ -25,8 +25,6 @@ import {
 import { useMessage } from 'naive-ui'
 import {
   apiFetch,
-  getRecentRefreshConfig,
-  getScraperEnhanceConfig,
 } from '../api/client'
 import { useAuthStore } from '../stores/auth'
 
@@ -64,8 +62,6 @@ export interface AdminDataStore {
     auto_threshold: number
     write_nfo: boolean
   }
-  scraperEnh: any
-  recentRefresh: any
   loadDashboardTab(): Promise<void>
   loadLibrariesTab(): Promise<void>
   loadScraperTab(): Promise<void>
@@ -125,26 +121,6 @@ export function createAdminData(): AdminDataStore {
     language: 'zh-CN',
     auto_threshold: 75,
     write_nfo: false,
-  })
-  const scraperEnh = reactive<any>({
-    max_concurrent_count: 3,
-    enable_alternative_title_fallback: true,
-    fallback_languages: ['zh-SG', 'zh-HK', 'zh-TW'],
-    block_non_fallback_language: false,
-    enable_original_poster: false,
-    enable_moviedb_episode_group: true,
-    enable_missing_episodes_enhance: true,
-    enable_local_episode_group: false,
-    enable_douban_role: false,
-  })
-  const recentRefresh = reactive<any>({
-    days: 3,
-    mode: 'Fill',
-    replace_existing_images: false,
-    replace_existing_thumbnails: false,
-    enable_premiere_date_filter: false,
-    refresh_completed_series_episodes: false,
-    library_ids: [] as string[],
   })
 
   function formatBytes(bytes: number): string {
@@ -271,11 +247,9 @@ export function createAdminData(): AdminDataStore {
   }
 
   async function loadScraperTab() {
-    const [tmdb, q, enh, rr, libs] = await Promise.all([
+    const [tmdb, q, libs] = await Promise.all([
       apiFetch('/api/admin/tmdb'),
       apiFetch('/api/admin/scraper/queue?status=pending'),
-      getScraperEnhanceConfig().catch(() => null),
-      getRecentRefreshConfig().catch(() => null),
       libraries.value.length ? Promise.resolve({ items: libraries.value }) : apiFetch('/api/admin/libraries'),
     ])
     tmdbStatus.value = tmdb
@@ -285,14 +259,6 @@ export function createAdminData(): AdminDataStore {
     tmdbForm.auto_threshold = tmdb.auto_threshold || 75
     tmdbForm.write_nfo = Boolean(tmdb.write_nfo)
     matchQueue.value = q.items || []
-    if (enh) {
-      Object.assign(scraperEnh, enh)
-      if (!Array.isArray(scraperEnh.fallback_languages)) scraperEnh.fallback_languages = ['zh-SG', 'zh-HK', 'zh-TW']
-    }
-    if (rr) {
-      Object.assign(recentRefresh, rr)
-      if (!Array.isArray(recentRefresh.library_ids)) recentRefresh.library_ids = []
-    }
     if (libs?.items) libraries.value = libs.items
   }
 
@@ -364,8 +330,6 @@ export function createAdminData(): AdminDataStore {
     sseConnected,
     tmdbStatus,
     tmdbForm,
-    scraperEnh,
-    recentRefresh,
     loadDashboardTab,
     loadLibrariesTab,
     loadScraperTab,

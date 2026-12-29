@@ -1,16 +1,26 @@
 <template>
-  <div class="space-y-5 mx-auto w-full max-w-5xl">
+  <div :class="embedded ? 'space-y-5' : 'space-y-5 mx-auto w-full max-w-5xl'">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="text-xs text-ink-muted">
         客户端与 Web 端浏览体验、播放源展示美化、演职人员过滤、搜索策略与跨库多版本虚拟聚合。
       </div>
       <div class="flex items-center gap-2">
         <n-button size="small" secondary :loading="loading" @click="load">刷新</n-button>
-        <n-button size="small" type="primary" :loading="saving" @click="save">保存全部增强设置</n-button>
+        <n-button size="small" type="primary" :loading="saving" :disabled="!loaded || !!loadError" @click="save">
+          保存显示与体验增强
+        </n-button>
       </div>
     </div>
+    <div v-if="loadError" class="rounded-xl neu-inset px-3 py-2 text-xs text-error flex items-center justify-between gap-3">
+      <span>加载失败：{{ loadError }}</span>
+      <n-button size="tiny" secondary @click="load">重试</n-button>
+    </div>
 
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+    <div
+      :inert="!loaded || !!loadError"
+      :class="(!loaded || !!loadError) ? 'opacity-60 pointer-events-none select-none' : ''"
+      class="grid grid-cols-1 lg:grid-cols-2 gap-5"
+    >
       <!-- Playback & Detail Visual Enhancements -->
       <n-card size="small" title="播放与详情展示增强">
         <div class="space-y-3">
@@ -87,7 +97,7 @@
             <div>
               <div class="text-sm font-semibold text-ink">中文标题拼音首字母排序 (SortName)</div>
               <div class="text-xs text-ink-muted">
-                扫描新条目按拼音生成排序名；切换后可到「运维监控 → 备份与维护」执行一键数据库维护立即重算存量条目
+                扫描新条目按拼音生成排序名；切换后可到「插件管理 → MediaInfoKeeper → 显示与体验增强」下方执行重建数据库索引立即重算存量条目
               </div>
             </div>
             <n-switch v-model:value="cfg.enable_pinyin_sort_name" aria-label="中文标题拼音首字母排序" />
@@ -152,13 +162,42 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { reactive, ref, watch } from 'vue'
 import { NButton, NCard, NCheckbox, NCheckboxGroup, NSelect, NSwitch, useMessage } from 'naive-ui'
-import { getEnhanceConfig, updateEnhanceConfig } from '../../../api/client'
+import { getEnhanceConfig, patchEnhanceConfig } from '../../../api/client'
+
+const props = withDefaults(defineProps<{ embedded?: boolean; masterEnabled?: boolean }>(), {
+  embedded: false,
+  masterEnabled: true,
+})
+void props.masterEnabled
 
 const message = useMessage()
 const loading = ref(false)
+const loaded = ref(false)
+const loadError = ref('')
 const saving = ref(false)
+const dirty = ref(false)
+let responseSeq = 0
+let applying = false
+let editVersion = 0
+
+const DISPLAY_FIELDS = [
+  'enable_playback_mediasource_name',
+  'enable_intro_marker_cards',
+  'enable_episode_backdrop_fallback',
+  'enable_episode_image_aspect_ratio_optimize',
+  'hide_person_no_image',
+  'hide_person_preference',
+  'enable_pinyin_sort_name',
+  'enable_series_total_episode_count',
+  'enforce_library_order',
+  'exclude_original_title_from_search',
+  'search_scope',
+  'merge_multi_version',
+  'merge_movies_scope',
+  'merge_series_scope',
+] as const
 
 const cfg = reactive<any>({
   enable_playback_mediasource_name: false,
@@ -175,10 +214,6 @@ const cfg = reactive<any>({
   merge_multi_version: false,
   merge_movies_scope: 'library',
   merge_series_scope: 'library',
-  enable_deep_delete: false,
-  deep_delete_allowed_paths: [] as string[],
-  enable_notification_enhance: true,
-  take_over_system_library_new: false,
 })
 
 const movieScopeOptions = [
@@ -192,6 +227,33 @@ const seriesScopeOptions = [
   { label: '跨库虚拟聚合 (global)', value: 'global' },
 ]
 
+function applyDisplay(src: any) {
+  applying = true
+  try {
+    for (const key of DISPLAY_FIELDS) {
+      if (src && Object.prototype.hasOwnProperty.call(src, key)) {
+        const value = src[key]
+        cfg[key] = Array.isArray(value) ? [...value] : value
+      }
+    }
+    if (!Array.isArray(cfg.hide_person_preference)) cfg.hide_person_preference = []
+    if (!Array.isArray(cfg.search_scope)) cfg.search_scope = ['Movie', 'BoxSet', 'Series', 'Person']
+  } finally {
+    applying = false
+  }
+}
+
+watch(
+  cfg,
+  () => {
+    if (!applying) {
+      editVersion += 1
+      dirty.value = true
+    }
+  },
+  { deep: true, flush: 'sync' },
+)
+
 function togglePref(val: string, checked: boolean) {
   const list: string[] = cfg.hide_person_preference || []
   const idx = list.indexOf(val)
@@ -201,35 +263,52 @@ function togglePref(val: string, checked: boolean) {
 }
 
 async function load() {
+  if (dirty.value) return
+  const seq = ++responseSeq
+  const versionAtStart = editVersion
   loading.value = true
+  loaded.value = false
+  loadError.value = ''
   try {
     const data = await getEnhanceConfig()
-    Object.assign(cfg, data)
-    if (!Array.isArray(cfg.hide_person_preference)) cfg.hide_person_preference = []
-    if (!Array.isArray(cfg.search_scope)) cfg.search_scope = ['Movie', 'BoxSet', 'Series', 'Person']
-    if (!Array.isArray(cfg.deep_delete_allowed_paths)) cfg.deep_delete_allowed_paths = []
+    if (seq !== responseSeq) return
+    if (!dirty.value && editVersion === versionAtStart) {
+      applyDisplay(data)
+      dirty.value = false
+    }
+    loaded.value = true
   } catch (e: any) {
-    message.error(e.message || '加载增强体验配置失败')
+    if (seq !== responseSeq) return
+    loadError.value = e?.message || '加载增强体验配置失败'
+    loaded.value = false
+    message.error(loadError.value)
   } finally {
-    loading.value = false
+    if (seq === responseSeq) loading.value = false
   }
 }
 
 async function save() {
+  if (!loaded.value || loadError.value) {
+    message.warning('配置尚未加载成功，暂不能保存')
+    return
+  }
   saving.value = true
+  const versionAtSave = editVersion
   try {
-    // Re-fetch latest deep delete / notification fields to avoid overwriting edits made in other sections.
-    const latest = await getEnhanceConfig().catch(() => null)
-    const payload = {
-      ...cfg,
-      enable_deep_delete: latest ? latest.enable_deep_delete : cfg.enable_deep_delete,
-      deep_delete_allowed_paths: latest ? latest.deep_delete_allowed_paths : cfg.deep_delete_allowed_paths,
-      enable_notification_enhance: latest ? latest.enable_notification_enhance : cfg.enable_notification_enhance,
-      take_over_system_library_new: latest ? latest.take_over_system_library_new : cfg.take_over_system_library_new,
+    const payload: Record<string, any> = {}
+    for (const key of DISPLAY_FIELDS) {
+      payload[key] = Array.isArray(cfg[key]) ? [...cfg[key]] : cfg[key]
     }
-    const saved = await updateEnhanceConfig(payload)
-    Object.assign(cfg, saved)
-    message.success('增强体验设置已保存并立即生效')
+    const saved = await patchEnhanceConfig(payload)
+    responseSeq += 1
+    loading.value = false
+    if (editVersion === versionAtSave) {
+      applyDisplay(saved)
+      dirty.value = false
+    }
+    loaded.value = true
+    loadError.value = ''
+    message.success('显示与体验增强设置已保存并立即生效')
   } catch (e: any) {
     message.error(e.message || '保存失败')
   } finally {
@@ -238,5 +317,4 @@ async function save() {
 }
 
 defineExpose({ load })
-onMounted(load)
 </script>

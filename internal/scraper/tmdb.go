@@ -458,6 +458,9 @@ func (c *TMDBClient) FetchDetailEnhanced(ctx context.Context, mediaType string, 
 	if err != nil {
 		return nil, err
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 
 	wantZH := wantsChineseLanguage(c.cfg.Language)
 	needTitle := func(d *TMDBDetail) bool {
@@ -481,6 +484,9 @@ func (c *TMDBClient) FetchDetailEnhanced(ctx context.Context, mediaType string, 
 				continue
 			}
 			fb, fbErr := fetch(fbLang)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			if fbErr != nil || fb == nil {
 				continue
 			}
@@ -510,7 +516,11 @@ func (c *TMDBClient) FetchDetailEnhanced(ctx context.Context, mediaType string, 
 
 	// Prioritize original-language poster when enabled.
 	if enh.EnableOriginalPoster && strings.TrimSpace(detail.OriginalLanguage) != "" {
-		if imgs, imgErr := c.GetImages(ctx, mediaType, tmdbID); imgErr == nil && imgs != nil {
+		imgs, imgErr := c.GetImages(ctx, mediaType, tmdbID)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if imgErr == nil && imgs != nil {
 			if bestPoster := pickOriginalLanguageImage(imgs.Posters, detail.OriginalLanguage); bestPoster != "" {
 				detail.PosterPath = bestPoster
 			}
@@ -553,6 +563,9 @@ func (c *TMDBClient) FetchSeasonDetailEnhanced(ctx context.Context, tmdbID, seas
 				continue
 			}
 			fb, fbErr := c.TVSeasonDetailWithLang(ctx, tmdbID, seasonNum, fbLang)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			if fbErr != nil || fb == nil {
 				continue
 			}
@@ -620,7 +633,7 @@ func (c *TMDBClient) getJSON(ctx context.Context, cacheKey string, ttl time.Dura
 	// 1. Check DB provider_cache first (zero API call on re-scrape!).
 	if cacheKey != "" && c.db != nil {
 		var cached model.ProviderCache
-		if err := c.db.Gorm.Where("provider = ? AND cache_key = ? AND expires_at > ?", "tmdb", cacheKey, time.Now().UTC()).First(&cached).Error; err == nil {
+		if err := c.db.Gorm.WithContext(ctx).Where("provider = ? AND cache_key = ? AND expires_at > ?", "tmdb", cacheKey, time.Now().UTC()).First(&cached).Error; err == nil {
 			if json.Unmarshal([]byte(cached.PayloadJSON), dst) == nil {
 				return nil
 			}
@@ -674,8 +687,11 @@ func (c *TMDBClient) getJSON(ctx context.Context, cacheKey string, ttl time.Dura
 
 	// 2. Persist raw JSON into provider_cache.
 	if cacheKey != "" && ttl > 0 && c.db != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		now := time.Now().UTC()
-		_ = c.db.Gorm.Save(&model.ProviderCache{
+		_ = c.db.Gorm.WithContext(ctx).Save(&model.ProviderCache{
 			Provider:    "tmdb",
 			CacheKey:    cacheKey,
 			PayloadJSON: string(body),

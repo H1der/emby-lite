@@ -145,7 +145,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.52",
+		"version":     "0.3.53",
 	})
 }
 
@@ -580,7 +580,7 @@ func (a *AdminHandler) UpdateLibrary(c *gin.Context) {
 	kindChanged := prevKind != lib.Kind
 	var merged *scanner.ConsolidateStats
 	if (!prevMerge && lib.AutoMergeVersions) || (!prevGroup && lib.AutoGroupSeries) {
-		merged, _ = scanner.ConsolidateLibrary(a.db, lib.ID)
+		merged, _ = scanner.ConsolidateLibraryWithEnhance(a.db, lib.ID, a.mediainfoActive())
 	}
 	if a.scanner != nil && lib.Kind != "boxsets" && (pathsChanged || kindChanged) {
 		a.scanner.EnsureLibraryRootFoldersFor(lib.ID)
@@ -642,7 +642,7 @@ func (a *AdminHandler) ReorderLibraries(c *gin.Context) {
 
 func (a *AdminHandler) ConsolidateLibrary(c *gin.Context) {
 	id := c.Param("id")
-	stats, err := scanner.ConsolidateLibrary(a.db, id)
+	stats, err := scanner.ConsolidateLibraryWithEnhance(a.db, id, a.mediainfoActive())
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

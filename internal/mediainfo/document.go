@@ -29,25 +29,25 @@ type Document struct {
 
 // EmbyMediaSourceInfo mirrors Emby's MediaSourceInfo DTO stored in -mediainfo.json.
 type EmbyMediaSourceInfo struct {
-	Chapters               []EmbyChapterInfo `json:"Chapters"`
-	Protocol               string            `json:"Protocol,omitempty"`
-	Type                   string            `json:"Type,omitempty"`
-	Container              string            `json:"Container,omitempty"`
-	Size                   int64             `json:"Size,omitempty"`
-	Name                   string            `json:"Name,omitempty"`
-	IsRemote               bool              `json:"IsRemote"`
-	HasMixedProtocols      bool              `json:"HasMixedProtocols"`
-	RunTimeTicks           int64             `json:"RunTimeTicks,omitempty"`
-	Bitrate                int64             `json:"Bitrate,omitempty"`
-	SupportsTranscoding    bool              `json:"SupportsTranscoding"`
-	SupportsDirectStream   bool              `json:"SupportsDirectStream"`
-	SupportsDirectPlay     bool              `json:"SupportsDirectPlay"`
-	IsInfiniteStream       bool              `json:"IsInfiniteStream"`
-	RequiresOpening        bool              `json:"RequiresOpening"`
-	RequiresClosing        bool              `json:"RequiresClosing"`
-	RequiresLooping        bool              `json:"RequiresLooping"`
-	SupportsProbing        bool              `json:"SupportsProbing"`
-	MediaStreams           []EmbyMediaStream `json:"MediaStreams"`
+	Chapters             []EmbyChapterInfo `json:"Chapters"`
+	Protocol             string            `json:"Protocol,omitempty"`
+	Type                 string            `json:"Type,omitempty"`
+	Container            string            `json:"Container,omitempty"`
+	Size                 int64             `json:"Size,omitempty"`
+	Name                 string            `json:"Name,omitempty"`
+	IsRemote             bool              `json:"IsRemote"`
+	HasMixedProtocols    bool              `json:"HasMixedProtocols"`
+	RunTimeTicks         int64             `json:"RunTimeTicks,omitempty"`
+	Bitrate              int64             `json:"Bitrate,omitempty"`
+	SupportsTranscoding  bool              `json:"SupportsTranscoding"`
+	SupportsDirectStream bool              `json:"SupportsDirectStream"`
+	SupportsDirectPlay   bool              `json:"SupportsDirectPlay"`
+	IsInfiniteStream     bool              `json:"IsInfiniteStream"`
+	RequiresOpening      bool              `json:"RequiresOpening"`
+	RequiresClosing      bool              `json:"RequiresClosing"`
+	RequiresLooping      bool              `json:"RequiresLooping"`
+	SupportsProbing      bool              `json:"SupportsProbing"`
+	MediaStreams         []EmbyMediaStream `json:"MediaStreams"`
 }
 
 // EmbyMediaStream mirrors Emby's MediaStream DTO stored in -mediainfo.json.

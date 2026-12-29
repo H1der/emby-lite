@@ -38,19 +38,36 @@ func decodeLibraryIDsPayload(payload []byte, dst any) error {
 	return nil
 }
 
+// ExtraTask describes an additional plugin-owned background task handler.
+type ExtraTask struct {
+	Type        string
+	Description string
+	Handler     plugin.TaskHandler
+}
+
 type Plugin struct {
-	svc *Service
+	svc        *Service
+	extraTasks []ExtraTask
 }
 
 // NewPlugin wraps a MediaInfo service as a plugin descriptor.
 func NewPlugin(svc *Service) *Plugin { return &Plugin{svc: svc} }
+
+// SetExtraTasks attaches handlers for features migrated under MediaInfoKeeper's
+// master switch (intro detection, recent metadata refresh, DB maintenance).
+func (p *Plugin) SetExtraTasks(tasks []ExtraTask) {
+	if p == nil {
+		return
+	}
+	p.extraTasks = append([]ExtraTask(nil), tasks...)
+}
 
 // Meta implements plugin.Plugin.
 func (p *Plugin) Meta() plugin.Meta {
 	return plugin.Meta{
 		ID:          PluginID,
 		Name:        "MediaInfoKeeper",
-		Description: "把媒体信息持久化为 -mediainfo.json，支持入库预取、详情页按需探测、STRM 变更重探与媒体库备份/恢复",
+		Description: "MediaInfo 持久化/探测与备份恢复、片头片尾自动检测、深度删除、显示与体验增强、元数据增强（TMDB/豆瓣/NFO/剧集组/缺失剧集）",
 		Version:     "1.0.0",
 		Category:    plugin.CategoryMetadata,
 		BuiltIn:     true,
@@ -119,4 +136,28 @@ func (p *Plugin) RegisterTasks(reg plugin.TaskRegistration) {
 		}
 		return err
 	})
+	for _, extra := range p.extraTasks {
+		if extra.Type == "" || extra.Handler == nil {
+			continue
+		}
+		handler := extra.Handler
+		reg.Register(extra.Type, extra.Description, func(ctx context.Context, payload []byte, report plugin.ProgressReporter) error {
+			activeCtx, cancel, err := svc.ActiveContext(ctx)
+			if err != nil {
+				return err
+			}
+			defer cancel()
+			err = handler(activeCtx, payload, report)
+			if err != nil {
+				return err
+			}
+			// A handler may swallow cancellation (for example a final HTTP POST
+			// that was cancelled and counted as failed). Surface the retired
+			// generation/context error so the task queue never reports completed.
+			if ctxErr := activeCtx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return nil
+		})
+	}
 }

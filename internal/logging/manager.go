@@ -49,12 +49,12 @@ type Manager struct {
 	mu              sync.RWMutex
 	cfg             Config
 	blacklistTokens []string
-
-	bufMu   sync.RWMutex
-	entries []Entry
-	head    int
-	count   int
-	cap     int
+	enabledGate     func() bool
+	bufMu           sync.RWMutex
+	entries         []Entry
+	head            int
+	count           int
+	cap             int
 }
 
 func NewManager(db *database.DB) *Manager {
@@ -90,12 +90,55 @@ func (m *Manager) apply(cfg Config) {
 	m.mu.Unlock()
 }
 
+// SetEnabledGate attaches the MediaInfoKeeper master switch.
+func (m *Manager) SetEnabledGate(fn func() bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.enabledGate = fn
+	m.mu.Unlock()
+}
+
+// Enabled reports whether the MediaInfoKeeper master switch is on.
+func (m *Manager) Enabled() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	fn := m.enabledGate
+	m.mu.RUnlock()
+	return fn == nil || fn()
+}
+
+// NeutralConfig is the default neutral logging behavior applied while the
+// MediaInfoKeeper plugin is disabled: no blacklisting, no detailed network
+// logging, and chronological log display.
+func NeutralConfig() Config {
+	return Config{
+		SystemLogNameBlacklist:              "",
+		EnableDetailedNetworkRequestLogging: false,
+		EnableSystemLogReverse:              false,
+	}
+}
+
+// EffectiveConfig returns the persisted logging config while the plugin is
+// enabled, or the neutral config while it is switched off.
+func (m *Manager) EffectiveConfig() Config {
+	if m == nil {
+		return NeutralConfig()
+	}
+	if !m.Enabled() {
+		return NeutralConfig()
+	}
+	return m.GetConfig()
+}
+
 func (m *Manager) GetConfig() Config {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.cfg
 }
-
 func (m *Manager) SaveConfig(in Config) (Config, error) {
 	in.SystemLogNameBlacklist = strings.TrimSpace(in.SystemLogNameBlacklist)
 	raw, err := json.Marshal(in)
@@ -116,6 +159,9 @@ func (m *Manager) SaveConfig(in Config) (Config, error) {
 func (m *Manager) ShouldSuppressSource(source string) bool {
 	source = strings.TrimSpace(source)
 	if source == "" {
+		return false
+	}
+	if !m.Enabled() {
 		return false
 	}
 	m.mu.RLock()
@@ -164,7 +210,7 @@ func (m *Manager) appendEntry(e Entry) {
 
 // Entries returns captured log entries, optionally reversed (newest first).
 func (m *Manager) Entries(reverse *bool, limit int) []Entry {
-	rev := m.GetConfig().EnableSystemLogReverse
+	rev := m.EffectiveConfig().EnableSystemLogReverse
 	if reverse != nil {
 		rev = *reverse
 	}
@@ -265,7 +311,7 @@ func (h *ringSlogHandler) Handle(ctx context.Context, r slog.Record) error {
 	if h.mgr.ShouldSuppressSource(source) {
 		return nil
 	}
-	if !h.mgr.GetConfig().EnableDetailedNetworkRequestLogging && strings.EqualFold(source, "httpclient") {
+	if !h.mgr.EffectiveConfig().EnableDetailedNetworkRequestLogging && strings.EqualFold(source, "httpclient") {
 		return nil
 	}
 

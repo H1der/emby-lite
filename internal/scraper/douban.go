@@ -93,7 +93,9 @@ func (s *Service) EnhanceItemDoubanRoles(ctx context.Context, item *model.Item) 
 		pids["Douban"] = subjectID
 		if b, err := json.Marshal(pids); err == nil {
 			item.ProviderIDsJSON = string(b)
-			_ = s.db.Gorm.Model(&model.Item{}).Where("id = ?", item.ID).Update("provider_ids_json", item.ProviderIDsJSON).Error
+			if ctx.Err() == nil {
+				_ = s.db.Gorm.WithContext(ctx).Model(&model.Item{}).Where("id = ?", item.ID).Update("provider_ids_json", item.ProviderIDsJSON).Error
+			}
 		}
 	}
 
@@ -115,7 +117,7 @@ func (s *Service) EnhanceItemDoubanRoles(ctx context.Context, item *model.Item) 
 		if !ContainsChinese(zhRole) || zhRole == r.RoleName {
 			continue
 		}
-		if err := s.db.Gorm.Model(&model.ItemPerson{}).
+		if err := s.db.Gorm.WithContext(ctx).Model(&model.ItemPerson{}).
 			Where("item_id = ? AND person_id = ? AND role_type = ?", r.ItemID, r.PersonID, r.RoleType).
 			Update("role_name", zhRole).Error; err == nil {
 			updated++
@@ -124,8 +126,109 @@ func (s *Service) EnhanceItemDoubanRoles(ctx context.Context, item *model.Item) 
 	return updated, nil
 }
 
+type doubanRoleTarget struct {
+	PersonID string
+	Name     string
+	RoleType string
+	RoleName string
+}
+
+type doubanRoleUpdate struct {
+	PersonID string
+	RoleType string
+	RoleName string
+}
+
+func (s *Service) loadDoubanRoleTargets(ctx context.Context, itemID string) []doubanRoleTarget {
+	if s.db == nil || ctx.Err() != nil {
+		return nil
+	}
+	type personJoin struct {
+		PersonID string
+		Name     string
+		RoleType string
+		RoleName string
+	}
+	var rows []personJoin
+	if err := s.db.Read().WithContext(ctx).Table("item_people").
+		Select("item_people.person_id, people.name, item_people.role_type, item_people.role_name").
+		Joins("JOIN people ON people.id = item_people.person_id").
+		Where("item_people.item_id = ? AND item_people.role_type IN ?", itemID, []string{"Actor", "GuestStar"}).
+		Find(&rows).Error; err != nil {
+		return nil
+	}
+	out := make([]doubanRoleTarget, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, doubanRoleTarget{PersonID: r.PersonID, Name: r.Name, RoleType: r.RoleType, RoleName: r.RoleName})
+	}
+	return out
+}
+
+// prepareDoubanRoleUpdates performs the external Douban HTTP lookups (and cache
+// reads/writes) outside any item/association transaction, returning the role
+// updates to apply atomically by the caller.
+func (s *Service) prepareDoubanRoleUpdates(ctx context.Context, item *model.Item, targets []doubanRoleTarget) []doubanRoleUpdate {
+	if s.db == nil || item == nil || (item.Type != "Movie" && item.Type != "Series") {
+		return nil
+	}
+	if !s.shouldUseDoubanRole(item.LibraryID) {
+		return nil
+	}
+	needAny := false
+	for _, r := range targets {
+		if (r.RoleType == "Actor" || r.RoleType == "GuestStar") && !ContainsChinese(r.RoleName) {
+			needAny = true
+			break
+		}
+	}
+	if !needAny {
+		return nil
+	}
+	subjectType := "movie"
+	if item.Type == "Series" {
+		subjectType = "tv"
+	}
+	subjectID := s.resolveDoubanSubjectID(ctx, item, subjectType)
+	if subjectID == "" {
+		return nil
+	}
+	pids := decodeProviderIDsMap(item.ProviderIDsJSON)
+	if strings.TrimSpace(pids["Douban"]) == "" {
+		pids["Douban"] = subjectID
+		if b, err := json.Marshal(pids); err == nil {
+			item.ProviderIDsJSON = string(b)
+		}
+	}
+	celebs := s.fetchDoubanCelebrities(ctx, subjectType, subjectID)
+	if len(celebs) == 0 {
+		return nil
+	}
+	var updates []doubanRoleUpdate
+	for _, r := range targets {
+		if r.RoleType != "Actor" && r.RoleType != "GuestStar" {
+			continue
+		}
+		if ContainsChinese(r.RoleName) {
+			continue
+		}
+		matched := matchDoubanCelebrity(celebs, r.Name)
+		if matched == nil {
+			continue
+		}
+		zhRole := CleanDoubanCharacter(matched.Character)
+		if !ContainsChinese(zhRole) || zhRole == r.RoleName {
+			continue
+		}
+		updates = append(updates, doubanRoleUpdate{PersonID: r.PersonID, RoleType: r.RoleType, RoleName: zhRole})
+	}
+	return updates
+}
+
 func (s *Service) shouldUseDoubanRole(libraryID string) bool {
-	if s.GetEnhanceConfig().EnableDoubanRole {
+	if !s.EnhanceEnabled() {
+		return false
+	}
+	if s.EffectiveEnhanceConfig().EnableDoubanRole {
 		return true
 	}
 	if s.db != nil && strings.TrimSpace(libraryID) != "" {
@@ -170,13 +273,13 @@ func (s *Service) resolveDoubanSubjectID(ctx context.Context, item *model.Item, 
 	if imdbID := pids["imdb"]; imdbID != "" {
 		cacheKey := "imdb:" + strings.ToLower(imdbID)
 		var cachedID string
-		if s.getDoubanCache(cacheKey, &cachedID) {
+		if s.getDoubanCache(ctx, cacheKey, &cachedID) {
 			if cachedID != "" {
 				return cachedID
 			}
 		} else {
 			id := s.lookupDoubanByIMDb(ctx, imdbID)
-			s.setDoubanCache(cacheKey, id)
+			s.setDoubanCache(ctx, cacheKey, id)
 			if id != "" {
 				return id
 			}
@@ -190,11 +293,11 @@ func (s *Service) resolveDoubanSubjectID(ctx context.Context, item *model.Item, 
 	}
 	cacheKey := fmt.Sprintf("search:%s:%s:%d", subjectType, strings.ToLower(query), item.Year)
 	var cachedID string
-	if s.getDoubanCache(cacheKey, &cachedID) {
+	if s.getDoubanCache(ctx, cacheKey, &cachedID) {
 		return cachedID
 	}
 	id := s.searchDoubanSubject(ctx, query, item.Year, subjectType)
-	s.setDoubanCache(cacheKey, id)
+	s.setDoubanCache(ctx, cacheKey, id)
 	return id
 }
 
@@ -279,7 +382,7 @@ func (s *Service) searchDoubanSubject(ctx context.Context, query string, year in
 func (s *Service) fetchDoubanCelebrities(ctx context.Context, subjectType, subjectID string) []doubanCelebrity {
 	cacheKey := fmt.Sprintf("celebs:%s:%s", subjectType, subjectID)
 	var cached []doubanCelebrity
-	if s.getDoubanCache(cacheKey, &cached) {
+	if s.getDoubanCache(ctx, cacheKey, &cached) {
 		return cached
 	}
 
@@ -299,7 +402,7 @@ func (s *Service) fetchDoubanCelebrities(ctx context.Context, subjectType, subje
 	if json.Unmarshal(body, &parsed) != nil {
 		return nil
 	}
-	s.setDoubanCache(cacheKey, parsed.Actors)
+	s.setDoubanCache(ctx, cacheKey, parsed.Actors)
 	return parsed.Actors
 }
 
@@ -323,19 +426,31 @@ func (s *Service) getDoubanFrodo(ctx context.Context, endpoint string) []byte {
 	return body
 }
 
-func (s *Service) getDoubanCache(key string, dst any) bool {
+func (s *Service) getDoubanCache(ctx context.Context, key string, dst any) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
 	if s.db == nil {
 		return false
 	}
 	var row model.ProviderCache
-	err := s.db.Read().Where("provider = ? AND cache_key = ? AND expires_at > ?", doubanCacheProvider, key, time.Now().UTC()).First(&row).Error
+	err := s.db.Read().WithContext(ctx).Where("provider = ? AND cache_key = ? AND expires_at > ?", doubanCacheProvider, key, time.Now().UTC()).First(&row).Error
 	if err != nil || strings.TrimSpace(row.PayloadJSON) == "" {
 		return false
 	}
 	return json.Unmarshal([]byte(row.PayloadJSON), dst) == nil
 }
 
-func (s *Service) setDoubanCache(key string, val any) {
+func (s *Service) setDoubanCache(ctx context.Context, key string, val any) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	if s.db == nil {
 		return
 	}
@@ -344,7 +459,7 @@ func (s *Service) setDoubanCache(key string, val any) {
 		return
 	}
 	now := time.Now().UTC()
-	_ = s.db.Gorm.Clauses(clause.OnConflict{UpdateAll: true}).Create(&model.ProviderCache{
+	_ = s.db.Gorm.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(&model.ProviderCache{
 		Provider:    doubanCacheProvider,
 		CacheKey:    key,
 		PayloadJSON: string(b),

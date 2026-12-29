@@ -75,6 +75,12 @@ func (c *TMDBClient) GetEpisodeGroup(ctx context.Context, groupID, lang string) 
 // 1. If EnableLocalEpisodeGroup is enabled, checks <series.DirPath>/episodegroup.json then <dataDir>/episodegroups/<seriesId>.json.
 // 2. If ProviderIDs["TmdbEg"] is set, fetches from TMDB (with fallback languages) and writes local episodegroup.json when enabled (falling back to dataDir on :ro).
 func (s *Service) LoadOrFetchEpisodeGroup(ctx context.Context, series *model.Item, client *TMDBClient, enh EnhanceConfig) (*TMDBEpisodeGroup, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if series == nil || !enh.EnableMovieDbEpisodeGroup {
 		return nil, nil
 	}
@@ -98,6 +104,9 @@ func (s *Service) LoadOrFetchEpisodeGroup(ctx context.Context, series *model.Ite
 	}
 
 	eg, err := client.GetEpisodeGroup(ctx, groupID, client.cfg.Language)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -109,6 +118,9 @@ func (s *Service) LoadOrFetchEpisodeGroup(ctx context.Context, series *model.Ite
 				continue
 			}
 			fb, fbErr := client.GetEpisodeGroup(ctx, groupID, fbLang)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			if fbErr != nil || fb == nil {
 				continue
 			}
@@ -126,6 +138,9 @@ func (s *Service) LoadOrFetchEpisodeGroup(ctx context.Context, series *model.Ite
 	}
 
 	// Persist local episodegroup.json when enabled (auto-fallback to DATA_DIR on read-only media mount).
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if enh.EnableLocalEpisodeGroup && len(eg.Groups) > 0 {
 		s.saveLocalEpisodeGroup(series, eg)
 	}
@@ -215,6 +230,12 @@ func mergeEpisodeGroupFallback(primary, fb *TMDBEpisodeGroup) {
 // ScrapeSeriesEpisodes updates local Season and Episode metadata & still artwork for a Series
 // using its active TMDB Episode Group (if configured) or standard TMDB /tv/{id}/season/{n}.
 func (s *Service) ScrapeSeriesEpisodes(ctx context.Context, series *model.Item, replaceImages bool) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if s.db == nil || series == nil || series.Type != "Series" {
 		return 0, nil
 	}
@@ -226,12 +247,17 @@ func (s *Service) ScrapeSeriesEpisodes(ctx context.Context, series *model.Item, 
 	if !client.HasCredentials() {
 		return 0, errors.New("TMDB credentials not configured")
 	}
-
 	pids := parseProviderIDsMap(series.ProviderIDsJSON)
 	tmdbID, _ := strconv.Atoi(pids["tmdb"])
-	enh := s.GetEnhanceConfig()
+	enh := s.EffectiveEnhanceConfig()
 
-	eg, _ := s.LoadOrFetchEpisodeGroup(ctx, series, client, enh)
+	eg, egErr := s.LoadOrFetchEpisodeGroup(ctx, series, client, enh)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if egErr != nil && eg == nil {
+		slog.Debug("episode group unavailable, falling back to standard seasons", "series_id", series.ID, "err", egErr)
+	}
 	if eg == nil && tmdbID <= 0 {
 		return 0, nil
 	}
@@ -260,15 +286,21 @@ func (s *Service) ScrapeSeriesEpisodes(ctx context.Context, series *model.Item, 
 		}
 	} else {
 		var seasonNums []int
-		_ = s.db.Read().Model(&model.Item{}).
+		_ = s.db.Read().WithContext(ctx).Model(&model.Item{}).
 			Where("series_id = ? AND type = 'Episode' AND soft_deleted_at IS NULL", series.ID).
 			Distinct("season_num").
 			Pluck("season_num", &seasonNums).Error
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		for _, sn := range seasonNums {
-			if ctx.Err() != nil {
-				return 0, ctx.Err()
+			if err := ctx.Err(); err != nil {
+				return 0, err
 			}
 			sd, err := client.FetchSeasonDetailEnhanced(ctx, tmdbID, sn, enh)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return 0, ctxErr
+			}
 			if err != nil || sd == nil {
 				continue
 			}
@@ -282,30 +314,53 @@ func (s *Service) ScrapeSeriesEpisodes(ctx context.Context, series *model.Item, 
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	// Update Season names if unlocked
 	if wantMeta && len(seasonNames) > 0 {
 		var seasons []model.Item
-		_ = s.db.Gorm.Where("series_id = ? AND type = 'Season' AND soft_deleted_at IS NULL", series.ID).Find(&seasons).Error
+		if err := s.db.Gorm.WithContext(ctx).Where("series_id = ? AND type = 'Season' AND soft_deleted_at IS NULL", series.ID).Find(&seasons).Error; err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return 0, ctxErr
+			}
+		}
 		for i := range seasons {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
 			sn := &seasons[i]
 			if name := strings.TrimSpace(seasonNames[sn.SeasonNum]); name != "" {
 				locks := s.GetLockedFields(sn.ID)
 				if !locks["name"] && sn.Name != name {
 					sn.Name = name
-					_ = s.db.Gorm.Model(sn).Update("name", name).Error
+					if err := s.db.Gorm.WithContext(ctx).Model(sn).Update("name", name).Error; err != nil {
+						if ctxErr := ctx.Err(); ctxErr != nil {
+							return 0, ctxErr
+						}
+					}
 				}
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 
 	// Update local episodes
 	var episodes []model.Item
-	if err := s.db.Gorm.Where("series_id = ? AND type = 'Episode' AND soft_deleted_at IS NULL", series.ID).Find(&episodes).Error; err != nil {
+	if err := s.db.Gorm.WithContext(ctx).Where("series_id = ? AND type = 'Episode' AND soft_deleted_at IS NULL", series.ID).Find(&episodes).Error; err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
 		return 0, err
 	}
 
 	updated := 0
 	for i := range episodes {
+		if err := ctx.Err(); err != nil {
+			return updated, err
+		}
 		ep := &episodes[i]
 		m, ok := epLookup[ep.SeasonNum][ep.EpisodeNum]
 		if !ok {
@@ -339,19 +394,46 @@ func (s *Service) ScrapeSeriesEpisodes(ctx context.Context, series *model.Item, 
 				changed = true
 			}
 			if changed {
-				_ = s.db.Gorm.Save(ep).Error
+				if err := ctx.Err(); err != nil {
+					return updated, err
+				}
+				if err := s.db.Gorm.WithContext(ctx).Save(ep).Error; err != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return updated, ctxErr
+					}
+					slog.Warn("failed to update episode metadata", "episode_id", ep.ID, "err", err)
+				}
 			}
 		}
 		if wantImages && strings.TrimSpace(m.StillPath) != "" {
-			if replaceImages {
-				_ = s.db.Gorm.Where("item_id = ? AND kind = 'Primary' AND source_type = 'remote'", ep.ID).Delete(&model.ItemImage{}).Error
+			if err := ctx.Err(); err != nil {
+				return updated, err
 			}
-			s.upsertRemoteImageIfMissing(ep.ID, "Primary", client.ImageURL("w780", m.StillPath))
+			if replaceImages {
+				if err := s.db.Gorm.WithContext(ctx).Where("item_id = ? AND kind = 'Primary' AND source_type = 'remote'", ep.ID).Delete(&model.ItemImage{}).Error; err != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return updated, ctxErr
+					}
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return updated, err
+			}
+			s.upsertRemoteImageIfMissingContext(ctx, ep.ID, "Primary", client.ImageURL("w780", m.StillPath))
+			if err := ctx.Err(); err != nil {
+				return updated, err
+			}
 			changed = true
 		}
 		if changed {
 			updated++
+			if hook := s.testHookAfterEpisodeWrite; hook != nil {
+				hook(ep.ID)
+			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return updated, err
 	}
 	if updated > 0 {
 		s.db.BumpLibraryRevision()
@@ -364,7 +446,7 @@ func (s *Service) FindMissingEpisodesForSeries(ctx context.Context, series *mode
 	if s.db == nil || series == nil || series.Type != "Series" {
 		return []MissingEpisode{}, nil
 	}
-	enh := s.GetEnhanceConfig()
+	enh := s.EffectiveEnhanceConfig()
 	if !enh.EnableMissingEpisodesEnhance {
 		return []MissingEpisode{}, nil
 	}

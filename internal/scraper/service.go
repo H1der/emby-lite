@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"emby-lite/internal/database"
@@ -65,6 +66,13 @@ type Service struct {
 	onFSChangeEnd      func(path string, refreshPath bool)
 	metadataProviders  *MetadataProviderRegistry
 	imageProviders     *ImageProviderRegistry
+
+	enhanceGateMu sync.RWMutex
+	enhanceGate   func() bool
+
+	// testHookAfterEpisodeWrite lets cancellation tests park after one episode
+	// has been written and before the next episode in a series is processed.
+	testHookAfterEpisodeWrite func(epID string)
 }
 
 func NewService(db *database.DB) *Service {
@@ -298,7 +306,7 @@ func (s *Service) ScrapeLibrary(ctx context.Context, libraryID string, force boo
 		}
 	}
 	if stats.Matched > 0 {
-		_, _ = scanner.ConsolidateLibrary(s.db, libraryID)
+		_, _ = scanner.ConsolidateLibraryWithEnhance(s.db, libraryID, s.EnhanceEnabled())
 	}
 	if report != nil {
 		report(len(items), len(items), fmt.Sprintf("%s刮削完成（耗时 %s）：自动匹配 %d，待人工确认 %d，跳过 %d，失败 %d",
@@ -332,7 +340,7 @@ func (s *Service) applyTMDBMatch(ctx context.Context, item *model.Item, mediaTyp
 
 func (s *Service) applyTMDBMatchWithOptions(ctx context.Context, item *model.Item, mediaType string, tmdbID int, wantMeta, wantImages bool, detail *TMDBDetail, imageOrder []string, overwriteCache bool) error {
 	cfg := s.GetConfig()
-	enh := s.GetEnhanceConfig()
+	enh := s.EffectiveEnhanceConfig()
 	client := s.Client()
 	effectiveType := "movie"
 	if mediaType == "tv" || item.Type == "Series" {
@@ -341,20 +349,40 @@ func (s *Service) applyTMDBMatchWithOptions(ctx context.Context, item *model.Ite
 	if !wantMeta && !wantImages {
 		return errors.New("TMDB 来源未启用")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if detail == nil {
 		d, err := client.FetchDetailEnhanced(ctx, effectiveType, tmdbID, enh)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		detail = d
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if wantMeta {
 		if err := s.applyTMDBDetail(ctx, item, effectiveType, tmdbID, detail); err != nil {
 			return err
 		}
 		if cfg.WriteNFO {
-			_ = s.WriteItemNFO(item)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := s.WriteItemNFOCtx(ctx, item); err != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if wantImages {
 		opts, _ := s.libraryMetadataOptions(item.LibraryID)
@@ -366,11 +394,31 @@ func (s *Service) applyTMDBMatchWithOptions(ctx context.Context, item *model.Ite
 			Provider:       model.FetcherTMDB,
 			ProviderItemID: strconv.Itoa(tmdbID),
 		}, detail, order, overwriteCache)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 func (s *Service) applyTMDBDetail(ctx context.Context, item *model.Item, effectiveType string, tmdbID int, detail *TMDBDetail) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if item == nil || detail == nil {
+		return errors.New("empty TMDB detail")
+	}
+	original := *item
+	restoreOnError := func(err error) error {
+		*item = original
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return err
+	}
 	client := s.Client()
 	locks := s.GetLockedFields(item.ID)
 	isLocked := func(field string) bool { return locks[strings.ToLower(field)] }
@@ -442,29 +490,34 @@ func (s *Service) applyTMDBDetail(ctx context.Context, item *model.Item, effecti
 		}
 	}
 
-	if err := s.db.Gorm.Save(item).Error; err != nil {
-		return err
-	}
-	if s.db.HasFTS5 {
-		_ = s.db.Gorm.Exec("DELETE FROM items_fts WHERE item_id = ?", item.ID).Error
-		_ = s.db.Gorm.Exec("INSERT INTO items_fts(item_id, name, original_name, pinyin_initials) VALUES (?, ?, ?, ?)",
-			item.ID, item.Name, item.OriginalName, item.PinyinInitials).Error
-	}
-
-	// Genres (respect lock)
-	if !isLocked("genres") && len(detail.Genres) > 0 {
-		_ = s.db.Gorm.Where("item_id = ?", item.ID).Delete(&model.ItemGenre{}).Error
+	// Prepare genre and people replacements in memory; all association writes
+	// happen in the single transaction below.
+	var genreNames []string
+	replaceGenres := !isLocked("genres") && len(detail.Genres) > 0
+	if replaceGenres {
+		seenGenres := make(map[string]struct{}, len(detail.Genres))
 		for _, g := range detail.Genres {
-			if n := strings.TrimSpace(g.Name); n != "" {
-				_ = s.db.Gorm.Create(&model.ItemGenre{ItemID: item.ID, Genre: n}).Error
+			n := strings.TrimSpace(g.Name)
+			if n == "" {
+				continue
 			}
+			if _, ok := seenGenres[n]; ok {
+				continue
+			}
+			seenGenres[n] = struct{}{}
+			genreNames = append(genreNames, n)
 		}
 	}
 
-	// People (Actors + Directors), strictly respecting the people lock and preserving
-	// extended MetaTube person fields / provider IDs on update.
-	if !isLocked("people") && (len(detail.Credits.Cast) > 0 || len(detail.Credits.Crew) > 0) {
-		_ = s.db.Gorm.Where("item_id = ?", item.ID).Delete(&model.ItemPerson{}).Error
+	type tmdbPersonPlan struct {
+		Name   string
+		TMDBID string
+		Thumb  string
+		Link   model.ItemPerson
+	}
+	var peoplePlans []tmdbPersonPlan
+	replacePeople := !isLocked("people") && (len(detail.Credits.Cast) > 0 || len(detail.Credits.Crew) > 0)
+	if replacePeople {
 		idx := 0
 		for _, c := range detail.Credits.Cast {
 			if idx >= 15 {
@@ -478,14 +531,18 @@ func (s *Service) applyTMDBDetail(ctx context.Context, item *model.Item, effecti
 			if c.ProfilePath != "" {
 				thumb = client.ImageURL("w185", c.ProfilePath)
 			}
-			pid := s.upsertTMDBPerson(name, strconv.Itoa(c.ID), thumb)
-			_ = s.db.Gorm.Save(&model.ItemPerson{
-				ItemID:   item.ID,
-				PersonID: pid,
-				RoleType: "Actor",
-				RoleName: strings.TrimSpace(c.Character),
-				SortIdx:  idx,
-			}).Error
+			peoplePlans = append(peoplePlans, tmdbPersonPlan{
+				Name:   name,
+				TMDBID: strconv.Itoa(c.ID),
+				Thumb:  thumb,
+				Link: model.ItemPerson{
+					ItemID:   item.ID,
+					PersonID: scanner.StableID("person", strings.ToLower(name)),
+					RoleType: "Actor",
+					RoleName: strings.TrimSpace(c.Character),
+					SortIdx:  idx,
+				},
+			})
 			idx++
 		}
 		for _, cr := range detail.Credits.Crew {
@@ -500,25 +557,194 @@ func (s *Service) applyTMDBDetail(ctx context.Context, item *model.Item, effecti
 			if cr.ProfilePath != "" {
 				thumb = client.ImageURL("w185", cr.ProfilePath)
 			}
-			pid := s.upsertTMDBPerson(name, strconv.Itoa(cr.ID), thumb)
-			_ = s.db.Gorm.Save(&model.ItemPerson{
-				ItemID:   item.ID,
-				PersonID: pid,
-				RoleType: "Director",
-				SortIdx:  idx,
-			}).Error
+			peoplePlans = append(peoplePlans, tmdbPersonPlan{
+				Name:   name,
+				TMDBID: strconv.Itoa(cr.ID),
+				Thumb:  thumb,
+				Link: model.ItemPerson{
+					ItemID:   item.ID,
+					PersonID: scanner.StableID("person", strings.ToLower(name)),
+					RoleType: "Director",
+					SortIdx:  idx,
+				},
+			})
 			idx++
 		}
 	}
+
+	var roleUpdates []doubanRoleUpdate
 	if !isLocked("people") {
-		_, _ = s.EnhanceItemDoubanRoles(ctx, item)
+		if replacePeople {
+			targets := make([]doubanRoleTarget, 0, len(peoplePlans))
+			for _, p := range peoplePlans {
+				targets = append(targets, doubanRoleTarget{
+					PersonID: p.Link.PersonID,
+					Name:     p.Name,
+					RoleType: p.Link.RoleType,
+					RoleName: p.Link.RoleName,
+				})
+			}
+			roleUpdates = s.prepareDoubanRoleUpdates(ctx, item, targets)
+			if len(roleUpdates) > 0 {
+				type roleKey struct{ personID, roleType string }
+				updates := make(map[roleKey]string, len(roleUpdates))
+				for _, u := range roleUpdates {
+					updates[roleKey{u.PersonID, u.RoleType}] = u.RoleName
+				}
+				for i := range peoplePlans {
+					if v, ok := updates[roleKey{peoplePlans[i].Link.PersonID, peoplePlans[i].Link.RoleType}]; ok {
+						peoplePlans[i].Link.RoleName = v
+					}
+				}
+			}
+		} else {
+			targets := s.loadDoubanRoleTargets(ctx, item.ID)
+			roleUpdates = s.prepareDoubanRoleUpdates(ctx, item, targets)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return restoreOnError(err)
+	}
+
+	err := s.db.Gorm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		tx = tx.WithContext(ctx)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := tx.Save(item).Error; err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.db.HasFTS5 {
+			if err := tx.Exec("DELETE FROM items_fts WHERE item_id = ?", item.ID).Error; err != nil {
+				return err
+			}
+			if err := tx.Exec("INSERT INTO items_fts(item_id, name, original_name, pinyin_initials) VALUES (?, ?, ?, ?)",
+				item.ID, item.Name, item.OriginalName, item.PinyinInitials).Error; err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+
+		if replaceGenres {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := tx.Where("item_id = ?", item.ID).Delete(&model.ItemGenre{}).Error; err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			for _, n := range genreNames {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := tx.Create(&model.ItemGenre{ItemID: item.ID, Genre: n}).Error; err != nil {
+					return err
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+		}
+
+		if replacePeople {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := tx.Where("item_id = ?", item.ID).Delete(&model.ItemPerson{}).Error; err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			type personRoleKey struct{ personID, roleType string }
+			resolvedLinks := make([]model.ItemPerson, 0, len(peoplePlans))
+			linkIndex := make(map[personRoleKey]int, len(peoplePlans))
+			for i := range peoplePlans {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				pid, err := upsertTMDBPersonWithDB(tx, ctx, peoplePlans[i].Name, peoplePlans[i].TMDBID, peoplePlans[i].Thumb)
+				if err != nil {
+					return err
+				}
+				link := peoplePlans[i].Link
+				link.PersonID = pid
+				link.RoleName = strings.TrimSpace(link.RoleName)
+				key := personRoleKey{personID: link.PersonID, roleType: link.RoleType}
+				if idx, ok := linkIndex[key]; ok {
+					resolvedLinks[idx].RoleName = mergeRoleName(resolvedLinks[idx].RoleName, link.RoleName)
+					continue
+				}
+				linkIndex[key] = len(resolvedLinks)
+				resolvedLinks = append(resolvedLinks, link)
+			}
+			for i := range resolvedLinks {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := tx.Create(&resolvedLinks[i]).Error; err != nil {
+					return err
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+		} else if len(roleUpdates) > 0 {
+			for _, u := range roleUpdates {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := tx.Model(&model.ItemPerson{}).
+					Where("item_id = ? AND person_id = ? AND role_type = ?", item.ID, u.PersonID, u.RoleType).
+					Update("role_name", u.RoleName).Error; err != nil {
+					return err
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return restoreOnError(err)
 	}
 	return nil
 }
 
-func (s *Service) findPersonForUpsert(pid, name string) (model.Person, bool, error) {
+func mergeRoleName(existing, incoming string) string {
+	existing = strings.TrimSpace(existing)
+	incoming = strings.TrimSpace(incoming)
+	if incoming == "" || incoming == existing {
+		return existing
+	}
+	if existing == "" {
+		return incoming
+	}
+	for _, part := range strings.Split(existing, " / ") {
+		if strings.TrimSpace(part) == incoming {
+			return existing
+		}
+	}
+	return existing + " / " + incoming
+}
+
+func findPersonForUpsertWithDB(db *gorm.DB, ctx context.Context, pid, name string) (model.Person, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return model.Person{}, false, err
+	}
 	var existing model.Person
-	err := s.db.Gorm.Where("id = ?", pid).First(&existing).Error
+	err := db.WithContext(ctx).Where("id = ?", pid).First(&existing).Error
 	if err == nil {
 		return existing, true, nil
 	}
@@ -529,7 +755,7 @@ func (s *Service) findPersonForUpsert(pid, name string) (model.Person, bool, err
 	if trimmed == "" {
 		return model.Person{}, false, nil
 	}
-	err = s.db.Gorm.Where("LOWER(name) = ?", strings.ToLower(trimmed)).First(&existing).Error
+	err = db.WithContext(ctx).Where("LOWER(name) = ?", strings.ToLower(trimmed)).First(&existing).Error
 	if err == nil && strings.TrimSpace(existing.ID) != "" {
 		return existing, true, nil
 	}
@@ -539,13 +765,23 @@ func (s *Service) findPersonForUpsert(pid, name string) (model.Person, bool, err
 	return model.Person{}, false, err
 }
 
-func (s *Service) upsertTMDBPerson(name, tmdbID, thumb string) string {
+func (s *Service) findPersonForUpsert(ctx context.Context, pid, name string) (model.Person, bool, error) {
+	return findPersonForUpsertWithDB(s.db.Gorm, ctx, pid, name)
+}
+
+func upsertTMDBPersonWithDB(db *gorm.DB, ctx context.Context, name, tmdbID, thumb string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	name = strings.TrimSpace(name)
 	pid := scanner.StableID("person", strings.ToLower(name))
+	if err := ctx.Err(); err != nil {
+		return pid, err
+	}
 	now := time.Now().UTC()
-	existing, found, err := s.findPersonForUpsert(pid, name)
+	existing, found, err := findPersonForUpsertWithDB(db, ctx, pid, name)
 	if err != nil {
-		return pid
+		return pid, err
 	}
 	if found {
 		updates := map[string]any{"name": name, "updated_at": now}
@@ -555,19 +791,33 @@ func (s *Service) upsertTMDBPerson(name, tmdbID, thumb string) string {
 		if v := strings.TrimSpace(thumb); v != "" {
 			updates["thumb_path"] = v
 		}
-		_ = s.db.Gorm.Model(&model.Person{}).Where("id = ?", existing.ID).Updates(updates).Error
-		return existing.ID
+		if err := ctx.Err(); err != nil {
+			return existing.ID, err
+		}
+		if err := db.WithContext(ctx).Model(&model.Person{}).Where("id = ?", existing.ID).Updates(updates).Error; err != nil {
+			return existing.ID, err
+		}
+		return existing.ID, nil
 	}
-	_ = s.db.Gorm.Create(&model.Person{
+	if err := ctx.Err(); err != nil {
+		return pid, err
+	}
+	if err := db.WithContext(ctx).Create(&model.Person{
 		ID:        pid,
 		Name:      name,
 		TMDBID:    strings.TrimSpace(tmdbID),
 		ThumbPath: strings.TrimSpace(thumb),
 		UpdatedAt: now,
-	}).Error
-	return pid
+	}).Error; err != nil {
+		return pid, err
+	}
+	return pid, nil
 }
 
+func (s *Service) upsertTMDBPerson(ctx context.Context, name, tmdbID, thumb string) string {
+	pid, _ := upsertTMDBPersonWithDB(s.db.Gorm, ctx, name, tmdbID, thumb)
+	return pid
+}
 func (s *Service) libraryTMDBFlags(libraryID string) (wantMeta, wantImages bool) {
 	if strings.TrimSpace(libraryID) == "" {
 		return true, true
@@ -581,22 +831,39 @@ func (s *Service) libraryTMDBFlags(libraryID string) (wantMeta, wantImages bool)
 }
 
 func (s *Service) upsertRemoteImageIfMissing(itemID, kind, remoteURL string) {
-	s.upsertRemoteImageIfMissingWithOptions(itemID, kind, remoteURL, false)
+	s.upsertRemoteImageIfMissingWithOptionsContext(context.Background(), itemID, kind, remoteURL, false)
+}
+
+func (s *Service) upsertRemoteImageIfMissingContext(ctx context.Context, itemID, kind, remoteURL string) {
+	s.upsertRemoteImageIfMissingWithOptionsContext(ctx, itemID, kind, remoteURL, false)
 }
 
 func (s *Service) upsertRemoteImageIfMissingWithOptions(itemID, kind, remoteURL string, overwriteCache bool) bool {
+	return s.upsertRemoteImageIfMissingWithOptionsContext(context.Background(), itemID, kind, remoteURL, overwriteCache)
+}
+
+func (s *Service) upsertRemoteImageIfMissingWithOptionsContext(ctx context.Context, itemID, kind, remoteURL string, overwriteCache bool) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
 	kind = canonicalImageKind(kind)
 	if remoteURL == "" {
 		return false
 	}
-	if !s.canWriteProviderImage(itemID, kind, 0, overwriteCache) {
+	if !s.canWriteProviderImage(ctx, itemID, kind, 0, overwriteCache) {
+		return false
+	}
+	if ctx.Err() != nil {
 		return false
 	}
 	tag := scanner.StableID("imgtag", remoteURL)
 	if len(tag) > 16 {
 		tag = tag[:16]
 	}
-	err := s.db.Gorm.Save(&model.ItemImage{
+	err := s.db.Gorm.WithContext(ctx).Save(&model.ItemImage{
 		ID:         scanner.StableID("img", itemID+"|"+kind+"|0"),
 		ItemID:     itemID,
 		Kind:       kind,
@@ -655,16 +922,16 @@ func (s *Service) ListMatchQueue(status string) ([]map[string]any, error) {
 
 func (s *Service) ResolveManualMatch(ctx context.Context, itemID, mediaType string, tmdbID int) error {
 	var item model.Item
-	if err := s.db.Gorm.Where("id = ? AND soft_deleted_at IS NULL", itemID).First(&item).Error; err != nil {
+	if err := s.db.Gorm.WithContext(ctx).Where("id = ? AND soft_deleted_at IS NULL", itemID).First(&item).Error; err != nil {
 		return err
 	}
 	if err := s.applyTMDBMatchWithOptions(ctx, &item, mediaType, tmdbID, true, true, nil, []string{model.FetcherTMDB}, true); err != nil {
 		return err
 	}
-	_ = s.db.Gorm.Model(&model.ScrapeMatchQueue{}).
+	_ = s.db.Gorm.WithContext(ctx).Model(&model.ScrapeMatchQueue{}).
 		Where("item_id = ?", itemID).
 		Updates(map[string]any{"status": "resolved", "updated_at": time.Now().UTC()}).Error
-	_, _ = scanner.ConsolidateLibrary(s.db, item.LibraryID)
+	_, _ = scanner.ConsolidateLibraryWithEnhance(s.db, item.LibraryID, s.EnhanceEnabled())
 	s.db.BumpLibraryRevision()
 	return nil
 }
@@ -833,6 +1100,18 @@ func (s *Service) UpdateItemMetadata(itemID string, in MetadataUpdatePayload) er
 
 // WriteItemNFO writes an Emby/Kodi-compatible XML NFO next to the media item.
 func (s *Service) WriteItemNFO(item *model.Item) error {
+	return s.WriteItemNFOCtx(context.Background(), item)
+}
+
+// WriteItemNFOCtx writes an Emby/Kodi-compatible XML NFO next to the media item,
+// honoring context cancellation before DB reads and file writes.
+func (s *Service) WriteItemNFOCtx(ctx context.Context, item *model.Item) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if item.DirPath == "" {
 		return nil
 	}
@@ -843,7 +1122,7 @@ func (s *Service) WriteItemNFO(item *model.Item) error {
 		rootTag = "tvshow"
 	case "Movie":
 		var src model.MediaSource
-		if err := s.db.Gorm.Where("item_id = ?", item.ID).First(&src).Error; err == nil && src.Path != "" {
+		if err := s.db.Gorm.WithContext(ctx).Where("item_id = ?", item.ID).First(&src).Error; err == nil && src.Path != "" {
 			stem := strings.TrimSuffix(src.Path, filepath.Ext(src.Path))
 			targetPath = stem + ".nfo"
 		} else {
@@ -855,7 +1134,7 @@ func (s *Service) WriteItemNFO(item *model.Item) error {
 	}
 
 	var genres []string
-	_ = s.db.Gorm.Model(&model.ItemGenre{}).Where("item_id = ?", item.ID).Pluck("genre", &genres).Error
+	_ = s.db.Gorm.WithContext(ctx).Model(&model.ItemGenre{}).Where("item_id = ?", item.ID).Pluck("genre", &genres).Error
 	pids := decodeProviderIDsMap(item.ProviderIDsJSON)
 
 	type xmlUniqueID struct {
@@ -906,6 +1185,12 @@ func (s *Service) WriteItemNFO(item *model.Item) error {
 	content := append([]byte(xml.Header), out...)
 	if s.onFSChangeBegin != nil {
 		s.onFSChangeBegin(targetPath)
+	}
+	if err := ctx.Err(); err != nil {
+		if s.onFSChangeEnd != nil {
+			s.onFSChangeEnd(targetPath, false)
+		}
+		return err
 	}
 	writeErr := os.WriteFile(targetPath, content, 0o644)
 	if s.onFSChangeEnd != nil {

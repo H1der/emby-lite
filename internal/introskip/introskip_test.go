@@ -242,7 +242,7 @@ func TestAudioFingerprintDetectsSharedIntroInSyntheticPCM(t *testing.T) {
 	var seedB uint64 = 987654321
 	nextNoise := func(s *uint64) int16 {
 		*s = *s*6364136223846793005 + 1442695040888963407
-		return int16((*s >> 48) & 0x3FFF) - 8192
+		return int16((*s>>48)&0x3FFF) - 8192
 	}
 	for i := 0; i < totalSamples; i++ {
 		pcmA[i] = nextNoise(&seedA)

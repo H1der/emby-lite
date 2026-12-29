@@ -82,6 +82,21 @@ func TestEmbyEndToEndPlaybackAndPermissions(t *testing.T) {
 		t.Fatalf("expected initialized=false, got %s", rec.Body.String())
 	}
 
+	manifest, err := os.ReadFile("../../web/package.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var client, bootstrap struct{ Version string }
+	if err := json.Unmarshal(manifest, &client); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &bootstrap); err != nil {
+		t.Fatal(err)
+	}
+	if client.Version == "" || bootstrap.Version != client.Version {
+		t.Fatalf("bootstrap version %q must match web/package.json %q", bootstrap.Version, client.Version)
+	}
+
 	// 2. Setup initial admin
 	rec = doJSON(t, h, http.MethodPost, "/api/web/setup", "", map[string]any{
 		"username":    "admin",
@@ -90,6 +105,11 @@ func TestEmbyEndToEndPlaybackAndPermissions(t *testing.T) {
 	})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("setup failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doJSON(t, h, http.MethodGet, "/emby/Users/Public", "", nil)
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "[]" {
+		t.Fatalf("public user discovery must return an empty list after setup, got status %d", rec.Code)
 	}
 
 	// 3. Emby client login via /emby/Users/AuthenticateByName (mixed case!)

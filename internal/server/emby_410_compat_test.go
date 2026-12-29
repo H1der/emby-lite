@@ -213,6 +213,7 @@ func TestEmby410AndYambyCompatibility(t *testing.T) {
 		IsForced               *bool  `json:"IsForced"`
 		IsExternal             *bool  `json:"IsExternal"`
 		IsInterlaced           *bool  `json:"IsInterlaced"`
+		IsHearingImpaired      *bool  `json:"IsHearingImpaired"`
 		IsTextSubtitleStream   *bool  `json:"IsTextSubtitleStream"`
 		SupportsExternalStream *bool  `json:"SupportsExternalStream"`
 	}
@@ -226,7 +227,7 @@ func TestEmby410AndYambyCompatibility(t *testing.T) {
 			t.Fatalf("%s: expected at least %d MediaStreams, got %d", label, minCount, len(streams))
 		}
 		for i, st := range streams {
-			if st.Type == "" || st.Index == nil || st.IsDefault == nil || st.IsForced == nil || st.IsExternal == nil || st.IsInterlaced == nil || st.IsTextSubtitleStream == nil || st.SupportsExternalStream == nil {
+			if st.Type == "" || st.Index == nil || st.IsDefault == nil || st.IsForced == nil || st.IsExternal == nil || st.IsInterlaced == nil || st.IsHearingImpaired == nil || st.IsTextSubtitleStream == nil || st.SupportsExternalStream == nil {
 				t.Fatalf("%s: stream[%d] missing required EmbyMediaStream fields: %+v", label, i, st)
 			}
 		}

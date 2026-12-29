@@ -154,6 +154,72 @@ func (s *Service) stopAllWork() {
 func (s *Service) active() bool {
 	return s != nil && s.Enabled()
 }
+
 // ErrPluginDisabled is returned when a MediaInfo operation is requested while the
 // plugin master switch is off, so the admin UI can show an actionable message.
 var ErrPluginDisabled = errors.New("MediaInfoKeeper 插件未启用，请先在管理后台启用插件")
+
+// SetEnabledChangeHook registers a callback invoked after the master switch has
+// actually changed and been applied. It is used to clear runtime-only state in
+// migrated modules (e.g. introskip playback sessions) immediately on disable.
+func (s *Service) SetEnabledChangeHook(fn func(enabled bool)) {
+	if s == nil {
+		return
+	}
+	s.enabledHookMu.Lock()
+	s.onEnabledChange = fn
+	s.enabledHookMu.Unlock()
+}
+
+func (s *Service) fireEnabledChange(enabled bool) {
+	s.enabledHookMu.RLock()
+	fn := s.onEnabledChange
+	s.enabledHookMu.RUnlock()
+	if fn != nil {
+		fn(enabled)
+	}
+}
+
+// ActiveContext returns a context bound to the current enabled generation. When
+// the plugin is disabled (or disabled and re-enabled while an old task is still
+// unwinding), the returned context is cancelled immediately and callers must stop
+// issuing external requests or DB writes.
+func (s *Service) ActiveContext(parent context.Context) (context.Context, context.CancelFunc, error) {
+	if s == nil {
+		return nil, nil, ErrPluginDisabled
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	if err := parent.Err(); err != nil {
+		return nil, nil, err
+	}
+	// Lock order is always genMu -> mu (see generationContext and stopAllWork)
+	// so configuration saves, ActiveContext and worker dispatch cannot deadlock
+	// around the generation context and master switch.
+	s.genMu.Lock()
+	s.mu.RLock()
+	enabled := s.cfg.Enabled
+	genCtx := s.genCtx
+	s.mu.RUnlock()
+	s.genMu.Unlock()
+	if !enabled || genCtx == nil {
+		return nil, nil, ErrPluginDisabled
+	}
+	ctx, cancel := context.WithCancel(genCtx)
+	stopParent := context.AfterFunc(parent, cancel)
+	if err := parent.Err(); err != nil {
+		stopParent()
+		cancel()
+		return nil, nil, err
+	}
+	if err := genCtx.Err(); err != nil {
+		stopParent()
+		cancel()
+		return nil, nil, err
+	}
+	return ctx, func() {
+		stopParent()
+		cancel()
+	}, nil
+}

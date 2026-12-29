@@ -126,7 +126,7 @@ func (h *Handler) enhanceConfig() enhance.Config {
 	if h == nil || h.enhance == nil {
 		return enhance.DefaultConfig()
 	}
-	return h.enhance.GetConfig()
+	return h.enhance.EffectiveConfig()
 }
 
 func (h *Handler) effectiveLocalAddress(origin string) string {
@@ -3702,7 +3702,7 @@ func (h *Handler) SetFavorite(fav bool) gin.HandlerFunc {
 				h.webhooks.EmitFavorite(fav, targetUser, item, ud, webhookSessionFromPrincipal(c, p))
 			}
 		}
-		if fav && !prevFav && h.introskip != nil && h.introskip.GetConfig().ScanIntroOnFavorite {
+		if fav && !prevFav && h.introskip != nil && h.introskip.Enabled() && h.introskip.GetConfig().ScanIntroOnFavorite {
 			if item := h.getItemByID(itemID); item != nil {
 				if h.tasks != nil {
 					switch item.Type {

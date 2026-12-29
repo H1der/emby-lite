@@ -611,7 +611,7 @@ func folderBaseName(raw string) string {
 	return s
 }
 
-// EnsureLibraryRootFolders materializes a physical root Folder item (parent_id='')
+// EnsureLibraryRootFolders materializes a physical root Folder item (parent_id=”)
 // for every configured path of every non-boxset library, and reparents existing
 // top-level Folder/Series/Movie rows under their matching physical root folder.
 //

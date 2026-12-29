@@ -19,17 +19,17 @@ import (
 )
 
 const (
-	fpSampleRate    = 8000
-	fpWindowSize    = 2048 // 256 ms
-	fpHopSize       = 1024 // 128 ms
-	fpNumBands      = 33   // produces 32 differential bits per frame
-	fpMinFreqHz     = 300.0
-	fpMaxFreqHz     = 3000.0
-	fpCacheMagic    = "ELFP"
-	fpFrameSeconds  = float64(fpHopSize) / float64(fpSampleRate) // 0.128s
-	fpMinIntroSecs  = 15.0
-	fpMinBitAgree   = 23   // >= 23/32 (~71.9%) bit agreement per frame (random chance = 16/32)
-	fpMaxGapFrames  = 16   // tolerate up to ~2s brief dips inside an intro
+	fpSampleRate   = 8000
+	fpWindowSize   = 2048 // 256 ms
+	fpHopSize      = 1024 // 128 ms
+	fpNumBands     = 33   // produces 32 differential bits per frame
+	fpMinFreqHz    = 300.0
+	fpMaxFreqHz    = 3000.0
+	fpCacheMagic   = "ELFP"
+	fpFrameSeconds = float64(fpHopSize) / float64(fpSampleRate) // 0.128s
+	fpMinIntroSecs = 15.0
+	fpMinBitAgree  = 23 // >= 23/32 (~71.9%) bit agreement per frame (random chance = 16/32)
+	fpMaxGapFrames = 16 // tolerate up to ~2s brief dips inside an intro
 )
 
 // FingerprintMatch describes a matched intro interval between two episodes.
@@ -52,8 +52,8 @@ type SeasonScanStats struct {
 }
 
 var (
-	hannWindow  []float64
-	bandEdges   []int
+	hannWindow []float64
+	bandEdges  []int
 )
 
 func init() {

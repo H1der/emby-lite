@@ -79,6 +79,8 @@ type Service struct {
 	strmProbeResolver STRMProbeResolveFunc
 	strmProbeConc     func() int
 	mediaInfoRestore  MediaInfoRestoreFunc
+	gateMu            sync.RWMutex
+	enhanceGate       func() bool
 }
 
 func defaultScanConcurrency() int {
@@ -885,35 +887,35 @@ type preparedMediaSource struct {
 }
 
 type preparedIngest struct {
-	cand         scanCandidate
-	depHash      string
-	isTV         bool
-	seriesDir    string
-	seasonDir    string
-	seasonNum    int
-	episodeNum   int
-	stem         string
-	title        string
-	origTitle    string
-	sortTitle    string
-	pinyin       string
-	overview     string
-	tagline      string
-	year         int
-	premiereDate string
-	rating       float64
-	officialRat  string
-	runtimeTicks int64
-	providerIDs  map[string]string
-	studios      []string
-	genres       []string
-	tags         []string
-	nfo          *NFO
-	hasNFO       bool
-	images       map[string]fileMeta
-	subtitles    []fileMeta
-	snap         *dirSnapshot
-	mediaSource  preparedMediaSource
+	cand           scanCandidate
+	depHash        string
+	isTV           bool
+	seriesDir      string
+	seasonDir      string
+	seasonNum      int
+	episodeNum     int
+	stem           string
+	title          string
+	origTitle      string
+	sortTitle      string
+	pinyin         string
+	overview       string
+	tagline        string
+	year           int
+	premiereDate   string
+	rating         float64
+	officialRat    string
+	runtimeTicks   int64
+	providerIDs    map[string]string
+	studios        []string
+	genres         []string
+	tags           []string
+	nfo            *NFO
+	hasNFO         bool
+	images         map[string]fileMeta
+	subtitles      []fileMeta
+	snap           *dirSnapshot
+	mediaSource    preparedMediaSource
 	collectionName string
 }
 
@@ -1485,7 +1487,7 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 	// Stage 8: Auto-group cross-folder TV series & auto-merge multi-version movies/episodes.
 	mergedTotal := 0
 	if scanErr == nil && (lib.AutoMergeVersions || lib.AutoGroupSeries) && (stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 || stats.ItemsMoved > 0 || stats.ItemsRemoved > 0 || lib.LastScannedAt == nil) {
-		if cStats, cErr := ConsolidateLibrary(s.db, lib.ID); cErr != nil {
+		if cStats, cErr := s.consolidateLibrary(lib.ID); cErr != nil {
 			slog.Warn("library consolidation warning", "library", lib.Name, "err", cErr)
 		} else if cStats != nil {
 			stats.SeriesMerged = cStats.SeriesMerged
@@ -2168,7 +2170,7 @@ func (s *Service) writeMovieTx(tx *gorm.DB, lib *model.Library, p *preparedInges
 		RuntimeTicks:    p.runtimeTicks,
 		ProviderIDsJSON: mustJSON(p.providerIDs),
 		StudiosJSON:     mustJSON(p.studios),
-		CollectionName: p.collectionName,
+		CollectionName:  p.collectionName,
 		DirPath:         p.cand.dir,
 		ScanKey:         scanKey,
 		RandomKey:       StableID("rnd", scanKey)[:12],
@@ -2682,7 +2684,7 @@ func (s *Service) applyLockedFieldsTx(tx *gorm.DB, next, existing *model.Item) {
 }
 
 func (s *Service) isPinyinSortEnabled() bool {
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || !s.enhanceEnabled() {
 		return false
 	}
 	raw := strings.TrimSpace(s.db.GetSetting("enhance.config", ""))

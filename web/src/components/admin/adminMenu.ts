@@ -11,7 +11,6 @@ import IconKeyRound from '~icons/lucide/key-round'
 import IconLayoutDashboard from '~icons/lucide/layout-dashboard'
 import IconLibrary from '~icons/lucide/library'
 import IconMonitorSmartphone from '~icons/lucide/monitor-smartphone'
-import IconPalette from '~icons/lucide/palette'
 import IconPuzzle from '~icons/lucide/puzzle'
 import IconScrollText from '~icons/lucide/scroll-text'
 import IconSearchCheck from '~icons/lucide/search-check'
@@ -35,7 +34,6 @@ export type AdminSectionKey =
   | 'media-files'
   | 'plugins'
   | 'playback-intro'
-  | 'playback-display'
   | 'access-users'
   | 'access-groups'
   | 'access-sessions'
@@ -115,7 +113,7 @@ export const ADMIN_MENU_GROUPS: Menu<AdminDomains> = [
         routeName: 'admin-media-metadata',
         path: '/admin/media/metadata',
         label: '刮削与元数据',
-        description: 'TMDB 刮削、待人工匹配队列、中文回退与豆瓣增强',
+        description: 'TMDB 刮削配置、待人工匹配队列与手动搜索识别',
         icon: IconSearchCheck,
         badgeKey: 'matchQueue',
       },
@@ -124,7 +122,7 @@ export const ADMIN_MENU_GROUPS: Menu<AdminDomains> = [
         routeName: 'admin-media-files',
         path: '/admin/media/files',
         label: '文件管理',
-        description: '受限媒体目录文件管理与受控白名单深度删除策略',
+        description: '受限媒体目录文件浏览与管理',
         icon: IconFolder,
       },
     ],
@@ -139,16 +137,8 @@ export const ADMIN_MENU_GROUPS: Menu<AdminDomains> = [
         routeName: 'admin-playback-intro',
         path: '/admin/playback/intro',
         label: '片头与片尾',
-        description: '片头片尾跳过标记、在线片头库、音频指纹与快进行为打标',
+        description: '原版 Emby 片头片尾跳过标记的查看、手工编辑与删除',
         icon: IconSkipForward,
-      },
-      {
-        key: 'playback-display',
-        routeName: 'admin-playback-display',
-        path: '/admin/playback/display',
-        label: '展示与搜索',
-        description: '播放源美化、详情展示增强、拼音排序、搜索范围与跨库虚拟多版本',
-        icon: IconPalette,
       },
     ],
   },
@@ -218,7 +208,7 @@ export const ADMIN_MENU_GROUPS: Menu<AdminDomains> = [
         routeName: 'admin-ops-backup',
         path: '/admin/ops/backup',
         label: '备份与维护',
-        description: '数据库备份、跨库可移植恢复与一键数据库维护',
+        description: '数据库备份与跨库可移植恢复',
         icon: IconDatabaseBackup,
       },
       {
@@ -281,7 +271,6 @@ const legacySections: Readonly<Record<string, AdminSectionKey>> = {
   dashboard: 'overview',
   libraries: 'media-libraries',
   virtual: 'media-virtual',
-  enhance: 'playback-display',
   strm302: 'plugins',
   danmaku: 'plugins',
   scraper: 'media-metadata',
@@ -296,8 +285,8 @@ const legacySections: Readonly<Record<string, AdminSectionKey>> = {
 const legacyPluginPaths: Readonly<Record<string, string>> = {
   strm302: '/admin/plugins/strm302',
   danmaku: '/admin/plugins/danmaku',
+  enhance: '/admin/plugins/mediainfo-keeper?tab=enhance',
 }
-
 export function resolveLegacyAdminTab(tab?: unknown): string {
   if (typeof tab === 'string' && Object.hasOwn(legacyPluginPaths, tab)) return legacyPluginPaths[tab]
   const key = typeof tab === 'string' && Object.hasOwn(legacySections, tab) ? legacySections[tab] : 'overview'

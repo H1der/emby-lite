@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"emby-lite/internal/featuregate"
 	"emby-lite/internal/model"
 	"emby-lite/internal/scanner"
 
@@ -50,9 +51,12 @@ func (s *Service) MaintainDatabase(ctx context.Context, progressFn func(progress
 	if s == nil || s.db == nil {
 		return nil, errors.New("enhance service unavailable")
 	}
+	if !s.Enabled() {
+		return nil, featuregate.ErrDisabled
+	}
 	started := time.Now()
 	report := &MaintenanceReport{}
-	enablePinyin := s.GetConfig().EnablePinyinSortName
+	enablePinyin := s.EffectiveConfig().EnablePinyinSortName
 
 	var totalItems int64
 	_ = s.db.Gorm.WithContext(ctx).Model(&model.Item{}).Where("soft_deleted_at IS NULL").Count(&totalItems).Error
@@ -73,6 +77,9 @@ func (s *Service) MaintainDatabase(ctx context.Context, progressFn func(progress
 	for {
 		if ctx.Err() != nil {
 			return report, ctx.Err()
+		}
+		if !s.Enabled() {
+			return report, featuregate.ErrDisabled
 		}
 		var batch []model.Item
 		if err := s.db.Gorm.WithContext(ctx).

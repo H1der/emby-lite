@@ -214,7 +214,7 @@ func TestEmbyFolderTabSortOrder(t *testing.T) {
 	for path, body := range map[string]string{
 		filepath.Join(s1Dir, "生活大爆炸.S01E01.strm"):        "https://example.com/s01e01.mp4\n",
 		filepath.Join(s2Dir, "生活大爆炸.S02E01.strm"):        "https://example.com/s02e01.mp4\n",
-		filepath.Join(metadataDir, "poster.json"):              "{}",
+		filepath.Join(metadataDir, "poster.json"):        "{}",
 		filepath.Join(looseSeasonDir, "A计划.S01E01.strm"): "https://example.com/ajh01.mp4\n",
 	} {
 		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {

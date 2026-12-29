@@ -14,6 +14,7 @@ import (
 
 	"gorm.io/gorm"
 )
+
 const (
 	settingTitleOrganizePrefix = "metatube.title_organize."
 	// MetadataExtraTitleOrganizeState is the MetadataResult.Extra key carrying

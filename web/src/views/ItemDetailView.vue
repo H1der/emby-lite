@@ -542,8 +542,8 @@
       <n-modal v-model:show="showDeleteModal" preset="card" title="确认删除条目" class="max-w-md w-full">
         <div class="space-y-3 text-xs text-ink-secondary max-h-[85vh] overflow-y-auto">
           <p>确定要删除 <strong class="text-ink">{{ item?.Name }}</strong> 吗？</p>
-          <n-checkbox v-model:checked="deleteDeepPhysical">
-            同时深度删除磁盘物理文件、伴生文件与空父目录（需在「运维与迁移」中开启 DeepDelete，且严格受白名单目录保护）
+          <n-checkbox v-model:checked="deleteDeepPhysical" :disabled="!mediainfoPluginEnabled">
+            同时深度删除磁盘物理文件、伴生文件与空父目录（需先在插件管理启用 MediaInfoKeeper，并配置「深度删除」白名单目录）
           </n-checkbox>
         </div>
         <template #footer>
@@ -715,7 +715,11 @@ const adminMenuOptions = computed(() => {
     )
   }
   if (t === 'Series' || t === 'Season' || t === 'Episode') {
-    opts.push({ label: '🔎 扫描片头片尾', key: 'scan_intro' })
+    opts.push({
+      label: mediainfoPluginEnabled.value ? '🔎 扫描片头片尾' : '🔎 扫描片头片尾（需启用 MediaInfoKeeper 插件）',
+      key: 'scan_intro',
+      disabled: !mediainfoPluginEnabled.value,
+    })
   }
   if (t === 'Series') {
     opts.push({ label: '刷新剧集组与季集元数据', key: 'scrape_episodes' })
@@ -754,7 +758,7 @@ async function onAdminMenuSelect(key: string) {
     showDeleteModal.value = true
     return
   }
-  if ((key === 'extract_mi' || key === 'delete_mi_json') && !mediainfoPluginEnabled.value) {
+  if ((key === 'extract_mi' || key === 'delete_mi_json' || key === 'scan_intro') && !mediainfoPluginEnabled.value) {
     message.warning('请先启用 MediaInfoKeeper 插件')
     return
   }
@@ -830,6 +834,11 @@ async function confirmClearIntro() {
 
 async function confirmDeleteItem() {
   if (!item.value) return
+  if (deleteDeepPhysical.value && !mediainfoPluginEnabled.value) {
+    deleteDeepPhysical.value = false
+    message.warning('请先启用 MediaInfoKeeper 插件')
+    return
+  }
   if (deleteDeepPhysical.value) {
     const ok = await confirmCatastrophic({
       title: '深度删除磁盘文件',
@@ -851,7 +860,12 @@ async function confirmDeleteItem() {
     }
     router.back()
   } catch (e: any) {
-    message.error(e.message || '删除失败')
+    if (isPluginDisabledError(e)) {
+      mediainfoPluginEnabled.value = false
+      message.warning('请先启用 MediaInfoKeeper 插件')
+    } else {
+      message.error(e.message || '删除失败')
+    }
   } finally {
     adminActionBusy.value = false
   }
