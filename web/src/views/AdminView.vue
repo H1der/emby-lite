@@ -1,45 +1,51 @@
 <template>
-  <div class="space-y-6">
-    <!-- Compact contextual admin header with breadcrumb + global actions -->
-    <div class="glass-panel rounded-xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
-      <div class="min-w-0">
-        <nav aria-label="后台位置" class="flex items-center gap-1.5 text-xs text-ink-muted mb-1">
-          <span>管理控制台</span>
-          <template v-if="pluginDetailId">
-            <span aria-hidden="true">/</span>
-            <span>插件管理</span>
-            <span aria-hidden="true">/</span>
-            <span class="text-ink-secondary font-medium">{{ pluginDetailName }}</span>
-          </template>
-          <template v-else>
-            <template v-if="!activeSection.isDirect">
+  <div class="admin-canvas">
+    <!-- Flat contextual admin header: shares .admin-container with the body -->
+    <header class="admin-header">
+      <div class="admin-container flex flex-wrap items-end justify-between gap-4">
+        <div class="min-w-0">
+          <nav aria-label="后台位置" class="flex items-center gap-1.5 text-xs text-ink-muted mb-1">
+            <span>管理控制台</span>
+            <template v-if="pluginDetailId">
               <span aria-hidden="true">/</span>
-              <span>{{ activeSection.group.label }}</span>
+              <span>插件管理</span>
+              <span aria-hidden="true">/</span>
+              <span class="text-ink-secondary font-medium">{{ pluginDetailName }}</span>
             </template>
-            <span aria-hidden="true">/</span>
-            <span class="text-ink-secondary font-medium">{{ activeSection.item.label }}</span>
-          </template>
-        </nav>
-        <h1 class="text-xl sm:text-2xl font-bold text-ink tracking-tight">{{ headerTitle }}</h1>
-        <p class="text-xs text-ink-muted mt-0.5">{{ headerDescription }}</p>
+            <template v-else>
+              <template v-if="!activeSection.isDirect">
+                <span aria-hidden="true">/</span>
+                <span>{{ activeSection.group.label }}</span>
+              </template>
+              <span aria-hidden="true">/</span>
+              <span class="text-ink-secondary font-medium">{{ activeSection.item.label }}</span>
+            </template>
+          </nav>
+          <h1 class="text-xl sm:text-2xl font-bold text-ink tracking-tight">{{ headerTitle }}</h1>
+          <p class="text-xs text-ink-muted mt-0.5">{{ headerDescription }}</p>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <n-button size="small" secondary @click="refreshActiveSection">刷新当前页</n-button>
+          <n-button size="small" type="primary" @click="scanAll">
+            <template #icon><IconZap class="w-4 h-4" aria-hidden="true" /></template>
+            扫描全部媒体库
+          </n-button>
+        </div>
       </div>
-      <div class="flex items-center gap-2 shrink-0">
-        <n-button size="small" secondary @click="refreshActiveSection">刷新当前页</n-button>
-        <n-button size="small" type="primary" @click="scanAll">
-          <template #icon><IconZap class="w-4 h-4" aria-hidden="true" /></template>
-          扫描全部媒体库
-        </n-button>
-      </div>
-    </div>
+    </header>
 
     <!--
       Nested admin section route renders inside this persistent shell so
       provideAdminData(), lazy-load tracking, and the SSE stream stay alive
       across sub-page switches and tear down cleanly when leaving /admin.
     -->
-    <router-view v-slot="{ Component }">
-      <component :is="Component" ref="activePanelRef" />
-    </router-view>
+    <div class="admin-body">
+      <div class="admin-container">
+        <router-view v-slot="{ Component }">
+          <component :is="Component" ref="activePanelRef" />
+        </router-view>
+      </div>
+    </div>
   </div>
 </template>
 

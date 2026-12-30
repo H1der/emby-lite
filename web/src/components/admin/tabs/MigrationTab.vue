@@ -1,6 +1,11 @@
 <template>
-  <div class="space-y-6 mx-auto w-full max-w-4xl">
-    <n-card size="small" title="从旧 Emby 完整迁移（媒体库 / 元数据 / 演职人员 / 用户 / 观看进度）">
+  <div class="admin-section">
+    <div class="admin-section-head">
+      <div>
+        <h2 class="admin-section-title">从旧 Emby 完整迁移</h2>
+        <p class="admin-section-desc">媒体库 / 元数据 / 演职人员 / 用户 / 观看进度</p>
+      </div>
+    </div>
       <div class="text-xs text-ink-muted mb-3">
         纯 Go 只读读取原 Emby 配置目录，自动识别 <code>root/default</code>（媒体库）、<code>data/library.db</code>（影视元数据）与 <code>data/users.db</code>（用户与观看记录）。
       </div>
@@ -71,7 +76,7 @@
           >
             {{ showAdvancedMig ? '▾ 收起手动指定路径与高级选项' : '▸ 高级选项（手动指定 db / root 路径、覆盖策略）' }}
           </button>
-          <div v-if="showAdvancedMig" class="mt-2 p-3 rounded-xl neu-inset space-y-2">
+          <div v-if="showAdvancedMig" class="mt-2 p-3 admin-well space-y-2">
             <n-form-item label="root/default 目录（可选覆盖）" :show-feedback="false">
               <div class="flex gap-2 w-full">
                 <n-input v-model:value="migForm.root_default_dir" aria-label="root/default 目录" placeholder="例如：/emby-config/root/default" />
@@ -106,7 +111,7 @@
       </n-form>
 
       <!-- Background migration task progress -->
-      <div v-if="migTask" class="mt-3 p-3.5 rounded-2xl neu-inset text-xs text-ink-secondary space-y-2">
+      <div v-if="migTask" class="mt-4 p-3.5 admin-well text-xs text-ink-secondary space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <span class="font-semibold text-[var(--accent)]">迁移任务</span>
@@ -142,7 +147,7 @@
       <!-- Preview Report -->
       <div
         v-if="migPreview"
-        class="mt-3 p-3.5 rounded-2xl neu-inset text-xs text-ink-secondary space-y-2"
+        class="mt-4 p-3.5 admin-well text-xs text-ink-secondary space-y-2"
       >
         <div class="font-semibold text-[var(--accent)]">预检报告</div>
         <div v-if="migPreview.resolved" class="text-xs text-ink-muted space-y-0.5 font-mono break-all">
@@ -152,48 +157,50 @@
         </div>
 
         <div class="grid grid-cols-2 gap-2 pt-1">
-          <div class="rounded-xl glass-card px-2.5 py-1.5">
+          <div class="admin-tile px-3 py-2">
             媒体库：<strong>{{ migPreview.libraries_found }}</strong>（新建 {{ migPreview.new_libraries_to_create }}）
           </div>
-          <div class="rounded-xl glass-card px-2.5 py-1.5">
+          <div class="admin-tile px-3 py-2">
             影视条目：<strong>{{ migPreview.items_found }}</strong>
             <span class="text-xs text-ink-muted ml-1">
               (电影 {{ migPreview.movies_found }} / 剧集 {{ migPreview.series_found }} / 季 {{ migPreview.seasons_found }} / 集 {{ migPreview.episodes_found }})
             </span>
           </div>
-          <div class="rounded-xl glass-card px-2.5 py-1.5">
+          <div class="admin-tile px-3 py-2">
             旧用户：<strong>{{ migPreview.users_found }}</strong>（新建 {{ migPreview.new_users_to_create }}）
           </div>
-          <div class="rounded-xl glass-card px-2.5 py-1.5">
+          <div class="admin-tile px-3 py-2">
             观看记录：<strong>{{ migPreview.watch_records_found }}</strong>（预计可关联 <strong>{{ migPreview.matched_watch_records }}</strong>）
           </div>
-          <div class="rounded-xl glass-card px-2.5 py-1.5 col-span-2">
+          <div class="admin-tile px-3 py-2 col-span-2">
             整库元数据：合集 <strong>{{ migPreview.box_sets_found || 0 }}</strong> / 标签 <strong>{{ migPreview.tags_found || 0 }}</strong> / 章节 <strong>{{ migPreview.chapters_found || 0 }}</strong> / 媒体流 <strong>{{ migPreview.streams_found || 0 }}</strong>
           </div>
         </div>
 
         <div v-if="migPreview.libraries && migPreview.libraries.length > 0" class="space-y-1 pt-1">
           <div class="text-xs text-ink-muted">识别到的媒体库（路径已应用前缀映射）：</div>
-          <div class="max-h-36 overflow-y-auto space-y-1">
+          <div class="max-h-36 overflow-y-auto overflow-x-hidden admin-list">
             <div
               v-for="lib in migPreview.libraries"
               :key="lib.name"
-              class="rounded-xl glass-card px-2.5 py-1.5 flex flex-col gap-0.5"
+              class="admin-row"
             >
-              <div class="flex items-center justify-between gap-2">
-                <span class="font-semibold text-ink">{{ lib.name }}</span>
-                <div class="flex items-center gap-1.5">
-                  <span class="text-xs px-1.5 py-0.5 rounded bg-[var(--surface-sunken)] text-ink-secondary">{{ lib.kind }}</span>
-                  <span
-                    class="text-xs px-1.5 py-0.5 rounded font-medium"
-                    :class="lib.exists ? 'bg-[var(--surface-sunken)] text-[var(--text-secondary)]' : 'bg-[var(--accent-soft)] text-[var(--text-primary)]'"
-                  >
-                    {{ lib.exists ? '已存在（合并路径）' : '将新建' }}
-                  </span>
+              <div class="min-w-0 flex-1 space-y-0.5">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-semibold text-ink">{{ lib.name }}</span>
+                  <div class="flex items-center gap-1.5">
+                    <span class="text-xs px-1.5 py-0.5 rounded bg-[var(--surface-sunken)] text-ink-secondary">{{ lib.kind }}</span>
+                    <span
+                      class="text-xs px-1.5 py-0.5 rounded font-medium"
+                      :class="lib.exists ? 'bg-[var(--surface-sunken)] text-[var(--text-secondary)]' : 'bg-[var(--accent-soft)] text-[var(--text-primary)]'"
+                    >
+                      {{ lib.exists ? '已存在（合并路径）' : '将新建' }}
+                    </span>
+                  </div>
                 </div>
-              </div>
-              <div class="text-xs font-mono text-ink-muted break-all">
-                {{ (lib.paths || []).join(' ; ') || '（无目录路径）' }}
+                <div class="text-xs font-mono text-ink-muted break-all">
+                  {{ (lib.paths || []).join(' ; ') || '（无目录路径）' }}
+                </div>
               </div>
             </div>
           </div>
@@ -204,7 +211,6 @@
           <div v-for="(w, i) in migPreview.warnings" :key="i">• {{ w }}</div>
         </div>
       </div>
-    </n-card>
 
     <DirectoryPicker
       v-model:show="pickerOpen"
@@ -217,7 +223,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NProgress, NTag, useMessage } from 'naive-ui'
+import { NButton, NCheckbox, NForm, NFormItem, NInput, NProgress, NTag, useMessage } from 'naive-ui'
 import { apiFetch } from '../../../api/client'
 import DirectoryPicker from '../../DirectoryPicker.vue'
 

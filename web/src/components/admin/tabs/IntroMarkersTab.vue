@@ -1,13 +1,16 @@
 <template>
-  <div class="space-y-6 mx-auto w-full max-w-5xl">
+  <div class="admin-section">
     <!-- Intro / Credits Markers -->
-    <n-card size="small" title="片头 / 片尾跳过标记（Emby 客户端 + Web 播放器）">
-      <template #header-extra>
-        <div class="flex items-center gap-1.5">
-          <n-tag v-if="markerTotal > 0" size="tiny" :bordered="false">{{ markerTotal }} 条</n-tag>
-          <n-button size="tiny" type="primary" @click="openIntroModal">+ 新增标记</n-button>
-        </div>
-      </template>
+    <div class="admin-section-head">
+      <div>
+        <h2 class="admin-section-title">片头 / 片尾跳过标记</h2>
+        <p class="admin-section-desc">Emby 客户端 + Web 播放器</p>
+      </div>
+      <div class="admin-section-actions">
+        <n-tag v-if="markerTotal > 0" size="tiny" :bordered="false">{{ markerTotal }} 条</n-tag>
+        <n-button size="tiny" type="primary" @click="openIntroModal">+ 新增标记</n-button>
+      </div>
+    </div>
 
       <!-- Search & filters: find one show's rules instead of scrolling a raw ID list. -->
       <div class="space-y-2 mb-3">
@@ -60,13 +63,13 @@
       <div v-else-if="markers.length === 0" class="py-8 text-center text-sm text-ink-muted">
         {{ markerFiltersActive ? '没有符合条件的跳过标记，试试清除筛选条件。' : '暂无跳过标记（可按剧集批量配置整季，或按单集精确配置）' }}
       </div>
-      <div v-else class="space-y-2.5 max-h-96 overflow-y-auto">
+      <div v-else class="admin-list max-h-96 overflow-y-auto overflow-x-hidden">
         <div
           v-for="m in markers"
           :key="m.id"
-          class="rounded-2xl neu-inset p-3.5 flex items-start justify-between gap-3"
+          class="admin-row"
         >
-          <div class="text-xs space-y-1 min-w-0">
+          <div class="text-xs space-y-1 min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-1.5">
               <span class="text-ink font-semibold truncate">{{ m.title }}</span>
               <n-tag size="tiny" :type="scopeTagType(m.scope)" :bordered="false">{{ scopeLabel(m.scope) }}</n-tag>
@@ -85,7 +88,7 @@
               <span class="font-mono text-[11px]">{{ markerIdHint(m) }}</span>
             </div>
           </div>
-          <n-button size="tiny" type="error" quaternary @click="deleteMarker(m.id)">删除</n-button>
+          <n-button size="tiny" type="error" quaternary class="shrink-0" @click="deleteMarker(m.id)">删除</n-button>
         </div>
       </div>
 
@@ -100,9 +103,8 @@
           </n-button>
         </div>
       </div>
-    </n-card>
 
-    <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl neu-inset px-3.5 py-2.5 text-xs text-ink-muted">
+    <div class="mt-6 admin-well px-3.5 py-2.5 text-xs text-ink-muted flex flex-wrap items-center justify-between gap-2">
       <span>片头 / 片尾自动检测、在线片头库与播放行为打标已归入 MediaInfoKeeper 插件。</span>
       <router-link
         to="/admin/plugins/mediainfo-keeper?tab=intro-detect"
@@ -141,7 +143,7 @@
                 v-for="t in targetResults"
                 :key="t.id"
                 type="button"
-                class="w-full text-left px-2.5 py-2 rounded-xl neu-inset text-xs transition"
+                class="w-full text-left px-2.5 py-2 admin-well text-xs transition"
                 :class="introForm.item_id === t.id || introForm.series_id === t.id ? 'ring-1 ring-[var(--accent)]' : ''"
                 @click="selectTarget(t)"
               >
@@ -158,7 +160,7 @@
           </div>
         </n-form-item>
 
-        <div v-if="selectedTarget" class="rounded-xl neu-inset px-3 py-2 mb-3 text-xs space-y-0.5">
+        <div v-if="selectedTarget" class="admin-well px-3 py-2 mb-3 text-xs space-y-0.5">
           <div class="text-ink font-semibold">已选择：{{ selectedTarget.label }}</div>
           <div class="text-ink-muted">
             生效范围：{{ scopeLabel(selectedTargetScope) }}
@@ -224,7 +226,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
-  NButton, NCard, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NTag, useMessage,
+  NButton, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NTag, useMessage,
 } from 'naive-ui'
 import {
   deleteIntroMarker,

@@ -1,20 +1,26 @@
 <template>
-  <div class="space-y-4 mx-auto w-full max-w-5xl">
+  <div>
     <!-- Notification Enhancement Policy -->
-    <n-card size="small" title="通知增强策略（收藏剧集更新 & 接管入库事件）">
-      <template #header-extra>
-        <n-button size="small" type="primary" :loading="savingNotifPolicy" @click="saveNotifPolicy">保存策略</n-button>
-      </template>
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
-          <div>
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <div>
+          <h2 class="admin-section-title">通知增强策略</h2>
+          <p class="admin-section-desc">收藏剧集更新通知与接管系统新媒体通知 (library.new)</p>
+        </div>
+        <div class="admin-section-actions">
+          <n-button size="small" type="primary" :loading="savingNotifPolicy" @click="saveNotifPolicy">保存策略</n-button>
+        </div>
+      </div>
+      <div class="admin-list">
+        <div class="admin-row">
+          <div class="min-w-0 flex-1">
             <div class="text-sm font-semibold text-ink">启用收藏剧集更新通知</div>
             <div class="text-xs text-ink-muted">当用户收藏的剧集有新集入库时推送 <code>favorites.update</code> 事件</div>
           </div>
           <n-switch v-model:value="notifPolicy.enable_notification_enhance" aria-label="启用收藏剧集更新通知" />
         </div>
-        <div class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
-          <div>
+        <div class="admin-row">
+          <div class="min-w-0 flex-1">
             <div class="text-sm font-semibold text-ink">接管系统新媒体通知 (library.new)</div>
             <div class="text-xs text-ink-muted">关闭泛化全库 <code>library.new</code>，仅将收藏剧集更新通过 <code>library.new</code> 发出</div>
           </div>
@@ -25,15 +31,19 @@
           />
         </div>
       </div>
-    </n-card>
+    </section>
 
-    <n-card size="small" title="通知与 Webhook（兼容 Emby 4.8+ / MoviePilot）">
-      <template #header-extra>
-        <div class="flex items-center gap-2">
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <div>
+          <h2 class="admin-section-title">通知与 Webhook</h2>
+          <p class="admin-section-desc">兼容 Emby 4.8+ / MoviePilot，按事件树与范围精准推送</p>
+        </div>
+        <div class="admin-section-actions">
           <n-button size="small" secondary @click="loadAll">刷新</n-button>
           <n-button size="small" type="primary" @click="openCreate">+ 添加通知</n-button>
         </div>
-      </template>
+      </div>
 
       <div v-if="loading && webhooks.length === 0" class="py-10 text-center text-sm text-ink-muted">
         加载中...
@@ -48,13 +58,13 @@
         </div>
       </div>
 
-      <div v-else class="space-y-3">
+      <div v-else class="admin-list">
         <div
           v-for="wh in webhooks"
           :key="wh.id"
-          class="rounded-2xl neu-inset p-4 flex flex-wrap items-start justify-between gap-3"
+          class="admin-row flex-wrap"
         >
-          <div class="space-y-1.5 min-w-0 flex-1">
+          <div class="space-y-1.5 min-w-0 flex-1 basis-full sm:basis-auto">
             <div class="flex items-center flex-wrap gap-2">
               <span class="font-semibold text-ink">{{ wh.name || 'Webhook 通知' }}</span>
               <n-tag size="tiny" :type="wh.enabled ? 'success' : 'default'">
@@ -74,7 +84,7 @@
             </div>
           </div>
 
-          <div class="flex items-center flex-wrap gap-2 shrink-0">
+          <div class="flex flex-wrap items-center gap-2 max-w-full">
             <n-switch
               :value="wh.enabled"
               size="small"
@@ -95,7 +105,7 @@
           </div>
         </div>
       </div>
-    </n-card>
+    </section>
 
     <!-- Create / Edit Webhook Modal (mirrors Emby 4.8+ Notification Editor) -->
     <n-modal
@@ -145,7 +155,7 @@
             </n-button>
             <div
               v-if="lastTestResult"
-              class="rounded-xl px-3 py-2 text-xs"
+              class="admin-well px-3 py-2 text-xs"
               :class="lastTestResult.success
                 ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] border border-[var(--border)]'
                 : 'bg-[var(--surface-sunken)] text-[var(--text-secondary)] border border-[var(--border-strong)]'"
@@ -271,7 +281,7 @@
         <div class="text-xs text-ink-muted">
           当请求内容类型为 <code class="font-mono">multipart/form-data</code> 时，下方 JSON 会放在表单字段 <code class="font-mono">data</code> 中发送；为 <code class="font-mono">application/json</code> 时直接作为请求体发送。
         </div>
-        <pre class="rounded-xl neu-inset p-3 text-xs font-mono overflow-auto max-h-[55vh] text-ink-secondary whitespace-pre-wrap break-all">{{ currentSampleJSON }}</pre>
+        <pre class="admin-well p-3 text-xs font-mono overflow-auto max-h-[55vh] text-ink-secondary whitespace-pre-wrap break-all">{{ currentSampleJSON }}</pre>
       </div>
     </n-modal>
   </div>
@@ -280,7 +290,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
-  NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NModal, NSelect, NSwitch, NTag, useMessage,
+  NButton, NCheckbox, NForm, NFormItem, NInput, NModal, NSelect, NSwitch, NTag, useMessage,
 } from 'naive-ui'
 import { apiFetch, getEnhanceConfig, patchEnhanceConfig } from '../api/client'
 import { useConfirm } from '../composables/useConfirm'

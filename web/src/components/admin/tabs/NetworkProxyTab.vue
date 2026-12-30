@@ -1,12 +1,15 @@
 <template>
-  <div class="space-y-6 mx-auto w-full max-w-4xl">
-    <n-card size="small" title="全局按域名分流代理 & UDP 7359 局域网发现">
-      <template #header-extra>
-        <div class="flex items-center gap-1.5">
-          <n-button size="tiny" secondary :loading="proxyTesting" @click="runProxyTest">测试代理连通性</n-button>
-          <n-button size="tiny" type="primary" :loading="proxySaving" @click="saveProxyCfg">保存</n-button>
-        </div>
-      </template>
+  <div class="admin-section">
+    <div class="admin-section-head">
+      <div>
+        <h2 class="admin-section-title">全局按域名分流代理 &amp; UDP 7359 局域网发现</h2>
+        <p class="admin-section-desc">作用于 TMDB/豆瓣/IntroDB/Webhook 的出站代理与局域网发现地址</p>
+      </div>
+      <div class="admin-section-actions">
+        <n-button size="tiny" secondary :loading="proxyTesting" @click="runProxyTest">测试代理连通性</n-button>
+        <n-button size="tiny" type="primary" :loading="proxySaving" @click="saveProxyCfg">保存</n-button>
+      </div>
+    </div>
       <n-form label-placement="top" size="small">
         <div class="flex items-center justify-between mb-2">
           <n-checkbox v-model:checked="proxyCfg.enable_proxy_server">启用全局按域名出站代理（作用于 TMDB/豆瓣/IntroDB/Webhook）</n-checkbox>
@@ -36,7 +39,7 @@
           <n-checkbox v-model:checked="proxyCfg.enable_gzip">启用出站 Gzip 压缩</n-checkbox>
           <n-checkbox v-if="proxyCfg.has_proxy_server_url" v-model:checked="proxyCfg.clear_proxy_server_url">清除已保存代理地址</n-checkbox>
         </div>
-        <div v-if="proxyTestRes" class="mt-2 rounded-xl neu-inset px-3 py-2 text-xs">
+        <div v-if="proxyTestRes" class="mt-2 admin-well px-3 py-2 text-xs">
           <n-tag size="tiny" :type="proxyTestRes.ok ? 'success' : 'error'">{{ proxyTestRes.ok ? '连通成功' : '连通失败' }}</n-tag>
           <span class="ml-2 text-ink-secondary">
             HTTP {{ proxyTestRes.status_code || '-' }} · {{ proxyTestRes.latency_ms ?? 0 }} ms
@@ -44,13 +47,12 @@
           </span>
         </div>
       </n-form>
-    </n-card>
   </div>
 </template>
 
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
-import { NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NTag, useMessage } from 'naive-ui'
+import { NButton, NCheckbox, NForm, NFormItem, NInput, NTag, useMessage } from 'naive-ui'
 import { getNetProxyConfig, testNetProxy, updateNetProxyConfig } from '../../../api/client'
 
 const message = useMessage()

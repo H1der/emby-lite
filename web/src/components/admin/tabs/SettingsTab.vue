@@ -1,6 +1,12 @@
 <template>
-  <n-card size="small" class="max-w-xl" title="全局基础配置">
-    <n-form label-placement="top" @submit.prevent="saveSettings">
+  <div class="admin-section">
+    <div class="admin-section-head">
+      <div>
+        <h2 class="admin-section-title">全局基础配置</h2>
+        <p class="admin-section-desc">服务器显示名称、Emby 演员元数据目录与全局定时扫描计划</p>
+      </div>
+    </div>
+    <n-form label-placement="top" class="max-w-2xl" @submit.prevent="saveSettings">
       <n-form-item label="服务器显示名称">
         <n-input v-model:value="settingsForm.server_name" />
       </n-form-item>
@@ -20,7 +26,7 @@
               目录不存在
             </n-tag>
           </div>
-          <div class="px-3 py-2 rounded-xl neu-inset text-xs font-mono text-ink-secondary truncate">
+          <div class="admin-well px-3 py-2 text-xs font-mono text-ink-secondary truncate">
             {{ settingsForm.emby_metadata_dir || '未配置（可挂载原 Emby 的 metadata 或 metadata/people 目录）' }}
           </div>
         </div>
@@ -50,13 +56,13 @@
       </div>
       <n-button type="primary" attr-type="submit">保存设置</n-button>
     </n-form>
-  </n-card>
 
-  <DirectoryPicker
-    v-model:show="showMetaDirPicker"
-    :selected-paths="settingsForm.emby_metadata_dir ? [settingsForm.emby_metadata_dir] : []"
-    @select="selectMetaDir"
-  />
+    <DirectoryPicker
+      v-model:show="showMetaDirPicker"
+      :selected-paths="settingsForm.emby_metadata_dir ? [settingsForm.emby_metadata_dir] : []"
+      @select="selectMetaDir"
+    />
+  </div>
 </template>
 
 <script setup lang="ts">

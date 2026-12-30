@@ -1,7 +1,11 @@
 <template>
-  <n-card size="small" title="片头 / 片尾自动检测、在线片头库与播放行为打标">
-    <template #header-extra>
-      <div class="flex flex-wrap items-center gap-2">
+  <section class="admin-section">
+    <div class="admin-section-head">
+      <div>
+        <h2 class="admin-section-title">片头 / 片尾自动检测、在线片头库与播放行为打标</h2>
+        <p class="admin-section-desc">在线片头库查询、音频指纹与内嵌章节识别、播放快进行为自动打标</p>
+      </div>
+      <div class="admin-section-actions">
         <n-select
           v-model:value="scanLibraryId"
           size="tiny"
@@ -35,9 +39,9 @@
         </n-button>
         <n-button size="tiny" type="primary" :loading="savingIntroCfg" :disabled="!loaded || !!loadError" @click="saveIntroSkipCfg">保存引擎配置</n-button>
       </div>
-    </template>
+    </div>
 
-    <div v-if="loadError" class="mb-3 rounded-lg neu-inset px-3 py-2 text-xs text-error flex items-center justify-between gap-3">
+    <div v-if="loadError" class="mb-3 admin-well px-3 py-2 text-xs text-error flex items-center justify-between gap-3">
       <span>加载失败：{{ loadError }}</span>
       <n-button size="tiny" secondary @click="load">重试</n-button>
     </div>
@@ -45,10 +49,10 @@
     <div
       :inert="!loaded || !!loadError"
       :class="(!loaded || !!loadError) ? 'opacity-60 pointer-events-none select-none' : ''"
-      class="grid grid-cols-1 lg:grid-cols-3 gap-4 text-xs"
+      class="grid grid-cols-1 lg:grid-cols-3 lg:divide-x lg:divide-[var(--border)] text-xs"
     >
       <!-- Online Providers -->
-      <div class="rounded-2xl neu-inset p-3.5 space-y-2.5">
+      <div class="pb-5 border-b border-[var(--border)] lg:border-b-0 lg:pb-0 lg:pr-6 space-y-2.5">
         <div class="text-sm font-semibold text-ink">在线片头库 (IntroDB / TheIntroDB)</div>
         <div class="text-xs text-ink-muted leading-relaxed">
           两家均支持<strong class="text-ink">匿名查询</strong>，API Key 只用于「共享上报」提交，留空也能正常查询。
@@ -117,7 +121,7 @@
       </div>
 
       <!-- Audio Fingerprint & Chapters -->
-      <div class="rounded-2xl neu-inset p-3.5 space-y-2.5">
+      <div class="py-5 border-b border-[var(--border)] lg:border-y-0 lg:py-0 lg:px-6 space-y-2.5">
         <div class="text-sm font-semibold text-ink">音频指纹与内嵌章节识别</div>
         <div class="flex items-center justify-between">
           <span>过滤普通章节 (Chapter 01/02)</span>
@@ -168,7 +172,7 @@
       </div>
 
       <!-- Playback Behavior Auto-Marker -->
-      <div class="rounded-2xl neu-inset p-3.5 space-y-2.5">
+      <div class="pt-5 lg:pt-0 lg:pl-6 space-y-2.5">
         <div class="text-sm font-semibold text-ink">播放快进行为自动打标</div>
         <div class="flex items-center justify-between">
           <span>启用片头快进自动打标</span>
@@ -233,12 +237,12 @@
         </div>
       </div>
     </div>
-  </n-card>
+  </section>
 </template>
 
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
-import { NButton, NCard, NInput, NInputNumber, NSelect, NSwitch, NTag, useMessage } from 'naive-ui'
+import { NButton, NInput, NInputNumber, NSelect, NSwitch, NTag, useMessage } from 'naive-ui'
 import IconUpload from '~icons/lucide/upload'
 import {
   apiFetch,

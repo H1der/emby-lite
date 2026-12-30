@@ -1,35 +1,48 @@
 <template>
-  <div class="space-y-6 mx-auto w-full max-w-3xl">
-    <n-card size="small" title="API Key 管理（供外部脚本/工具调用标准接口）">
-      <div class="flex gap-2 mb-3">
-        <n-input v-model:value="newKeyName" size="small" aria-label="新 API Key 备注名" placeholder="输入密钥备注名（如 MoviePilot）" />
-        <n-button size="small" type="primary" @click="createKey">生成 Key</n-button>
+  <div class="admin-section">
+    <div class="admin-section-head">
+      <div>
+        <h2 class="admin-section-title">API Key 管理</h2>
+        <p class="admin-section-desc">供外部脚本与第三方工具调用标准接口的 API Key 生命周期管理</p>
       </div>
-      <div v-if="createdPlainKey" class="mb-3 p-3 rounded-xl bg-[var(--accent-soft)] border border-[var(--border)] text-xs space-y-1">
-        <div class="text-[var(--text-primary)] font-semibold">新 API Key（仅展示一次，请立即复制保存）：</div>
-        <div class="font-mono text-ink break-all">{{ createdPlainKey }}</div>
-      </div>
-      <div v-if="apiKeys.length === 0" class="py-6 text-center text-xs text-ink-muted">暂无 API Key</div>
-      <div v-else class="space-y-2">
-        <div
-          v-for="k in apiKeys"
-          :key="k.id"
-          class="rounded-xl neu-inset px-3 py-2 flex items-center justify-between"
-        >
-          <div>
-            <div class="text-xs font-semibold text-ink">{{ k.name }}</div>
-            <div class="text-xs text-ink-muted">创建于 {{ formatTime(k.created_at) }}</div>
-          </div>
-          <n-button size="tiny" type="error" quaternary @click="deleteKey(k.id)">吊销</n-button>
+    </div>
+    <div class="flex flex-wrap gap-2 mb-3 max-w-xl">
+      <n-input
+        v-model:value="newKeyName"
+        size="small"
+        class="flex-1 min-w-[220px]"
+        aria-label="新 API Key 备注名"
+        placeholder="输入密钥备注名（如 MoviePilot）"
+      />
+      <n-button size="small" type="primary" @click="createKey">生成 Key</n-button>
+    </div>
+    <div
+      v-if="createdPlainKey"
+      class="mb-3 p-3 rounded-lg bg-[var(--accent-soft)] border border-[var(--border)] text-xs space-y-1"
+    >
+      <div class="text-[var(--text-primary)] font-semibold">新 API Key（仅展示一次，请立即复制保存）：</div>
+      <div class="font-mono text-ink break-all">{{ createdPlainKey }}</div>
+    </div>
+    <div v-if="apiKeys.length === 0" class="py-6 text-center text-xs text-ink-muted">暂无 API Key</div>
+    <div v-else class="admin-list">
+      <div
+        v-for="k in apiKeys"
+        :key="k.id"
+        class="admin-row"
+      >
+        <div class="min-w-0 flex-1">
+          <div class="text-xs font-semibold text-ink">{{ k.name }}</div>
+          <div class="text-xs text-ink-muted">创建于 {{ formatTime(k.created_at) }}</div>
         </div>
+        <n-button size="tiny" type="error" quaternary @click="deleteKey(k.id)">吊销</n-button>
       </div>
-    </n-card>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { NButton, NCard, NInput, useMessage } from 'naive-ui'
+import { NButton, NInput, useMessage } from 'naive-ui'
 import { apiFetch } from '../../../api/client'
 import { useConfirm } from '../../../composables/useConfirm'
 

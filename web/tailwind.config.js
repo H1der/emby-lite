@@ -3,8 +3,6 @@ export default {
   content: ['./index.html', './src/**/*.{vue,js,ts,jsx,tsx}'],
   darkMode: 'class',
   theme: {
-    // Unified breakpoint ladder (Q5=A). Layout utilities and the poster grid in
-    // style.css use exactly these values so they can never disagree again.
     screens: {
       sm: '640px',
       md: '768px',

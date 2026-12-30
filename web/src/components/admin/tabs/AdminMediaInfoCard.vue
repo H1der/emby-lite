@@ -1,7 +1,11 @@
 <template>
-  <n-card size="small" title="MediaInfo 持久化、预加载与蓝光探测">
-    <template #header-extra>
-      <div class="flex items-center gap-1.5">
+  <section class="admin-section">
+    <div class="admin-section-head">
+      <div>
+        <h2 class="admin-section-title">MediaInfo 持久化、预加载与蓝光探测</h2>
+        <p class="admin-section-desc">异步提取并发、播放预加载、STRM 重提与 JSON 持久化</p>
+      </div>
+      <div class="admin-section-actions">
         <n-button
           size="tiny"
           secondary
@@ -24,15 +28,15 @@
         </n-button>
         <n-button size="tiny" type="primary" :loading="miSaving" :disabled="!loaded || !!loadError" @click="saveMediaInfoCfg">保存</n-button>
       </div>
-    </template>
+    </div>
     <div
       v-if="loadError"
-      class="mb-3 rounded-xl neu-inset px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
+      class="mb-3 admin-well px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
     >
       <span>{{ loadError }}</span>
       <n-button size="tiny" secondary @click="load">重试</n-button>
     </div>
-    <div v-if="pluginEnabled === false" class="mb-3 rounded-lg neu-inset px-3 py-2 text-xs text-ink-muted">
+    <div v-if="pluginEnabled === false" class="mb-3 admin-well px-3 py-2 text-xs text-ink-muted">
       插件当前处于禁用状态：仍可查看并保存配置；批量备份 / 恢复等操作需先启用 MediaInfoKeeper 插件。
     </div>
     <div
@@ -85,12 +89,12 @@
       :selected-paths="miCfg.mediainfo_json_root_folder ? [miCfg.mediainfo_json_root_folder] : []"
       @select="onPickerSelect"
     />
-  </n-card>
+  </section>
 </template>
 
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue'
-import { NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NInputNumber, useMessage } from 'naive-ui'
+import { NButton, NCheckbox, NForm, NFormItem, NInput, NInputNumber, useMessage } from 'naive-ui'
 import {
   exportMediaInfo,
   getMediaInfoConfig,

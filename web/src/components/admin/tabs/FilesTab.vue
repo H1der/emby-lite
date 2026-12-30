@@ -1,5 +1,5 @@
 <template>
-  <div class="space-y-6 mx-auto w-full max-w-5xl">
+  <div>
     <AdminFilesPanel ref="filesRef" />
   </div>
 </template>

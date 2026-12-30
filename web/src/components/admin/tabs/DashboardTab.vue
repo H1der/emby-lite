@@ -1,21 +1,21 @@
 <template>
-  <div class="space-y-5">
+  <div>
     <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
-      <div class="glass-card rounded-2xl p-4 sm:p-5 space-y-1">
+      <div class="admin-tile p-4 sm:p-5 space-y-1">
         <div class="text-xs text-ink-muted font-medium">媒体库总数</div>
         <div class="text-2xl sm:text-3xl font-bold text-ink">{{ dash.libraries ?? 0 }}</div>
       </div>
-      <div class="glass-card rounded-2xl p-4 sm:p-5 space-y-1">
+      <div class="admin-tile p-4 sm:p-5 space-y-1">
         <div class="text-xs text-ink-muted font-medium">电影条目</div>
         <div class="text-2xl sm:text-3xl font-bold text-[var(--accent)]">{{ dash.movies ?? 0 }}</div>
       </div>
-      <div class="glass-card rounded-2xl p-4 sm:p-5 space-y-1">
+      <div class="admin-tile p-4 sm:p-5 space-y-1">
         <div class="text-xs text-ink-muted font-medium">剧集 / 单集</div>
         <div class="text-2xl sm:text-3xl font-bold text-[var(--text-secondary)]">
           {{ dash.series ?? 0 }} <span class="text-base font-medium text-ink-muted">/ {{ dash.episodes ?? 0 }}</span>
         </div>
       </div>
-      <div class="glass-card rounded-2xl p-4 sm:p-5 space-y-1">
+      <div class="admin-tile p-4 sm:p-5 space-y-1">
         <div class="text-xs text-ink-muted font-medium">用户 / 活跃播放</div>
         <div class="text-2xl sm:text-3xl font-bold text-[var(--text-primary)]">
           {{ dash.users ?? 0 }} <span class="text-base font-medium text-ink-muted">/ {{ dash.active_streams ?? 0 }}</span>
@@ -23,7 +23,13 @@
       </div>
     </div>
 
-    <n-card size="small" title="运行环境与高性能引擎能力">
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <div>
+          <h2 class="admin-section-title">运行环境与高性能引擎能力</h2>
+          <p class="admin-section-desc">服务器信息、数据库、热缓存与媒体探测引擎状态</p>
+        </div>
+      </div>
       <div class="text-sm text-ink-secondary space-y-2.5">
         <div>
           服务器名称：<strong class="text-ink">{{ dash.server_name }}</strong>
@@ -67,7 +73,7 @@
           <n-button size="tiny" secondary type="warning" @click="clearCache">清理图片与热缓存</n-button>
         </div>
       </div>
-    </n-card>
+    </section>
   </div>
 </template>
 

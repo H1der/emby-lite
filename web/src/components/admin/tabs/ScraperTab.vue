@@ -1,7 +1,12 @@
 <template>
-  <div class="space-y-6">
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      <n-card size="small" title="TMDB 刮削配置（凭据加密存储，只写不回显）">
+  <div class="grid grid-cols-1 lg:grid-cols-2 lg:divide-x lg:divide-[var(--border)]">
+      <section class="pb-6 border-b border-[var(--border)] lg:border-b-0 lg:pb-0 lg:pr-8">
+        <div class="admin-section-head">
+          <div>
+            <h2 class="admin-section-title">TMDB 刮削配置</h2>
+            <p class="admin-section-desc">凭据加密存储，只写不回显</p>
+          </div>
+        </div>
         <n-form label-placement="top" size="small" @submit.prevent="saveTMDB">
           <n-form-item>
             <template #label>
@@ -46,23 +51,30 @@
             <n-button secondary :loading="testingTMDB" @click="testTMDB">测试连接</n-button>
           </div>
         </n-form>
-      </n-card>
+      </section>
 
-      <n-card size="small" title="待人工匹配队列（低置信度候选并列对比）">
-        <template #header-extra>
-          <n-button size="tiny" secondary @click="loadMatchQueue">刷新</n-button>
-        </template>
+      <section class="pt-6 lg:pt-0 lg:pl-8">
+        <div class="admin-section-head">
+          <div>
+            <h2 class="admin-section-title">待人工匹配队列</h2>
+            <p class="admin-section-desc">低置信度候选并列对比，可手动搜索或忽略</p>
+          </div>
+          <div class="admin-section-actions">
+            <n-button size="tiny" secondary @click="loadMatchQueue">刷新</n-button>
+          </div>
+        </div>
         <div v-if="matchQueue.length === 0" class="py-10 text-center text-sm text-ink-muted">
           当前没有待人工确认的刮削条目
         </div>
-        <div v-else class="space-y-4 max-h-[520px] overflow-y-auto pr-1">
+        <div v-else class="admin-list max-h-[520px] overflow-y-auto overflow-x-hidden">
           <div
             v-for="entry in matchQueue"
             :key="entry.item_id"
-            class="rounded-2xl neu-inset p-3.5 space-y-3"
+            class="admin-row"
           >
-            <div class="flex items-center justify-between gap-2">
-              <div>
+            <div class="min-w-0 flex-1 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="min-w-0 basis-full sm:basis-auto sm:flex-1">
                 <div class="text-sm font-semibold text-ink">
                   {{ entry.item_name }}
                   <span v-if="entry.item_year" class="text-ink-muted font-normal">({{ entry.item_year }})</span>
@@ -71,7 +83,7 @@
                   类型：{{ entry.item_type }} · 最高匹配分：{{ entry.best_score }}
                 </div>
               </div>
-              <div class="flex items-center gap-1.5">
+              <div class="flex flex-wrap items-center gap-1.5 max-w-full">
                 <n-button size="tiny" secondary @click="openManualSearch(entry)">手动搜索/识别</n-button>
                 <n-button size="tiny" type="warning" quaternary @click="ignoreMatch(entry.item_id)">忽略</n-button>
               </div>
@@ -81,7 +93,7 @@
               <div
                 v-for="c in entry.candidates.slice(0, 4)"
                 :key="candidateKey(c)"
-                class="flex gap-2.5 p-2 rounded-xl glass-card"
+                class="flex gap-2.5 p-2 admin-tile"
               >
                 <img
                   v-if="c.poster_url"
@@ -112,10 +124,10 @@
               </div>
             </div>
             <div v-else class="text-xs text-ink-muted">无自动候选，请点击“手动搜索/识别”定位。</div>
+            </div>
           </div>
         </div>
-      </n-card>
-    </div>
+      </section>
 
 
 
@@ -152,9 +164,9 @@
           <div
             v-for="c in manualResults"
             :key="candidateKey(c)"
-            class="flex items-center justify-between gap-3 p-3 rounded-xl neu-inset"
+            class="flex flex-wrap items-center justify-between gap-3 p-3 admin-well"
           >
-            <div class="min-w-0">
+            <div class="min-w-0 flex-1 basis-full sm:basis-auto">
               <div class="text-sm font-semibold text-ink truncate">
                 {{ c.title }} ({{ c.year || '?' }})
                 <span v-if="c.number" class="text-xs text-ink-muted font-normal">· {{ c.number }}</span>

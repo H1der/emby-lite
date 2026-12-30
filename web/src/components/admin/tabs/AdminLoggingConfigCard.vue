@@ -1,9 +1,15 @@
 <template>
-  <n-card size="small" title="日志增强配置">
-    <template #header-extra>
-      <n-button size="tiny" type="primary" :loading="logSaving" :disabled="!loaded || !!loadError" @click="saveLogCfg">保存设置</n-button>
-    </template>
-    <div v-if="loadError" class="mb-3 rounded-lg neu-inset px-3 py-2 text-xs text-error flex items-center justify-between gap-3">
+  <section class="admin-section">
+    <div class="admin-section-head">
+      <div>
+        <h2 class="admin-section-title">日志增强配置</h2>
+        <p class="admin-section-desc">系统运行日志的采集与展示方式（插件禁用时保存的配置仍会持久化）</p>
+      </div>
+      <div class="admin-section-actions">
+        <n-button size="tiny" type="primary" :loading="logSaving" :disabled="!loaded || !!loadError" @click="saveLogCfg">保存设置</n-button>
+      </div>
+    </div>
+    <div v-if="loadError" class="mb-3 admin-well px-3 py-2 text-xs text-error flex items-center justify-between gap-3">
       <span>加载失败：{{ loadError }}</span>
       <n-button size="tiny" secondary :loading="loading" @click="load">重试</n-button>
     </div>
@@ -26,12 +32,12 @@
         配置仅影响系统运行日志的采集与展示方式；插件禁用时保存的配置仍会持久化，重新启用后立即生效。
       </div>
     </div>
-  </n-card>
+  </section>
 </template>
 
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue'
-import { NButton, NCard, NCheckbox, NInput, useMessage } from 'naive-ui'
+import { NButton, NCheckbox, NInput, useMessage } from 'naive-ui'
 import { getLoggingConfig, updateLoggingConfig } from '../../../api/client'
 
 const message = useMessage()

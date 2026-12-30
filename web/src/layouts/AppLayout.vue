@@ -242,9 +242,14 @@
         </div>
       </header>
 
-      <!-- Content. Media walls get the full 2560px; forms cap themselves. -->
+      <!-- Content. Media walls get the full 2560px; admin runs its own flat canvas. -->
       <main
-        class="flex-1 w-full max-w-[2560px] mx-auto px-3 sm:px-5 lg:px-6 pt-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] md:pb-8"
+        class="flex-1 w-full mx-auto"
+        :class="
+          isAdminRoute
+            ? ''
+            : 'max-w-[2560px] px-3 sm:px-5 lg:px-6 pt-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] md:pb-8'
+        "
       >
         <router-view v-slot="{ Component }">
           <transition name="fade-slide" mode="out-in">

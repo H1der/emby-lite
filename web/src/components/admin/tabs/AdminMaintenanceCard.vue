@@ -1,13 +1,11 @@
 <template>
-  <n-card size="small" title="重建数据库索引（一键数据库维护）">
-    <div class="rounded-2xl neu-inset p-4 space-y-4">
-      <div class="space-y-1.5">
-        <div class="text-sm font-semibold text-ink">无损索引与数据清理</div>
-        <div class="text-xs text-ink-muted leading-relaxed">
-          提交后台维护任务，分批重算排序名/拼音、重建 SQLite FTS5 全文检索索引、清理失效本地图记录，并按 TMDB ID 安全合并重复演职员。
-        </div>
-      </div>
+  <section class="admin-section">
+    <div class="admin-section-head">
       <div>
+        <h2 class="admin-section-title">重建数据库索引（一键数据库维护）</h2>
+        <p class="admin-section-desc">无损索引与数据清理</p>
+      </div>
+      <div class="admin-section-actions">
         <n-button
           size="small"
           type="warning"
@@ -20,6 +18,9 @@
           执行维护
         </n-button>
       </div>
+    </div>
+    <div class="text-xs text-ink-muted leading-relaxed">
+      提交后台维护任务，分批重算排序名/拼音、重建 SQLite FTS5 全文检索索引、清理失效本地图记录，并按 TMDB ID 安全合并重复演职员。
     </div>
 
     <n-modal
@@ -53,12 +54,12 @@
         </div>
       </template>
     </n-modal>
-  </n-card>
+  </section>
 </template>
 
 <script setup lang="ts">
 import { ref } from 'vue'
-import { NButton, NCard, NModal, useMessage } from 'naive-ui'
+import { NButton, NModal, useMessage } from 'naive-ui'
 import IconZap from '~icons/lucide/zap'
 import { runDatabaseMaintenance } from '../../../api/client'
 

@@ -1,8 +1,8 @@
 <template>
-  <div :class="embedded ? 'space-y-5 mx-auto w-full max-w-5xl' : 'space-y-5 mx-auto w-full max-w-5xl'">
+  <div>
     <div
       v-if="masterEnabled === false"
-      class="rounded-xl neu-inset px-4 py-3 text-xs text-ink-muted leading-relaxed"
+      class="mb-4 admin-well px-4 py-3 text-xs text-ink-muted leading-relaxed"
     >
       MediaInfoKeeper 插件当前处于禁用状态：配置仍可查看和保存，但运行态增强与动作任务已停用；启用上方「启用插件」开关后立即恢复。
     </div>
@@ -18,7 +18,7 @@
         <AdminMetadataEnhanceCard ref="metadataRef" :master-enabled="masterEnabled" />
       </n-tab-pane>
       <n-tab-pane name="enhance" tab="显示与体验增强" display-directive="show:lazy">
-        <div class="space-y-5">
+        <div>
           <DisplayEnhanceTab ref="displayRef" embedded :master-enabled="masterEnabled" />
           <AdminMaintenanceCard ref="maintenanceRef" :master-enabled="masterEnabled" />
           <AdminLoggingConfigCard ref="loggingRef" :master-enabled="masterEnabled" />

@@ -31,7 +31,6 @@ declare module 'vue' {
     LibraryCard: typeof import('./components/LibraryCard.vue')['default']
     MetadataEditorModal: typeof import('./components/MetadataEditorModal.vue')['default']
     NButton: typeof import('naive-ui')['NButton']
-    NCard: typeof import('naive-ui')['NCard']
     NCheckbox: typeof import('naive-ui')['NCheckbox']
     NForm: typeof import('naive-ui')['NForm']
     NFormItem: typeof import('naive-ui')['NFormItem']

@@ -405,15 +405,14 @@ function onRailSelect(key: string) {
   font-size: 13px;
   font-weight: 500;
   color: var(--text-secondary);
-  background: var(--surface-sunken);
-  border: 1px solid var(--border);
-  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  background: transparent;
+  border: 0;
+  transition: background-color 0.15s ease, color 0.15s ease;
   min-height: 36px;
 }
 .admin-back-link:hover {
   background: var(--surface-hover);
   color: var(--text-primary);
-  border-color: var(--border-strong);
 }
 
 .admin-nav-item,

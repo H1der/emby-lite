@@ -1,20 +1,22 @@
 <template>
-  <div class="space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <span class="text-xs text-ink-muted">点击上下箭头调整全局默认排序（同时生效于 Web 端与 Emby 客户端）</span>
-      <n-button type="primary" size="small" @click="libModalRef?.openCreate()">
-        <template #icon><IconPlus class="w-4 h-4" aria-hidden="true" /></template>
-        新建媒体库
-      </n-button>
+  <div class="admin-section">
+    <div class="admin-section-head">
+      <div>
+        <p class="admin-section-desc">点击上下箭头调整全局默认排序（同时生效于 Web 端与 Emby 客户端）</p>
+      </div>
+      <div class="admin-section-actions">
+        <n-button type="primary" size="small" @click="libModalRef?.openCreate()">
+          <template #icon><IconPlus class="w-4 h-4" aria-hidden="true" /></template>
+          新建媒体库
+        </n-button>
+      </div>
     </div>
     <StateBlock v-if="libraries.length === 0" title="暂无媒体库" description="点击右上角「新建媒体库」添加一个媒体目录。">
       <n-button type="primary" @click="libModalRef?.openCreate()">新建媒体库</n-button>
     </StateBlock>
-    <div v-else class="space-y-3">
-      <div v-for="(lib, idx) in libraries" :key="lib.id" class="rounded-xl">
-        <n-card size="small">
-          <div class="flex flex-wrap items-center justify-between gap-3">
-            <div class="flex items-start gap-2.5 min-w-0">
+    <div v-else class="admin-list">
+      <div v-for="(lib, idx) in libraries" :key="lib.id" class="admin-row flex-wrap">
+        <div class="flex items-start gap-2.5 min-w-0 basis-full lg:basis-auto lg:flex-1">
               <div class="flex flex-col items-center gap-0.5 pt-0.5 shrink-0">
                 <div class="flex items-center gap-0.5">
                   <n-button
@@ -39,9 +41,9 @@
                   </n-button>
                 </div>
               </div>
-              <div class="min-w-0">
+              <div class="min-w-0 flex-1">
                 <div class="font-semibold text-ink flex items-center flex-wrap gap-1.5">
-                  <span>{{ lib.name }}</span>
+                  <span class="break-all">{{ lib.name }}</span>
                   <n-tag size="tiny" type="info">{{ lib.kind }}</n-tag>
                   <n-tag v-if="lib.enable_realtime_monitor && lib.kind !== 'boxsets'" size="tiny" type="success">实时监控</n-tag>
                   <n-tag v-if="lib.scan_schedule && lib.scan_schedule !== 'off' && lib.kind !== 'boxsets'" size="tiny" type="info">
@@ -69,7 +71,7 @@
                 </div>
               </div>
             </div>
-            <div class="flex flex-wrap items-center gap-1.5">
+            <div class="flex flex-wrap items-center gap-1.5 max-w-full lg:justify-end">
               <n-button size="small" secondary @click="generateLibCover(lib.id)">拼贴封面</n-button>
               <n-button size="small" secondary @click="triggerCoverUpload(lib.id)">传封面</n-button>
               <n-button size="small" secondary @click="libModalRef?.openEdit(lib)">编辑</n-button>
@@ -91,10 +93,8 @@
               <n-button size="small" type="primary" @click="scanLibrary(lib.id)">扫描</n-button>
               <n-button size="small" type="error" quaternary :aria-label="'删除媒体库 ' + lib.name" @click="deleteLibrary(lib.id)">删除</n-button>
             </div>
-          </div>
-        </n-card>
+            </div>
       </div>
-    </div>
 
     <input
       ref="coverFileInput"

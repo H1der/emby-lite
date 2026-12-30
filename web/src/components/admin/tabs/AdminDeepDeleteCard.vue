@@ -1,28 +1,34 @@
 <template>
-  <n-card size="small" title="受控白名单深度删除策略 (DeepDelete)">
-    <template #header-extra>
-      <n-button size="tiny" type="primary" :loading="ddSaving" :disabled="!loaded || !!loadError" @click="saveDeepDeleteCfg">保存安全策略</n-button>
-    </template>
-    <div v-if="masterEnabled === false" class="mb-3 rounded-lg neu-inset px-3 py-2 text-xs text-ink-muted">
+  <section class="admin-section">
+    <div class="admin-section-head">
+      <div>
+        <h2 class="admin-section-title">受控白名单深度删除策略 (DeepDelete)</h2>
+        <p class="admin-section-desc">默认关闭；开启后仅允许删除媒体库根目录与额外白名单内的媒体文件、伴生文件与空父目录</p>
+      </div>
+      <div class="admin-section-actions">
+        <n-button size="tiny" type="primary" :loading="ddSaving" :disabled="!loaded || !!loadError" @click="saveDeepDeleteCfg">保存安全策略</n-button>
+      </div>
+    </div>
+    <div v-if="masterEnabled === false" class="mb-3 admin-well px-3 py-2 text-xs text-ink-muted">
       插件当前处于禁用状态：深度删除运行态已停用，安全策略仍可编辑并保存。
     </div>
-    <div v-if="loadError" class="mb-3 rounded-lg neu-inset px-3 py-2 text-xs text-error flex items-center justify-between gap-3">
+    <div v-if="loadError" class="mb-3 admin-well px-3 py-2 text-xs text-error flex items-center justify-between gap-3">
       <span>加载失败：{{ loadError }}</span>
       <n-button size="tiny" secondary @click="load">重试</n-button>
     </div>
     <div
       :inert="!loaded || !!loadError"
       :class="(!loaded || !!loadError) ? 'opacity-60 pointer-events-none select-none' : ''"
-      class="rounded-2xl neu-inset p-3.5 space-y-2.5"
+      class="space-y-3"
     >
-      <div class="flex items-center justify-between gap-2">
-        <div>
+      <div class="admin-row">
+        <div class="min-w-0 flex-1">
           <div class="text-sm font-semibold text-ink">允许管理员执行深度物理删除 (DeepDelete)</div>
           <div class="text-xs text-ink-muted">
             默认关闭。开启后仅允许删除位于「媒体库根目录 ∪ 下方额外白名单」内的媒体文件、伴生文件与空父目录，严格禁止符号链接越界与根目录删除。
           </div>
         </div>
-        <n-switch v-model:value="ddCfg.enable_deep_delete" aria-label="允许管理员执行深度物理删除" />
+        <n-switch v-model:value="ddCfg.enable_deep_delete" class="shrink-0" aria-label="允许管理员执行深度物理删除" />
       </div>
       <div class="space-y-1.5 pt-1 border-t border-[var(--border)]">
         <div class="flex items-center justify-between">
@@ -35,10 +41,10 @@
         <div
           v-for="(p, idx) in ddCfg.deep_delete_allowed_paths"
           :key="p"
-          class="flex items-center justify-between gap-2 rounded-xl glass-card px-2.5 py-1 text-xs font-mono"
+          class="admin-row text-xs font-mono"
         >
-          <span class="truncate">{{ p }}</span>
-          <n-button size="tiny" type="error" quaternary @click="ddCfg.deep_delete_allowed_paths.splice(idx, 1)">
+          <span class="min-w-0 flex-1 truncate">{{ p }}</span>
+          <n-button size="tiny" type="error" quaternary class="shrink-0" @click="ddCfg.deep_delete_allowed_paths.splice(idx, 1)">
             移除
           </n-button>
         </div>
@@ -51,12 +57,12 @@
       :selected-paths="ddCfg.deep_delete_allowed_paths"
       @select="onPickerSelect"
     />
-  </n-card>
+  </section>
 </template>
 
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue'
-import { NButton, NCard, NSwitch, useMessage } from 'naive-ui'
+import { NButton, NSwitch, useMessage } from 'naive-ui'
 import { getEnhanceConfig, patchEnhanceConfig } from '../../../api/client'
 import DirectoryPicker from '../../DirectoryPicker.vue'
 

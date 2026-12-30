@@ -4,12 +4,6 @@ import vue from 'eslint-plugin-vue'
 import prettier from 'eslint-config-prettier'
 import vueParser from 'vue-eslint-parser'
 
-/**
- * Refactor contract (grill-me round 4, Q1=B): Tailwind keeps LAYOUT utilities only.
- * Colour utilities must go through Naive UI theme tokens or the semantic CSS
- * variables, otherwise the two themes drift apart again - which is exactly what
- * the 100 stray dark: variants proved.
- */
 const PALETTE =
   'slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose'
 
@@ -18,11 +12,7 @@ const COLOR_UTILITY =
   PALETTE +
   ')(?:-[0-9]{2,3})?(?:\\/[0-9]{1,3})?'
 
-const colourRule = {
-  selector: "VLiteral",
-  message:
-    'Tailwind colour utilities are banned (Q1=B). Use var(--surface)/var(--text-primary)/var(--accent) or Naive UI theme tokens. Layout utilities are fine.',
-}
+const restrictedClasses = String.raw`/(?:^|\s)(?:[\w-]+:)*(?:dark:\S+|backdrop-(?:blur|filter)\S*|${COLOR_UTILITY})(?:\s|$)/`
 
 export default ts.config(
   {
@@ -103,12 +93,12 @@ export default ts.config(
     rules: {
       'vue/no-restricted-syntax': [
         'error',
-        {
-          selector:
-            "VAttribute[directive=false][key.name='class'] > VLiteral[value=/(?:^|\\s)(?:bg|text|border|divide|ring|from|via|to|fill|stroke|outline|decoration|placeholder|accent|caret)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)(?:-[0-9]{2,3})?(?:\\/[0-9]{1,3})?(?:\\s|$)/]",
-          message:
-            'Tailwind palette colour utilities are banned (Q1=B). Use var(--surface) / var(--text-primary) / var(--accent) / text-ink* instead. Layout utilities are fine.',
-        },
+        ...['VAttribute[directive=false][key.name="class"] > VLiteral', 'VAttribute[directive=true][key.argument.name="class"] Literal'].map(
+          (node) => ({
+            selector: `${node}[value=${restrictedClasses}]`,
+            message: 'Use Naive UI theme tokens, text-ink or semantic surface colours instead of palette, dark: or glass utilities.',
+          }),
+        ),
       ],
     },
   },

@@ -1,7 +1,7 @@
 <template>
-  <div class="space-y-3">
-    <div class="flex items-center justify-between">
-      <div class="text-xs text-ink-muted flex items-center gap-2 glass-pill px-3 py-1.5 rounded-full">
+  <div>
+    <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border)]">
+      <div class="text-xs text-ink-muted flex items-center gap-2">
         <span
           class="inline-block w-2 h-2 rounded-full"
           :class="sseConnected ? 'bg-[var(--accent)]' : 'bg-[var(--border-strong)]'"
@@ -11,12 +11,12 @@
       </div>
       <n-button size="small" secondary @click="loadTasks">刷新任务列表</n-button>
     </div>
-    <div v-if="tasks.length === 0" class="glass-panel rounded-2xl text-sm text-ink-muted py-10 text-center">
+    <div v-if="tasks.length === 0" class="py-10 text-center text-sm text-ink-muted">
       暂无后台任务记录
     </div>
-    <div v-else class="space-y-2.5">
-      <n-card v-for="t in tasks" :key="t.id" size="small">
-        <div class="space-y-2">
+    <div v-else class="admin-list">
+      <div v-for="t in tasks" :key="t.id" class="admin-row">
+        <div class="min-w-0 flex-1 space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2 flex-wrap min-w-0">
               <n-tag size="tiny" :type="taskStatusType(t.status)">{{ taskStatusLabel(t.status) }}</n-tag>
@@ -52,7 +52,7 @@
           />
           <div v-if="t.error" class="text-xs text-[var(--text-secondary)]">错误：{{ t.error }}</div>
         </div>
-      </n-card>
+      </div>
     </div>
   </div>
 </template>

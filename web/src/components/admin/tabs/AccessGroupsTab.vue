@@ -1,39 +1,43 @@
 <template>
-  <div class="space-y-6 mx-auto w-full max-w-5xl">
-    <n-card size="small" title="权限组模板">
-      <template #header-extra>
-        <n-button size="tiny" type="primary" @click="openCreateGroup">+ 新建权限组</n-button>
-      </template>
-      <div v-if="groups.length === 0" class="py-8 text-center text-sm text-ink-muted">
-        暂无权限组模板
+  <div class="admin-section">
+    <div class="admin-section-head">
+      <div>
+        <h2 class="admin-section-title">权限组模板</h2>
+        <p class="admin-section-desc">播放/下载许可、隐藏库权限、设备上限与并发流模板</p>
       </div>
-      <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-3">
-        <div
-          v-for="g in groups"
-          :key="g.id"
-          class="rounded-2xl neu-inset p-3.5 flex items-start justify-between gap-3"
-        >
-          <div class="space-y-1 min-w-0">
-            <div class="font-semibold text-ink">{{ g.name }}</div>
-            <div class="text-xs text-ink-muted">{{ g.description || '无描述' }}</div>
-            <div class="flex flex-wrap gap-1.5 pt-1">
-              <n-tag size="tiny" :type="g.allow_playback ? 'success' : 'error'">
-                {{ g.allow_playback ? '允许播放' : '禁播' }}
-              </n-tag>
-              <n-tag size="tiny" :type="g.allow_download ? 'info' : 'default'">
-                {{ g.allow_download ? '允许下载' : '禁下载' }}
-              </n-tag>
-              <n-tag size="tiny">设备上限 {{ g.max_devices || '不限' }}</n-tag>
-              <n-tag size="tiny">并发播放 {{ g.max_concurrent_streams || '不限' }}</n-tag>
-            </div>
-          </div>
-          <div class="flex items-center gap-1 shrink-0">
-            <n-button size="tiny" secondary @click="openEditGroup(g)">编辑</n-button>
-            <n-button size="tiny" type="error" quaternary @click="deleteGroup(g.id)">删除</n-button>
+      <div class="admin-section-actions">
+        <n-button size="tiny" type="primary" @click="openCreateGroup">+ 新建权限组</n-button>
+      </div>
+    </div>
+    <div v-if="groups.length === 0" class="py-8 text-center text-sm text-ink-muted">
+      暂无权限组模板
+    </div>
+    <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-3">
+      <div
+        v-for="g in groups"
+        :key="g.id"
+        class="admin-tile admin-tile-hover p-3.5 flex items-start justify-between gap-3"
+      >
+        <div class="space-y-1 min-w-0">
+          <div class="font-semibold text-ink">{{ g.name }}</div>
+          <div class="text-xs text-ink-muted">{{ g.description || '无描述' }}</div>
+          <div class="flex flex-wrap gap-1.5 pt-1">
+            <n-tag size="tiny" :type="g.allow_playback ? 'success' : 'error'">
+              {{ g.allow_playback ? '允许播放' : '禁播' }}
+            </n-tag>
+            <n-tag size="tiny" :type="g.allow_download ? 'info' : 'default'">
+              {{ g.allow_download ? '允许下载' : '禁下载' }}
+            </n-tag>
+            <n-tag size="tiny">设备上限 {{ g.max_devices || '不限' }}</n-tag>
+            <n-tag size="tiny">并发播放 {{ g.max_concurrent_streams || '不限' }}</n-tag>
           </div>
         </div>
+        <div class="flex items-center gap-1 shrink-0">
+          <n-button size="tiny" secondary @click="openEditGroup(g)">编辑</n-button>
+          <n-button size="tiny" type="error" quaternary @click="deleteGroup(g.id)">删除</n-button>
+        </div>
       </div>
-    </n-card>
+    </div>
 
     <!-- Permission Group Modal -->
     <n-modal
@@ -84,7 +88,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import {
-  NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NTag, useMessage,
+  NButton, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NTag, useMessage,
 } from 'naive-ui'
 import { apiFetch } from '../../../api/client'
 import { useConfirm } from '../../../composables/useConfirm'

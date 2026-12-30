@@ -131,7 +131,7 @@
         <button
           v-if="hasActiveFilters"
           type="button"
-          class="px-2.5 py-1 rounded-xl text-xs font-medium text-[var(--text-secondary)] hover:bg-rose-500/10 transition"
+          class="px-2.5 py-1 rounded-xl text-xs font-medium text-[var(--text-secondary)] hover:bg-surface-hover transition"
           @click="resetFilters"
         >
           重置筛选

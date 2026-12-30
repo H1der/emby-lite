@@ -1,18 +1,15 @@
 <template>
-  <div class="space-y-4 mx-auto w-full max-w-5xl">
-    <div class="glass-panel rounded-xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
-      <div class="min-w-0">
-        <h2 class="text-base font-semibold text-ink">插件管理</h2>
-        <p class="text-xs text-ink-muted mt-0.5">
-          统一管理内置插件的启用状态与配置入口。禁用插件后，其对应的播放联动与管理操作会被后端拦截。
-        </p>
+  <div>
+    <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border)]">
+      <div class="text-xs text-ink-muted">
+        统一管理内置插件的启用状态与配置入口。禁用插件后，其对应的播放联动与管理操作会被后端拦截。
       </div>
       <n-button size="small" secondary :loading="loading" @click="refreshFromButton">刷新</n-button>
     </div>
 
     <div
       v-if="loadError"
-      class="rounded-xl neu-inset px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
+      class="mt-4 admin-well px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
     >
       <span>{{ loadError }}</span>
       <n-button size="tiny" secondary @click="refreshFromButton">重试</n-button>
@@ -23,7 +20,7 @@
         <div
           v-for="p in plugins"
           :key="p.id"
-          class="glass-panel rounded-xl p-4 flex flex-col sm:flex-row sm:items-center gap-4"
+          class="admin-tile admin-tile-hover p-4 flex flex-col sm:flex-row sm:items-center gap-4"
         >
           <div class="min-w-0 flex-1 space-y-1">
             <div class="flex items-center flex-wrap gap-1.5">
@@ -42,7 +39,7 @@
           </div>
             <div
               v-if="pendingCache[p.id]"
-              class="mt-1.5 rounded-lg neu-inset px-3 py-2 text-[11px] text-ink-muted flex flex-wrap items-center justify-between gap-2"
+              class="mt-1.5 admin-well px-3 py-2 text-[11px] text-ink-muted flex flex-wrap items-center justify-between gap-2"
             >
               <span>{{ pendingCache[p.id] }}</span>
               <n-button
@@ -54,7 +51,7 @@
                 重试清理缓存
               </n-button>
             </div>
-          <div class="flex items-center gap-2 shrink-0">
+          <div class="flex flex-wrap items-center gap-2 shrink-0">
             <n-switch
               :value="p.enabled"
               :loading="isToggling(p.id)"
@@ -65,7 +62,7 @@
           </div>
         </div>
       </div>
-      <div v-else-if="!loading && !loadError" class="rounded-xl neu-inset px-4 py-8 text-center text-xs text-ink-muted">
+      <div v-else-if="!loading && !loadError" class="py-8 text-center text-xs text-ink-muted">
         暂无已注册的插件
       </div>
     </n-spin>

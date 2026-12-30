@@ -1,45 +1,49 @@
 <template>
-  <div class="space-y-4">
-    <div class="flex justify-end">
-      <n-button type="primary" size="small" @click="openCreateUser">+ 新建用户</n-button>
+  <div class="admin-section">
+    <div class="admin-section-head">
+      <div>
+        <h2 class="admin-section-title">用户账号</h2>
+        <p class="admin-section-desc">管理账号、可见库权限、下载许可与主屏幕展示</p>
+      </div>
+      <div class="admin-section-actions">
+        <n-button type="primary" size="small" @click="openCreateUser">+ 新建用户</n-button>
+      </div>
     </div>
-    <div class="space-y-3">
-      <n-card v-for="u in users" :key="u.id" size="small">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div class="font-semibold text-ink flex items-center gap-1.5 flex-wrap">
-              <span>{{ u.username }}</span>
-              <n-tag v-if="u.is_admin" size="tiny" type="success">管理员</n-tag>
-              <n-tag v-if="u.can_download" size="tiny" type="info">允许下载</n-tag>
-              <n-tag v-if="u.disabled" size="tiny" type="error">已禁用</n-tag>
-            </div>
-            <div class="text-xs text-ink-muted mt-1">
-              可见库：{{ u.is_admin ? '全部' : (u.library_ids?.length ? `${u.library_ids.length} 个指定库` : '默认非隐藏库') }}
-            </div>
+    <div class="admin-list">
+      <div v-for="u in users" :key="u.id" class="admin-row flex-wrap">
+        <div class="min-w-0 basis-full sm:basis-auto sm:flex-1">
+          <div class="font-semibold text-ink flex items-center gap-1.5 flex-wrap">
+            <span class="break-all">{{ u.username }}</span>
+            <n-tag v-if="u.is_admin" size="tiny" type="success">管理员</n-tag>
+            <n-tag v-if="u.can_download" size="tiny" type="info">允许下载</n-tag>
+            <n-tag v-if="u.disabled" size="tiny" type="error">已禁用</n-tag>
           </div>
-          <div class="flex items-center gap-2">
-            <n-button size="small" secondary @click="openUserHomeSettings(u)">
-              主屏幕设置
-            </n-button>
-            <n-button v-if="!u.is_primary_admin" size="small" secondary @click="openEditUser(u)">
-              编辑权限
-            </n-button>
-            <n-button v-if="!u.is_primary_admin" size="small" secondary @click="toggleDownload(u)">
-              {{ u.can_download ? '关闭下载' : '开启下载' }}
-            </n-button>
-            <n-button
-              v-if="!u.is_primary_admin"
-              size="small"
-              type="error"
-              quaternary
-              :aria-label="'删除用户 ' + u.username"
-              @click="deleteUser(u.id)"
-            >
-              删除
-            </n-button>
+          <div class="text-xs text-ink-muted mt-1">
+            可见库：{{ u.is_admin ? '全部' : (u.library_ids?.length ? `${u.library_ids.length} 个指定库` : '默认非隐藏库') }}
           </div>
         </div>
-      </n-card>
+        <div class="flex flex-wrap items-center gap-2 max-w-full">
+          <n-button size="small" secondary @click="openUserHomeSettings(u)">
+            主屏幕设置
+          </n-button>
+          <n-button v-if="!u.is_primary_admin" size="small" secondary @click="openEditUser(u)">
+            编辑权限
+          </n-button>
+          <n-button v-if="!u.is_primary_admin" size="small" secondary @click="toggleDownload(u)">
+            {{ u.can_download ? '关闭下载' : '开启下载' }}
+          </n-button>
+          <n-button
+            v-if="!u.is_primary_admin"
+            size="small"
+            type="error"
+            quaternary
+            :aria-label="'删除用户 ' + u.username"
+            @click="deleteUser(u.id)"
+          >
+            删除
+          </n-button>
+        </div>
+      </div>
     </div>
 
     <n-modal v-model:show="showUserModal" preset="card" :title="editingUserId ? '编辑用户权限' : '新建用户'" class="max-w-md">

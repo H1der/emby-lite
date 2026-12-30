@@ -1,61 +1,59 @@
 <template>
-  <div class="space-y-4 mx-auto w-full max-w-5xl">
-    <div class="glass-panel rounded-xl p-4 sm:p-5 space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex items-center gap-3 min-w-0">
-          <n-button size="small" secondary @click="goBack">
-            <template #icon><IconArrowLeft class="w-4 h-4" aria-hidden="true" /></template>
-            插件管理
-          </n-button>
-          <div class="min-w-0">
-            <div class="flex items-center flex-wrap gap-1.5">
-              <h2 class="text-base font-semibold text-ink truncate">
-                {{ plugin?.name || pluginId || '插件配置' }}
-              </h2>
-              <n-tag v-if="plugin" size="tiny" :bordered="false">v{{ plugin.version || '1.0.0' }}</n-tag>
-              <n-tag v-if="plugin?.built_in" size="tiny" type="info" :bordered="false">内置</n-tag>
-              <n-tag v-if="plugin" size="tiny" :type="categoryTagType(plugin.category)" :bordered="false">
-                {{ categoryLabel(plugin.category) }}
-              </n-tag>
-            </div>
-            <p v-if="plugin" class="text-xs text-ink-muted mt-0.5">{{ plugin.description || '暂无描述' }}</p>
-          </div>
-        </div>
-
-        <div v-if="plugin" class="flex items-center gap-2 shrink-0">
-          <span class="text-xs text-ink-secondary">启用插件</span>
-          <n-switch
-            :value="plugin.enabled"
-            :loading="switching"
-            :aria-label="`启用或禁用 ${plugin.name}`"
-            @update:value="toggleEnabled"
-          />
-        </div>
-      </div>
-
-      <div
-        v-if="loadError"
-        class="rounded-xl neu-inset px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
-      >
-        <span>{{ loadError }}</span>
-        <n-button size="tiny" secondary @click="load">重试</n-button>
-      </div>
-      <div
-        v-if="pendingWarning"
-        class="rounded-xl neu-inset px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
-      >
-        <span>{{ pendingWarning }}</span>
-        <n-button size="tiny" secondary :loading="retryingCache" @click="retryPendingCache">
-          重试清理缓存
+  <div>
+    <div class="admin-section-head">
+      <div class="flex flex-wrap items-center gap-3 min-w-0">
+        <n-button size="small" secondary @click="goBack">
+          <template #icon><IconArrowLeft class="w-4 h-4" aria-hidden="true" /></template>
+          插件管理
         </n-button>
+        <div class="min-w-0">
+          <div class="flex items-center flex-wrap gap-1.5">
+            <h2 class="text-base font-semibold text-ink truncate">
+              {{ plugin?.name || pluginId || '插件配置' }}
+            </h2>
+            <n-tag v-if="plugin" size="tiny" :bordered="false">v{{ plugin.version || '1.0.0' }}</n-tag>
+            <n-tag v-if="plugin?.built_in" size="tiny" type="info" :bordered="false">内置</n-tag>
+            <n-tag v-if="plugin" size="tiny" :type="categoryTagType(plugin.category)" :bordered="false">
+              {{ categoryLabel(plugin.category) }}
+            </n-tag>
+          </div>
+          <p v-if="plugin" class="text-xs text-ink-muted mt-0.5">{{ plugin.description || '暂无描述' }}</p>
+        </div>
       </div>
+
+      <div v-if="plugin" class="admin-section-actions">
+        <span class="text-xs text-ink-secondary">启用插件</span>
+        <n-switch
+          :value="plugin.enabled"
+          :loading="switching"
+          :aria-label="`启用或禁用 ${plugin.name}`"
+          @update:value="toggleEnabled"
+        />
+      </div>
+    </div>
+
+    <div
+      v-if="loadError"
+      class="mb-3 admin-well px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
+    >
+      <span>{{ loadError }}</span>
+      <n-button size="tiny" secondary @click="load">重试</n-button>
+    </div>
+    <div
+      v-if="pendingWarning"
+      class="mb-3 admin-well px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
+    >
+      <span>{{ pendingWarning }}</span>
+      <n-button size="tiny" secondary :loading="retryingCache" @click="retryPendingCache">
+        重试清理缓存
+      </n-button>
     </div>
 
     <n-spin :show="loading && !plugin">
       <!-- Unknown plugin id: friendly explanation + way back -->
       <div
         v-if="!loading && notFound"
-        class="glass-panel rounded-xl p-6 flex flex-col items-center text-center gap-3"
+        class="py-10 flex flex-col items-center text-center gap-3"
       >
         <div class="text-sm font-semibold text-ink">未找到插件「{{ pluginId }}」</div>
         <p class="text-xs text-ink-muted max-w-md">
@@ -90,7 +88,7 @@
           embedded
           :master-enabled="plugin.enabled"
         />
-        <div v-else class="glass-panel rounded-xl p-6 text-center text-xs text-ink-muted">
+        <div v-else class="py-10 text-center text-xs text-ink-muted">
           该插件暂无可视化配置面板，可通过上方总开关启用或禁用它。
         </div>
       </template>

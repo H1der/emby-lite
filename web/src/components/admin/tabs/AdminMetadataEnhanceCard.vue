@@ -1,10 +1,16 @@
 <template>
-  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-    <n-card size="small" title="TMDB 中文回退、剧集组与豆瓣角色名增强">
-      <template #header-extra>
-        <n-button size="tiny" type="primary" :loading="savingScraperEnh" :disabled="!scraperLoaded || !!scraperLoadError" @click="saveScraperEnhance">保存增强配置</n-button>
-      </template>
-      <div v-if="scraperLoadError" class="mb-3 rounded-lg neu-inset px-3 py-2 text-xs text-error flex items-center justify-between gap-3">
+  <div class="grid grid-cols-1 lg:grid-cols-2 lg:divide-x lg:divide-[var(--border)]">
+    <section class="pb-6 border-b border-[var(--border)] lg:border-b-0 lg:pb-0 lg:pr-8">
+      <div class="admin-section-head">
+        <div>
+          <h2 class="admin-section-title">TMDB 中文回退、剧集组与豆瓣角色名增强</h2>
+          <p class="admin-section-desc">备选语言回退链、原语言海报、剧集组与豆瓣中文角色名</p>
+        </div>
+        <div class="admin-section-actions">
+          <n-button size="tiny" type="primary" :loading="savingScraperEnh" :disabled="!scraperLoaded || !!scraperLoadError" @click="saveScraperEnhance">保存增强配置</n-button>
+        </div>
+      </div>
+      <div v-if="scraperLoadError" class="mb-3 admin-well px-3 py-2 text-xs text-error flex items-center justify-between gap-3">
         <span>加载失败：{{ scraperLoadError }}</span>
         <n-button size="tiny" secondary :loading="scraperLoading" @click="loadScraperEnhance">重试</n-button>
       </div>
@@ -37,11 +43,15 @@
         </div>
         </n-form>
       </div>
-    </n-card>
+    </section>
 
-    <n-card size="small" title="刷新最近入库元数据（补全刚开播/缺中文条目）">
-      <template #header-extra>
-        <div class="flex items-center gap-1.5">
+    <section class="pt-6 lg:pt-0 lg:pl-8">
+      <div class="admin-section-head">
+        <div>
+          <h2 class="admin-section-title">刷新最近入库元数据</h2>
+          <p class="admin-section-desc">补全刚开播/缺中文条目</p>
+        </div>
+        <div class="admin-section-actions">
           <n-button size="tiny" secondary :loading="savingRecentRefresh" :disabled="!recentLoaded || !!recentLoadError" @click="saveRecentRefresh">保存配置</n-button>
           <n-button
             size="tiny"
@@ -55,8 +65,8 @@
             立即执行
           </n-button>
         </div>
-      </template>
-      <div v-if="recentLoadError" class="mb-3 rounded-lg neu-inset px-3 py-2 text-xs text-error flex items-center justify-between gap-3">
+      </div>
+      <div v-if="recentLoadError" class="mb-3 admin-well px-3 py-2 text-xs text-error flex items-center justify-between gap-3">
         <span>加载失败：{{ recentLoadError }}</span>
         <n-button size="tiny" secondary :loading="recentLoading" @click="loadRecentRefresh">重试</n-button>
       </div>
@@ -84,13 +94,13 @@
         </div>
         </n-form>
       </div>
-    </n-card>
+    </section>
   </div>
 </template>
 
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue'
-import { NButton, NCard, NCheckbox, NForm, NFormItem, NInputNumber, NSelect, useMessage } from 'naive-ui'
+import { NButton, NCheckbox, NForm, NFormItem, NInputNumber, NSelect, useMessage } from 'naive-ui'
 import IconZap from '~icons/lucide/zap'
 import {
   apiFetch,

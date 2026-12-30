@@ -118,50 +118,178 @@ body {
 }
 
 /* ---------------------------------------------------------------------------
-   Poster grid. Breakpoints mirror the Tailwind screen ladder so that layout
-   utilities and this grid never disagree (they did: 768px jumped to 4 columns
-   while the sidebar claimed 240px).
-   Media wall goes to 10 columns on 2560px+; forms stay capped (Q7=C).
+   Admin console — Plan B flat canvas.
+   One continuous --surface from the sidebar hairline across header + content.
+   No outer card, no floating section shells: hierarchy comes from type scale,
+   hairline dividers and light row / hover fills. .admin-container is shared by
+   header and body so both columns keep the exact same left/right baseline.
    ------------------------------------------------------------------------- */
+.admin-canvas {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100vh - 3.5rem);
+  min-height: calc(100dvh - 3.5rem);
+  background: var(--surface);
+  color: var(--text-primary);
+}
+
+.admin-container {
+  --admin-gutter: 1rem;
+  width: 100%;
+  /* 64rem = max-w-5xl content column + gutters on both sides. */
+  max-width: calc(64rem + var(--admin-gutter) * 2);
+  margin-inline: auto;
+  padding-inline: var(--admin-gutter);
+}
+@media (min-width: 640px) {
+  .admin-container {
+    --admin-gutter: 1.5rem;
+  }
+}
+@media (min-width: 1024px) {
+  .admin-container {
+    --admin-gutter: 2rem;
+  }
+}
+
+.admin-header {
+  padding-block: 1.25rem 1.125rem;
+  border-bottom: 1px solid var(--border);
+}
+.admin-body {
+  flex: 1;
+  padding-top: 1.5rem;
+  padding-bottom: 2rem;
+}
+@media (max-width: 767px) {
+  .admin-body {
+    padding-bottom: calc(4.75rem + env(safe-area-inset-bottom));
+  }
+}
+
+/* Flat section: no surface, radius or shadow; hierarchy via a hairline. */
+.admin-section {
+  padding-block: 1.5rem;
+  border-top: 1px solid var(--border);
+}
+.admin-section:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+.admin-section:last-child {
+  padding-bottom: 0;
+}
+
+/* Flat section head: title + hint left, actions right, hairline underneath. */
+.admin-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+  padding-bottom: 0.75rem;
+  margin-bottom: 1rem;
+  border-bottom: 1px solid var(--border);
+}
+.admin-section-title {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+.admin-section-desc {
+  margin-top: 0.125rem;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+.admin-section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+/* Flat list rows: hairline separated, hover tint only, no nested cards. */
+.admin-list {
+  display: flex;
+  flex-direction: column;
+}
+.admin-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem 0.5rem;
+  margin-inline: -0.5rem;
+  border-bottom: 1px solid var(--border);
+  transition: background-color 0.15s ease;
+}
+.admin-row:last-child {
+  border-bottom: 0;
+}
+.admin-row:hover {
+  background: var(--surface-hover);
+}
+
+/* Lightweight grouping tile: allowed only for stat blocks / grids. */
+.admin-tile {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.admin-tile-hover:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+/* Inline well for paths, code and log output: sunken fill, hairline border. */
+.admin-well {
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+}
+
+/* Poster grid */
 .poster-grid {
   display: grid;
   gap: 0.75rem;
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
-@media (min-width: 640px) {
+@screen sm {
   .poster-grid {
     gap: 1rem;
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
-@media (min-width: 768px) {
+@screen md {
   .poster-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
-@media (min-width: 1024px) {
+@screen lg {
   .poster-grid {
     gap: 1.125rem;
     grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 }
-@media (min-width: 1280px) {
+@screen xl {
   .poster-grid {
     grid-template-columns: repeat(6, minmax(0, 1fr));
   }
 }
-@media (min-width: 1536px) {
+@screen 2xl {
   .poster-grid {
     gap: 1.25rem;
     grid-template-columns: repeat(7, minmax(0, 1fr));
   }
 }
-@media (min-width: 1920px) {
+@screen 3xl {
   .poster-grid {
     grid-template-columns: repeat(8, minmax(0, 1fr));
   }
 }
-@media (min-width: 2560px) {
+@screen 4xl {
   .poster-grid {
     gap: 1.5rem;
     grid-template-columns: repeat(10, minmax(0, 1fr));
@@ -172,32 +300,32 @@ body {
   gap: 0.625rem;
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
-@media (min-width: 640px) {
+@screen sm {
   .poster-grid.poster-grid-compact {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
-@media (min-width: 1024px) {
+@screen lg {
   .poster-grid.poster-grid-compact {
     grid-template-columns: repeat(6, minmax(0, 1fr));
   }
 }
-@media (min-width: 1280px) {
+@screen xl {
   .poster-grid.poster-grid-compact {
     grid-template-columns: repeat(7, minmax(0, 1fr));
   }
 }
-@media (min-width: 1536px) {
+@screen 2xl {
   .poster-grid.poster-grid-compact {
     grid-template-columns: repeat(8, minmax(0, 1fr));
   }
 }
-@media (min-width: 1920px) {
+@screen 3xl {
   .poster-grid.poster-grid-compact {
     grid-template-columns: repeat(10, minmax(0, 1fr));
   }
 }
-@media (min-width: 2560px) {
+@screen 4xl {
   .poster-grid.poster-grid-compact {
     grid-template-columns: repeat(12, minmax(0, 1fr));
   }

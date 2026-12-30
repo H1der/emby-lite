@@ -1,23 +1,26 @@
 <template>
-  <div class="space-y-5 mx-auto w-full max-w-4xl">
-    <n-card size="small" title="Web 播放器弹幕（兼容弹弹play v2 / 自建 danmu_api）">
-      <template #header-extra>
-        <div class="flex items-center gap-2">
-          <n-button size="tiny" secondary :loading="danmakuTesting" @click="onTestDanmaku">测试连接</n-button>
-          <n-button size="tiny" secondary :loading="danmakuClearing" @click="onClearDanmakuCache">清空弹幕缓存</n-button>
-          <n-button size="tiny" type="primary" :loading="danmakuSaving" :disabled="!loaded" @click="saveDanmaku">保存弹幕配置</n-button>
-        </div>
-      </template>
+  <div class="admin-section">
+    <div class="admin-section-head">
+      <div>
+        <h2 class="admin-section-title">Web 播放器弹幕</h2>
+        <p class="admin-section-desc">兼容弹弹play v2 / 自建 danmu_api</p>
+      </div>
+      <div class="admin-section-actions">
+        <n-button size="tiny" secondary :loading="danmakuTesting" @click="onTestDanmaku">测试连接</n-button>
+        <n-button size="tiny" secondary :loading="danmakuClearing" @click="onClearDanmakuCache">清空弹幕缓存</n-button>
+        <n-button size="tiny" type="primary" :loading="danmakuSaving" :disabled="!loaded" @click="saveDanmaku">保存弹幕配置</n-button>
+      </div>
+    </div>
       <div class="space-y-4">
-        <div v-if="!embedded" class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
+        <div v-if="!embedded" class="admin-row flex-wrap">
         <div
           v-if="loadError"
-          class="rounded-xl neu-inset px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
+          class="w-full admin-well px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
         >
           <span>{{ loadError }}</span>
           <n-button size="tiny" secondary @click="load">重试</n-button>
         </div>
-          <div>
+          <div class="min-w-0 flex-1">
             <div class="text-sm font-semibold text-ink">启用 Web 播放器弹幕</div>
             <div class="text-xs text-ink-muted">
               开启并填写弹幕 API 地址后，Web 播放器将自动匹配并渲染弹幕；关闭时播放页不显示任何弹幕入口
@@ -114,21 +117,20 @@
           </div>
         </div>
 
-        <div class="rounded-2xl neu-inset p-3 flex items-center justify-between gap-3">
-          <div>
+        <div class="admin-row">
+          <div class="min-w-0 flex-1">
             <div class="text-xs font-semibold text-ink">请求上游弹幕 API 时走系统网络代理</div>
             <div class="text-[11px] text-ink-muted">按「系统设置 → 网络与发现」配置的域名规则路由出站请求</div>
           </div>
           <n-switch v-model:value="danmakuCfg.use_proxy" aria-label="弹幕请求使用系统网络代理" />
         </div>
       </div>
-    </n-card>
   </div>
 </template>
 
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
-import { NButton, NCard, NInput, NInputNumber, NSelect, NSwitch, useMessage } from 'naive-ui'
+import { NButton, NInput, NInputNumber, NSelect, NSwitch, useMessage } from 'naive-ui'
 import {
   clearDanmakuCache,
   getDanmakuConfig,

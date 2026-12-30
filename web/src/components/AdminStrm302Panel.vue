@@ -1,9 +1,16 @@
 <template>
-  <div class="space-y-5 mx-auto w-full max-w-5xl">
+  <div>
     <!-- Global Settings Card -->
-    <n-card size="small" title="STRM 302 解析管线">
-      <template #header-extra>
-        <div class="flex items-center flex-wrap gap-2">
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <div>
+          <h2 class="admin-section-title">STRM 302 解析管线</h2>
+          <p class="admin-section-desc">
+            对命中的 <code class="font-mono">.strm</code> 内网/中间服务地址隐藏上游地址并统一收口到
+            <code class="font-mono">/Videos/:id/stream</code>，由服务端透传客户端 UA 解析最终公网直链后返回 302。
+          </p>
+        </div>
+        <div class="admin-section-actions">
           <n-button size="small" secondary :loading="clearingCache" @click="clearCache">
             清空 302 缓存
           </n-button>
@@ -12,12 +19,12 @@
             保存配置
           </n-button>
         </div>
-      </template>
+      </div>
 
       <div class="space-y-4">
         <div
           v-if="loadError"
-          class="rounded-xl neu-inset px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
+          class="admin-well px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
         >
           <span>{{ loadError }}</span>
           <n-button size="tiny" secondary @click="loadConfig">重试</n-button>
@@ -29,24 +36,24 @@
           未命中规则的 <code class="font-mono">.strm</code> 保持原样直出 302，不主动发起服务端请求。
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-center">
-          <div v-if="!embedded" class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
-            <div>
+        <div class="admin-list">
+          <div v-if="!embedded" class="admin-row">
+            <div class="min-w-0 flex-1">
               <div class="text-sm font-semibold text-ink">启用 STRM 302</div>
               <div class="text-xs text-ink-muted">总开关（按规则顺序匹配）</div>
             </div>
             <n-switch v-model:value="cfg.enabled" aria-label="启用 STRM 302" />
           </div>
 
-          <div class="rounded-2xl neu-inset p-3.5 flex items-center justify-between gap-3">
-            <div>
+          <div class="admin-row">
+            <div class="min-w-0 flex-1">
               <div class="text-sm font-semibold text-ink">播放时实时读盘</div>
               <div class="text-xs text-ink-muted">回读 .strm 防外部静默改写</div>
             </div>
             <n-switch v-model:value="cfg.read_disk_on_play" aria-label="播放时实时读盘" />
           </div>
 
-          <div class="rounded-2xl neu-inset p-3.5 space-y-1">
+          <div class="py-3 border-b border-[var(--border)] space-y-1">
             <div class="text-xs font-medium text-ink-secondary">默认缓存 TTL（秒）</div>
             <n-input-number
               v-model:value="cfg.default_ttl_seconds"
@@ -59,7 +66,7 @@
             />
           </div>
 
-          <div class="rounded-2xl neu-inset p-3.5 space-y-1">
+          <div class="py-3 border-b border-[var(--border)] last:border-b-0 space-y-1">
             <div class="text-xs font-medium text-ink-secondary">STRM 异步探测并发上限</div>
             <n-input-number
               v-model:value="cfg.probe_concurrency"
@@ -72,7 +79,7 @@
           </div>
         </div>
 
-        <div class="rounded-2xl neu-inset p-3.5 space-y-1.5">
+        <div class="pt-3 border-t border-[var(--border)] space-y-1.5">
           <div class="text-xs font-medium text-ink-secondary">全局 302 客户端黑名单（命中时绕过 302 规则改走原样直出）</div>
           <n-input
             v-model:value="globalBlacklistText"
@@ -82,12 +89,16 @@
           />
         </div>
       </div>
-    </n-card>
+    </section>
 
     <!-- Ordered Rules Card -->
-    <n-card size="small" title="解析规则（按顺序匹配第一条启用的规则）">
-      <template #header-extra>
-        <div class="flex items-center flex-wrap gap-2">
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <div>
+          <h2 class="admin-section-title">解析规则</h2>
+          <p class="admin-section-desc">按顺序匹配第一条启用的规则</p>
+        </div>
+        <div class="admin-section-actions">
           <n-button size="small" secondary @click="openTemplate('openlist_follow')">
             + OpenList /d/ 跟随
           </n-button>
@@ -96,7 +107,7 @@
           </n-button>
           <n-button size="small" type="primary" @click="openCreate">+ 新增规则</n-button>
         </div>
-      </template>
+      </div>
 
       <div v-if="loading && cfg.rules.length === 0" class="py-10 text-center text-sm text-ink-muted">
         加载中...
@@ -111,13 +122,13 @@
         </div>
       </div>
 
-      <div v-else class="space-y-3">
+      <div v-else class="admin-list">
         <div
           v-for="(rule, idx) in cfg.rules"
           :key="rule.id || idx"
-          class="rounded-2xl neu-inset p-4 flex flex-wrap items-start justify-between gap-3"
+          class="admin-row flex-wrap"
         >
-          <div class="space-y-1.5 min-w-0 flex-1">
+          <div class="space-y-1.5 min-w-0 flex-1 basis-full sm:basis-auto">
             <div class="flex items-center flex-wrap gap-2">
               <span class="text-xs font-mono text-ink-muted">#{{ idx + 1 }}</span>
               <span class="font-semibold text-ink">{{ rule.name || '未命名规则' }}</span>
@@ -160,7 +171,7 @@
             </div>
           </div>
 
-          <div class="flex items-center flex-wrap gap-1.5 shrink-0">
+          <div class="flex flex-wrap items-center gap-1.5 max-w-full">
             <n-switch
               :value="rule.enabled"
               size="small"
@@ -190,10 +201,16 @@
           </div>
         </div>
       </div>
-    </n-card>
+    </section>
 
     <!-- Online Diagnostic Tester Card -->
-    <n-card size="small" title="在线测试解析（实时查看规则命中、每跳跳转与耗时）">
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <div>
+          <h2 class="admin-section-title">在线测试解析</h2>
+          <p class="admin-section-desc">实时查看规则命中、每跳跳转与耗时</p>
+        </div>
+      </div>
       <div class="space-y-3">
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">
           <div class="lg:col-span-6">
@@ -233,7 +250,7 @@
             v-for="preset in uaPresets"
             :key="preset.label"
             type="button"
-            class="px-2 py-0.5 rounded-lg glass-pill text-ink-secondary hover:text-[var(--accent)] transition"
+            class="px-2 py-0.5 text-ink-secondary hover:text-[var(--accent)] transition"
             :aria-label="'使用 ' + preset.label + ' 作为测试 User-Agent'"
             @click="testForm.user_agent = preset.value"
           >
@@ -246,7 +263,7 @@
           </span>
         </div>
 
-        <div v-if="testResult" class="rounded-2xl neu-inset p-4 space-y-2.5 text-xs">
+        <div v-if="testResult" class="admin-well p-4 space-y-2.5 text-xs">
           <div class="flex items-center flex-wrap gap-2">
             <n-tag size="small" :type="testResult.ok ? 'success' : 'error'">
               {{ testResult.ok ? '解析成功' : '解析失败' }}
@@ -282,7 +299,7 @@
             <div
               v-for="hop in testResult.resolution.hops"
               :key="hop.hop"
-              class="rounded-xl bg-[var(--surface-sunken)] p-2.5 font-mono space-y-1"
+              class="border-l-2 border-[var(--border-strong)] pl-3 font-mono space-y-1"
             >
               <div class="flex items-center justify-between gap-2">
                 <span>
@@ -300,7 +317,7 @@
           </div>
         </div>
       </div>
-    </n-card>
+    </section>
 
     <!-- Rule Create / Edit Modal -->
     <n-modal
@@ -375,7 +392,7 @@
           </div>
 
           <!-- OpenList / AList API Options -->
-          <div v-if="form.mode === 'openlist_api'" class="space-y-2 rounded-2xl neu-inset p-3.5 mb-3">
+          <div v-if="form.mode === 'openlist_api'" class="space-y-2 admin-well p-3.5 mb-3">
             <div class="text-xs font-semibold text-ink">OpenList / AList API 参数</div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <n-form-item label="OpenList 服务地址">
@@ -483,7 +500,6 @@
 import { onMounted, reactive, ref } from 'vue'
 import {
   NButton,
-  NCard,
   NCheckbox,
   NForm,
   NFormItem,

@@ -1,39 +1,43 @@
 <template>
-  <div class="space-y-6 mx-auto w-full max-w-5xl">
-    <n-card size="small" title="虚拟库 / 组合库">
-      <template #header-extra>
-        <n-button size="tiny" type="primary" @click="openCreateVLib">+ 新建虚拟库</n-button>
-      </template>
-      <div v-if="vlibs.length === 0" class="py-8 text-center text-sm text-ink-muted">
-        暂无虚拟库（可按类型、评分、年份、多库组合动态聚合展示，并同步呈现在 Emby 客户端）
+  <div class="admin-section">
+    <div class="admin-section-head">
+      <div>
+        <h2 class="admin-section-title">虚拟库 / 组合库</h2>
+        <p class="admin-section-desc">按类型、评分、年份与多库组合动态聚合展示，并同步呈现在 Emby 客户端</p>
       </div>
-      <div v-else class="space-y-3">
-        <div
-          v-for="vl in vlibs"
-          :key="vl.id"
-          class="rounded-2xl neu-inset p-3.5 flex flex-wrap items-center justify-between gap-2"
-        >
-          <div class="min-w-0">
-            <div class="font-semibold text-ink">
-              {{ vl.name }}
-              <n-tag size="tiny" :type="vl.enabled ? 'success' : 'default'" class="ml-1.5">
-                {{ vl.enabled ? '启用' : '停用' }}
-              </n-tag>
-            </div>
-            <div class="text-xs text-ink-muted mt-0.5 truncate">
-              类型：{{ (vl.rule?.genres || []).join('/') || '不限' }} ·
-              最低评分：{{ vl.rule?.min_rating || '不限' }} ·
-              年份：{{ vl.rule?.min_year || '*' }}–{{ vl.rule?.max_year || '*' }}
-            </div>
+      <div class="admin-section-actions">
+        <n-button size="tiny" type="primary" @click="openCreateVLib">+ 新建虚拟库</n-button>
+      </div>
+    </div>
+    <div v-if="vlibs.length === 0" class="py-8 text-center text-sm text-ink-muted">
+      暂无虚拟库（可按类型、评分、年份、多库组合动态聚合展示，并同步呈现在 Emby 客户端）
+    </div>
+    <div v-else class="admin-list">
+      <div
+        v-for="vl in vlibs"
+        :key="vl.id"
+        class="admin-row flex-wrap"
+      >
+        <div class="min-w-0 basis-full sm:basis-auto sm:flex-1">
+          <div class="font-semibold text-ink">
+            {{ vl.name }}
+            <n-tag size="tiny" :type="vl.enabled ? 'success' : 'default'" class="ml-1.5">
+              {{ vl.enabled ? '启用' : '停用' }}
+            </n-tag>
           </div>
-          <div class="flex items-center gap-1.5">
-            <n-button size="tiny" secondary @click="generateCover(vl.id)">拼贴封面</n-button>
-            <n-button size="tiny" secondary @click="openEditVLib(vl)">编辑</n-button>
-            <n-button size="tiny" type="error" quaternary @click="deleteVLib(vl.id)">删除</n-button>
+          <div class="text-xs text-ink-muted mt-0.5 truncate">
+            类型：{{ (vl.rule?.genres || []).join('/') || '不限' }} ·
+            最低评分：{{ vl.rule?.min_rating || '不限' }} ·
+            年份：{{ vl.rule?.min_year || '*' }}–{{ vl.rule?.max_year || '*' }}
           </div>
         </div>
+        <div class="flex flex-wrap items-center gap-1.5 max-w-full">
+          <n-button size="tiny" secondary @click="generateCover(vl.id)">拼贴封面</n-button>
+          <n-button size="tiny" secondary @click="openEditVLib(vl)">编辑</n-button>
+          <n-button size="tiny" type="error" quaternary @click="deleteVLib(vl.id)">删除</n-button>
+        </div>
       </div>
-    </n-card>
+    </div>
 
     <!-- Virtual Library Modal -->
     <n-modal
@@ -88,7 +92,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import {
-  NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NTag, useMessage,
+  NButton, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NTag, useMessage,
 } from 'naive-ui'
 import { apiFetch } from '../../../api/client'
 import { useConfirm } from '../../../composables/useConfirm'

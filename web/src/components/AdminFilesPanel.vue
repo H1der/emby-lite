@@ -1,5 +1,5 @@
 <template>
-  <div class="space-y-4 mt-2 mx-auto w-full max-w-5xl">
+  <div class="space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-1.5">
         <span class="text-xs text-ink-muted">允许根目录：</span>
@@ -14,28 +14,28 @@
           {{ r }}
         </n-button>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <n-button size="small" secondary :disabled="!current" @click="browse(parent)">↑ 上级</n-button>
         <n-button size="small" secondary :disabled="!current" @click="showMkdirModal = true">+ 新建目录</n-button>
         <n-button size="small" type="primary" secondary :disabled="!current" @click="triggerUpload">↑ 上传文件</n-button>
       </div>
     </div>
 
-    <div class="px-3.5 py-2 rounded-xl neu-inset text-xs font-mono text-ink-secondary truncate" aria-live="polite">
+    <div class="px-3.5 py-2 admin-well text-xs font-mono text-ink-secondary truncate" aria-live="polite">
       {{ current || '请选择一个媒体根目录进行浏览（严格限制在已配置媒体目录范围内）' }}
     </div>
 
-    <div class="glass-panel rounded-2xl divide-y divide-[var(--border)] min-h-[280px] overflow-hidden">
+    <div class="admin-list min-h-[280px]">
       <div v-if="loading" class="py-12 text-center text-sm text-ink-muted">加载中...</div>
       <div v-else-if="entries.length === 0" class="py-12 text-center text-sm text-ink-muted">当前目录为空</div>
       <div
         v-else
         v-for="e in entries"
         :key="e.path"
-        class="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 hover:bg-[var(--surface-hover)] transition"
+        class="admin-row flex-wrap"
       >
         <div
-          class="flex items-center gap-2.5 min-w-0 flex-1"
+          class="flex items-center gap-2.5 min-w-0 flex-1 basis-full sm:basis-auto"
           :class="e.is_dir ? 'cursor-pointer' : ''"
           :role="e.is_dir ? 'button' : undefined"
           :tabindex="e.is_dir ? 0 : undefined"
@@ -46,7 +46,7 @@
           <span class="text-sm font-medium text-ink truncate">{{ e.name }}</span>
           <span v-if="!e.is_dir" class="text-xs text-ink-muted shrink-0">{{ formatSize(e.size) }}</span>
         </div>
-        <div v-if="current" class="flex items-center gap-1.5 shrink-0">
+        <div v-if="current" class="flex flex-wrap items-center gap-1.5 max-w-full">
           <n-button v-if="!e.is_dir" size="tiny" secondary @click="downloadFile(e.path)">下载</n-button>
           <n-button size="tiny" secondary @click="openRename(e)">重命名</n-button>
           <n-button size="tiny" type="error" quaternary @click="removeEntry(e)">删除</n-button>

@@ -1,24 +1,28 @@
 <template>
-  <div class="space-y-5 mx-auto w-full max-w-4xl">
+  <div>
     <div
       v-if="!masterEnabled"
-      class="rounded-xl neu-inset px-4 py-3 text-xs text-ink-muted"
+      class="mb-4 admin-well px-4 py-3 text-xs text-ink-muted"
     >
       MetaTube 插件当前处于禁用状态：配置仍可编辑保存，但连接检测与维护任务需先在上方「启用插件」开关中启用后再执行。
     </div>
 
     <div
       v-if="loadError"
-      class="rounded-xl neu-inset px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
+      class="mb-4 admin-well px-4 py-3 text-xs text-ink-muted flex items-center justify-between gap-3"
     >
       <span>{{ loadError }}</span>
       <n-button size="tiny" secondary @click="load">重试</n-button>
     </div>
 
     <!-- ① 连接与检测 -->
-    <n-card size="small" title="① 连接与检测">
-      <template #header-extra>
-        <div class="flex flex-wrap items-center gap-2">
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <div>
+          <h2 class="admin-section-title">① 连接与检测</h2>
+          <p class="admin-section-desc">MetaTube 服务器地址、API Token 与请求超时</p>
+        </div>
+        <div class="admin-section-actions">
           <n-button size="tiny" secondary :loading="testing" :disabled="!masterEnabled" @click="testConnection">
             测试连接
           </n-button>
@@ -29,7 +33,7 @@
             保存 MetaTube 配置
           </n-button>
         </div>
-      </template>
+      </div>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
         <div class="md:col-span-2">
           <div class="text-xs font-medium text-ink-secondary mb-1">MetaTube 服务器地址</div>
@@ -79,49 +83,55 @@
         </div>
       </div>
       <div v-if="testMessage" class="mt-3 text-xs text-ink-muted">{{ testMessage }}</div>
-    </n-card>
+    </section>
 
     <!-- ② 常规、图片与模板 -->
-    <n-card size="small" title="② 常规、图片与模板">
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <div>
+          <h2 class="admin-section-title">② 常规、图片与模板</h2>
+          <p class="admin-section-desc">合集、导演、评分、演员名、徽章与标题模板</p>
+        </div>
+      </div>
       <div class="space-y-3">
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          <div class="rounded-xl neu-inset p-3 flex items-center justify-between gap-3">
-            <div>
+        <div class="admin-list">
+          <div class="admin-row">
+            <div class="min-w-0 flex-1">
               <div class="text-xs font-medium text-ink">启用合集</div>
               <div class="text-[11px] text-ink-muted">将同系列影片归入合集</div>
             </div>
             <n-switch v-model:value="cfg.enable_collections" aria-label="启用合集" />
           </div>
-          <div class="rounded-xl neu-inset p-3 flex items-center justify-between gap-3">
-            <div>
+          <div class="admin-row">
+            <div class="min-w-0 flex-1">
               <div class="text-xs font-medium text-ink">启用导演</div>
               <div class="text-[11px] text-ink-muted">刮削导演信息</div>
             </div>
             <n-switch v-model:value="cfg.enable_directors" aria-label="启用导演" />
           </div>
-          <div class="rounded-xl neu-inset p-3 flex items-center justify-between gap-3">
-            <div>
+          <div class="admin-row">
+            <div class="min-w-0 flex-1">
               <div class="text-xs font-medium text-ink">启用评分</div>
               <div class="text-[11px] text-ink-muted">写入社区评分</div>
             </div>
             <n-switch v-model:value="cfg.enable_ratings" aria-label="启用评分" />
           </div>
-          <div class="rounded-xl neu-inset p-3 flex items-center justify-between gap-3">
-            <div>
+          <div class="admin-row">
+            <div class="min-w-0 flex-1">
               <div class="text-xs font-medium text-ink">启用真实演员名</div>
               <div class="text-[11px] text-ink-muted">优先使用真实演员姓名</div>
             </div>
             <n-switch v-model:value="cfg.enable_real_actor_names" aria-label="启用真实演员名" />
           </div>
-          <div class="rounded-xl neu-inset p-3 flex items-center justify-between gap-3">
-            <div>
+          <div class="admin-row">
+            <div class="min-w-0 flex-1">
               <div class="text-xs font-medium text-ink">启用徽章</div>
               <div class="text-[11px] text-ink-muted">在封面叠加发行商/厂牌徽章</div>
             </div>
             <n-switch v-model:value="cfg.enable_badges" aria-label="启用徽章" />
           </div>
-          <div class="rounded-xl neu-inset p-3 flex items-center justify-between gap-3">
-            <div>
+          <div class="admin-row">
+            <div class="min-w-0 flex-1">
               <div class="text-xs font-medium text-ink">启用模板</div>
               <div class="text-[11px] text-ink-muted">按标题/副标题模板生成名称</div>
             </div>
@@ -187,13 +197,19 @@
           </div>
         </div>
       </div>
-    </n-card>
+    </section>
 
     <!-- ③ Provider 过滤与排序 -->
-    <n-card size="small" title="③ Provider 过滤与排序">
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <div>
+          <h2 class="admin-section-title">③ Provider 过滤与排序</h2>
+          <p class="admin-section-desc">电影 Provider 白名单与主 Provider 无结果时的回退策略</p>
+        </div>
+      </div>
       <div class="space-y-3">
-        <div class="rounded-xl neu-inset p-3 flex items-center justify-between gap-3">
-          <div>
+        <div class="admin-row">
+          <div class="min-w-0 flex-1">
             <div class="text-xs font-medium text-ink">启用电影 Provider 过滤</div>
             <div class="text-[11px] text-ink-muted">仅使用下方指定的 Provider 搜索与刮削电影</div>
           </div>
@@ -225,18 +241,24 @@
           </div>
         </div>
 
-        <div class="rounded-xl neu-inset p-3 flex items-center justify-between gap-3">
-          <div>
+        <div class="admin-row">
+          <div class="min-w-0 flex-1">
             <div class="text-xs font-medium text-ink">启用 Fallback</div>
             <div class="text-[11px] text-ink-muted">主 Provider 无结果时回退尝试其他 Provider</div>
           </div>
           <n-switch v-model:value="cfg.enable_fallback" aria-label="启用 Fallback" />
         </div>
       </div>
-    </n-card>
+    </section>
 
     <!-- ④ 翻译引擎 -->
-    <n-card size="small" title="④ 翻译引擎">
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <div>
+          <h2 class="admin-section-title">④ 翻译引擎</h2>
+          <p class="admin-section-desc">翻译模式、引擎、目标语言与各引擎凭据</p>
+        </div>
+      </div>
       <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
         <div>
           <div class="text-xs font-medium text-ink-secondary mb-1">翻译模式</div>
@@ -392,13 +414,19 @@
           </div>
         </template>
       </div>
-    </n-card>
+    </section>
 
     <!-- ⑤ 替换表 -->
-    <n-card size="small" title="⑤ 替换表">
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <div>
+          <h2 class="admin-section-title">⑤ 替换表</h2>
+          <p class="admin-section-desc">对刮削结果中的标题、类型、演员名执行文本替换</p>
+        </div>
+      </div>
       <div class="space-y-3">
-        <div class="rounded-xl neu-inset p-3 flex items-center justify-between gap-3">
-          <div>
+        <div class="admin-row">
+          <div class="min-w-0 flex-1">
             <div class="text-xs font-medium text-ink">启用替换表</div>
             <div class="text-[11px] text-ink-muted">对刮削结果中的标题、类型、演员名执行文本替换</div>
           </div>
@@ -443,13 +471,19 @@
           </div>
         </div>
       </div>
-    </n-card>
+    </section>
 
     <!-- ⑥ 维护任务与定时整理 -->
-    <n-card size="small" title="⑥ 维护任务与定时整理">
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <div>
+          <h2 class="admin-section-title">⑥ 维护任务与定时整理</h2>
+          <p class="admin-section-desc">按计划自动整理本地元数据，并可手动触发整理与演员补全</p>
+        </div>
+      </div>
       <div class="space-y-3">
-        <div class="rounded-xl neu-inset p-3 flex items-center justify-between gap-3">
-          <div>
+        <div class="admin-row">
+          <div class="min-w-0 flex-1">
             <div class="text-xs font-medium text-ink">启用定时整理元数据</div>
             <div class="text-[11px] text-ink-muted">按计划自动整理本地元数据（标题、标签、演员等）</div>
           </div>
@@ -487,7 +521,7 @@
           <span v-if="!masterEnabled" class="text-[11px] text-ink-muted">插件未启用，请先启用插件后再执行维护任务</span>
         </div>
       </div>
-    </n-card>
+    </section>
   </div>
 </template>
 
@@ -495,7 +529,6 @@
 import { onMounted, reactive, ref } from 'vue'
 import {
   NButton,
-  NCard,
   NDynamicTags,
   NInput,
   NInputNumber,
