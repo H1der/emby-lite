@@ -1,15 +1,11 @@
 <template>
   <div class="admin-section">
-    <div class="admin-section-head">
-      <div>
-        <p class="admin-section-desc">点击上下箭头调整全局默认排序（同时生效于 Web 端与 Emby 客户端）</p>
-      </div>
-      <div class="admin-section-actions">
-        <n-button type="primary" size="small" @click="libModalRef?.openCreate()">
-          <template #icon><IconPlus class="w-4 h-4" aria-hidden="true" /></template>
-          新建媒体库
-        </n-button>
-      </div>
+    <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+      <span class="text-xs text-ink-muted">点击上下箭头调整全局默认排序（同时生效于 Web 端与 Emby 客户端）</span>
+      <n-button type="primary" size="small" @click="libModalRef?.openCreate()">
+        <template #icon><IconPlus class="w-4 h-4" aria-hidden="true" /></template>
+        新建媒体库
+      </n-button>
     </div>
     <StateBlock v-if="libraries.length === 0" title="暂无媒体库" description="点击右上角「新建媒体库」添加一个媒体目录。">
       <n-button type="primary" @click="libModalRef?.openCreate()">新建媒体库</n-button>

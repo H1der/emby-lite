@@ -1,24 +1,16 @@
 <template>
   <div>
     <div class="admin-section-head">
-      <div class="flex flex-wrap items-center gap-3 min-w-0">
+      <div class="flex flex-wrap items-center gap-2 min-w-0">
         <n-button size="small" secondary @click="goBack">
           <template #icon><IconArrowLeft class="w-4 h-4" aria-hidden="true" /></template>
           插件管理
         </n-button>
-        <div class="min-w-0">
-          <div class="flex items-center flex-wrap gap-1.5">
-            <h2 class="text-base font-semibold text-ink truncate">
-              {{ plugin?.name || pluginId || '插件配置' }}
-            </h2>
-            <n-tag v-if="plugin" size="tiny" :bordered="false">v{{ plugin.version || '1.0.0' }}</n-tag>
-            <n-tag v-if="plugin?.built_in" size="tiny" type="info" :bordered="false">内置</n-tag>
-            <n-tag v-if="plugin" size="tiny" :type="categoryTagType(plugin.category)" :bordered="false">
-              {{ categoryLabel(plugin.category) }}
-            </n-tag>
-          </div>
-          <p v-if="plugin" class="text-xs text-ink-muted mt-0.5">{{ plugin.description || '暂无描述' }}</p>
-        </div>
+        <n-tag v-if="plugin" size="tiny" :bordered="false">v{{ plugin.version || '1.0.0' }}</n-tag>
+        <n-tag v-if="plugin?.built_in" size="tiny" type="info" :bordered="false">内置</n-tag>
+        <n-tag v-if="plugin" size="tiny" :type="categoryTagType(plugin.category)" :bordered="false">
+          {{ categoryLabel(plugin.category) }}
+        </n-tag>
       </div>
 
       <div v-if="plugin" class="admin-section-actions">

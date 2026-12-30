@@ -26,6 +26,7 @@
   --accent-soft: rgba(2, 132, 199, 0.1);
   --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.06);
   --shadow-card-hover: 0 6px 16px -6px rgba(15, 23, 42, 0.16);
+  --shadow-panel: 0 1px 2px rgba(15, 23, 42, 0.04), 0 12px 32px -20px rgba(15, 23, 42, 0.18);
   --overlay-strong: rgba(15, 23, 42, 0.55);
   --focus-ring: #0ea5e9;
 }
@@ -47,6 +48,7 @@ html.dark {
   --accent-soft: rgba(56, 189, 248, 0.14);
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.5);
   --shadow-card-hover: 0 8px 20px -8px rgba(0, 0, 0, 0.7);
+  --shadow-panel: 0 1px 2px rgba(0, 0, 0, 0.5), 0 14px 36px -20px rgba(0, 0, 0, 0.8);
   --overlay-strong: rgba(0, 0, 0, 0.68);
   --focus-ring: #38bdf8;
 }
@@ -118,56 +120,72 @@ body {
 }
 
 /* ---------------------------------------------------------------------------
-   Admin console — Plan B flat canvas.
-   One continuous --surface from the sidebar hairline across header + content.
-   No outer card, no floating section shells: hierarchy comes from type scale,
-   hairline dividers and light row / hover fills. .admin-container is shared by
-   header and body so both columns keep the exact same left/right baseline.
+   Admin console — Plan A single integrated panel.
+   The right content area keeps the soft page canvas; one .admin-panel (surface
+   + hairline border + restrained shadow) holds the header and every section.
+   Header and body share the same horizontal gutters so their edges line up.
    ------------------------------------------------------------------------- */
 .admin-canvas {
   display: flex;
   flex-direction: column;
   min-height: calc(100vh - 3.5rem);
   min-height: calc(100dvh - 3.5rem);
-  background: var(--surface);
+  padding: 0.75rem;
+  background: transparent;
   color: var(--text-primary);
 }
-
-.admin-container {
-  --admin-gutter: 1rem;
-  width: 100%;
-  /* 64rem = max-w-5xl content column + gutters on both sides. */
-  max-width: calc(64rem + var(--admin-gutter) * 2);
-  margin-inline: auto;
-  padding-inline: var(--admin-gutter);
-}
 @media (min-width: 640px) {
-  .admin-container {
-    --admin-gutter: 1.5rem;
+  .admin-canvas {
+    padding: 1.25rem;
   }
 }
 @media (min-width: 1024px) {
-  .admin-container {
-    --admin-gutter: 2rem;
+  .admin-canvas {
+    padding: 1.75rem 2rem;
   }
 }
-
-.admin-header {
-  padding-block: 1.25rem 1.125rem;
-  border-bottom: 1px solid var(--border);
-}
-.admin-body {
-  flex: 1;
-  padding-top: 1.5rem;
-  padding-bottom: 2rem;
-}
 @media (max-width: 767px) {
-  .admin-body {
+  .admin-canvas {
     padding-bottom: calc(4.75rem + env(safe-area-inset-bottom));
   }
 }
 
-/* Flat section: no surface, radius or shadow; hierarchy via a hairline. */
+.admin-panel {
+  width: 100%;
+  max-width: 1280px;
+  margin-inline: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow-panel);
+  overflow: hidden;
+}
+
+.admin-panel-header {
+  padding: 1.25rem 1rem 1.125rem;
+  border-bottom: 1px solid var(--border);
+}
+.admin-panel-body {
+  padding: 1.25rem 1rem 1.5rem;
+}
+@media (min-width: 640px) {
+  .admin-panel-header {
+    padding-inline: 1.5rem;
+  }
+  .admin-panel-body {
+    padding-inline: 1.5rem;
+  }
+}
+@media (min-width: 1024px) {
+  .admin-panel-header {
+    padding: 1.5rem 2rem 1.25rem;
+  }
+  .admin-panel-body {
+    padding: 1.5rem 2rem 2rem;
+  }
+}
+
+/* Flat section inside the panel: no extra surface/radius/shadow; hierarchy via a hairline. */
 .admin-section {
   padding-block: 1.5rem;
   border-top: 1px solid var(--border);
@@ -180,7 +198,7 @@ body {
   padding-bottom: 0;
 }
 
-/* Flat section head: title + hint left, actions right, hairline underneath. */
+/* Section head: title + hint left, actions right, hairline underneath. */
 .admin-section-head {
   display: flex;
   flex-wrap: wrap;
@@ -249,7 +267,6 @@ body {
   border: 1px solid var(--border);
   border-radius: 0.5rem;
 }
-
 /* Poster grid */
 .poster-grid {
   display: grid;

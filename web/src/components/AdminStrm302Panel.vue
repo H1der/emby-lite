@@ -4,11 +4,8 @@
     <section class="admin-section">
       <div class="admin-section-head">
         <div>
-          <h2 class="admin-section-title">STRM 302 解析管线</h2>
-          <p class="admin-section-desc">
-            对命中的 <code class="font-mono">.strm</code> 内网/中间服务地址隐藏上游地址并统一收口到
-            <code class="font-mono">/Videos/:id/stream</code>，由服务端透传客户端 UA 解析最终公网直链后返回 302。
-          </p>
+          <h2 class="admin-section-title">解析管线与全局设置</h2>
+          <p class="admin-section-desc">总开关、缓存、并发与全局客户端黑名单</p>
         </div>
         <div class="admin-section-actions">
           <n-button size="small" secondary :loading="clearingCache" @click="clearCache">

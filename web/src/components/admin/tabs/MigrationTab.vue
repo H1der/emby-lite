@@ -1,11 +1,5 @@
 <template>
   <div class="admin-section">
-    <div class="admin-section-head">
-      <div>
-        <h2 class="admin-section-title">从旧 Emby 完整迁移</h2>
-        <p class="admin-section-desc">媒体库 / 元数据 / 演职人员 / 用户 / 观看进度</p>
-      </div>
-    </div>
       <div class="text-xs text-ink-muted mb-3">
         纯 Go 只读读取原 Emby 配置目录，自动识别 <code>root/default</code>（媒体库）、<code>data/library.db</code>（影视元数据）与 <code>data/users.db</code>（用户与观看记录）。
       </div>

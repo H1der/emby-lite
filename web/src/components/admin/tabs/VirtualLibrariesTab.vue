@@ -1,16 +1,10 @@
 <template>
   <div class="admin-section">
-    <div class="admin-section-head">
-      <div>
-        <h2 class="admin-section-title">虚拟库 / 组合库</h2>
-        <p class="admin-section-desc">按类型、评分、年份与多库组合动态聚合展示，并同步呈现在 Emby 客户端</p>
-      </div>
-      <div class="admin-section-actions">
-        <n-button size="tiny" type="primary" @click="openCreateVLib">+ 新建虚拟库</n-button>
-      </div>
+    <div class="flex flex-wrap items-center justify-end gap-2 mb-3">
+      <n-button size="tiny" type="primary" @click="openCreateVLib">+ 新建虚拟库</n-button>
     </div>
     <div v-if="vlibs.length === 0" class="py-8 text-center text-sm text-ink-muted">
-      暂无虚拟库（可按类型、评分、年份、多库组合动态聚合展示，并同步呈现在 Emby 客户端）
+      暂无虚拟库
     </div>
     <div v-else class="admin-list">
       <div

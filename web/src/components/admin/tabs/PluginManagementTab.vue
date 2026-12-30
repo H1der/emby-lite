@@ -1,9 +1,6 @@
 <template>
   <div>
-    <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border)]">
-      <div class="text-xs text-ink-muted">
-        统一管理内置插件的启用状态与配置入口。禁用插件后，其对应的播放联动与管理操作会被后端拦截。
-      </div>
+    <div class="flex justify-end mb-3">
       <n-button size="small" secondary :loading="loading" @click="refreshFromButton">刷新</n-button>
     </div>
 

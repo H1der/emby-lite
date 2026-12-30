@@ -1,11 +1,5 @@
 <template>
   <div class="admin-section">
-    <div class="admin-section-head">
-      <div>
-        <h2 class="admin-section-title">全局基础配置</h2>
-        <p class="admin-section-desc">服务器显示名称、Emby 演员元数据目录与全局定时扫描计划</p>
-      </div>
-    </div>
     <n-form label-placement="top" class="max-w-2xl" @submit.prevent="saveSettings">
       <n-form-item label="服务器显示名称">
         <n-input v-model:value="settingsForm.server_name" />

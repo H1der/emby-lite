@@ -1,8 +1,9 @@
 <template>
   <div class="admin-canvas">
-    <!-- Flat contextual admin header: shares .admin-container with the body -->
-    <header class="admin-header">
-      <div class="admin-container flex flex-wrap items-end justify-between gap-4">
+    <!-- Single integrated panel: header + body share the same gutters -->
+    <div class="admin-panel">
+      <header class="admin-panel-header">
+        <div class="flex flex-wrap items-end justify-between gap-4">
         <div class="min-w-0">
           <nav aria-label="后台位置" class="flex items-center gap-1.5 text-xs text-ink-muted mb-1">
             <span>管理控制台</span>
@@ -39,8 +40,7 @@
       provideAdminData(), lazy-load tracking, and the SSE stream stay alive
       across sub-page switches and tear down cleanly when leaving /admin.
     -->
-    <div class="admin-body">
-      <div class="admin-container">
+    <div class="admin-panel-body">
         <router-view v-slot="{ Component }">
           <component :is="Component" ref="activePanelRef" />
         </router-view>

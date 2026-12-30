@@ -1,15 +1,9 @@
 <template>
   <div class="admin-section">
     <!-- Intro / Credits Markers -->
-    <div class="admin-section-head">
-      <div>
-        <h2 class="admin-section-title">片头 / 片尾跳过标记</h2>
-        <p class="admin-section-desc">Emby 客户端 + Web 播放器</p>
-      </div>
-      <div class="admin-section-actions">
-        <n-tag v-if="markerTotal > 0" size="tiny" :bordered="false">{{ markerTotal }} 条</n-tag>
-        <n-button size="tiny" type="primary" @click="openIntroModal">+ 新增标记</n-button>
-      </div>
+    <div class="flex flex-wrap items-center justify-end gap-2 mb-3">
+      <n-tag v-if="markerTotal > 0" size="tiny" :bordered="false">{{ markerTotal }} 条</n-tag>
+      <n-button size="tiny" type="primary" @click="openIntroModal">+ 新增标记</n-button>
     </div>
 
       <!-- Search & filters: find one show's rules instead of scrolling a raw ID list. -->

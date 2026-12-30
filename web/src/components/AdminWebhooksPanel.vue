@@ -36,8 +36,8 @@
     <section class="admin-section">
       <div class="admin-section-head">
         <div>
-          <h2 class="admin-section-title">通知与 Webhook</h2>
-          <p class="admin-section-desc">兼容 Emby 4.8+ / MoviePilot，按事件树与范围精准推送</p>
+          <h2 class="admin-section-title">Webhook 通知规则</h2>
+          <p class="admin-section-desc">按事件树与用户/媒体库/设备范围精准推送</p>
         </div>
         <div class="admin-section-actions">
           <n-button size="small" secondary @click="loadAll">刷新</n-button>

@@ -1,15 +1,9 @@
 <template>
   <div class="admin-section">
-    <div class="admin-section-head">
-      <div>
-        <h2 class="admin-section-title">Web 播放器弹幕</h2>
-        <p class="admin-section-desc">兼容弹弹play v2 / 自建 danmu_api</p>
-      </div>
-      <div class="admin-section-actions">
-        <n-button size="tiny" secondary :loading="danmakuTesting" @click="onTestDanmaku">测试连接</n-button>
-        <n-button size="tiny" secondary :loading="danmakuClearing" @click="onClearDanmakuCache">清空弹幕缓存</n-button>
-        <n-button size="tiny" type="primary" :loading="danmakuSaving" :disabled="!loaded" @click="saveDanmaku">保存弹幕配置</n-button>
-      </div>
+    <div class="flex flex-wrap items-center justify-end gap-2 mb-3">
+      <n-button size="tiny" secondary :loading="danmakuTesting" @click="onTestDanmaku">测试连接</n-button>
+      <n-button size="tiny" secondary :loading="danmakuClearing" @click="onClearDanmakuCache">清空弹幕缓存</n-button>
+      <n-button size="tiny" type="primary" :loading="danmakuSaving" :disabled="!loaded" @click="saveDanmaku">保存弹幕配置</n-button>
     </div>
       <div class="space-y-4">
         <div v-if="!embedded" class="admin-row flex-wrap">

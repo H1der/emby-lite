@@ -1,11 +1,5 @@
 <template>
   <div class="admin-section">
-    <div class="admin-section-head">
-      <div>
-        <h2 class="admin-section-title">API Key 管理</h2>
-        <p class="admin-section-desc">供外部脚本与第三方工具调用标准接口的 API Key 生命周期管理</p>
-      </div>
-    </div>
     <div class="flex flex-wrap gap-2 mb-3 max-w-xl">
       <n-input
         v-model:value="newKeyName"

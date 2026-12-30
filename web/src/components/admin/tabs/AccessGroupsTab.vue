@@ -1,13 +1,7 @@
 <template>
   <div class="admin-section">
-    <div class="admin-section-head">
-      <div>
-        <h2 class="admin-section-title">权限组模板</h2>
-        <p class="admin-section-desc">播放/下载许可、隐藏库权限、设备上限与并发流模板</p>
-      </div>
-      <div class="admin-section-actions">
-        <n-button size="tiny" type="primary" @click="openCreateGroup">+ 新建权限组</n-button>
-      </div>
+    <div class="flex flex-wrap items-center justify-end gap-2 mb-3">
+      <n-button size="tiny" type="primary" @click="openCreateGroup">+ 新建权限组</n-button>
     </div>
     <div v-if="groups.length === 0" class="py-8 text-center text-sm text-ink-muted">
       暂无权限组模板

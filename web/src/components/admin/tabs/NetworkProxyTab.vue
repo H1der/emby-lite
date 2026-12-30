@@ -1,14 +1,8 @@
 <template>
   <div class="admin-section">
-    <div class="admin-section-head">
-      <div>
-        <h2 class="admin-section-title">全局按域名分流代理 &amp; UDP 7359 局域网发现</h2>
-        <p class="admin-section-desc">作用于 TMDB/豆瓣/IntroDB/Webhook 的出站代理与局域网发现地址</p>
-      </div>
-      <div class="admin-section-actions">
-        <n-button size="tiny" secondary :loading="proxyTesting" @click="runProxyTest">测试代理连通性</n-button>
-        <n-button size="tiny" type="primary" :loading="proxySaving" @click="saveProxyCfg">保存</n-button>
-      </div>
+    <div class="flex flex-wrap items-center justify-end gap-2 mb-3">
+      <n-button size="tiny" secondary :loading="proxyTesting" @click="runProxyTest">测试代理连通性</n-button>
+      <n-button size="tiny" type="primary" :loading="proxySaving" @click="saveProxyCfg">保存</n-button>
     </div>
       <n-form label-placement="top" size="small">
         <div class="flex items-center justify-between mb-2">

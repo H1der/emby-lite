@@ -1,13 +1,10 @@
 <template>
   <div class="admin-section">
-    <div class="admin-section-head">
-      <div>
-        <h2 class="admin-section-title">数据库备份与跨库可移植恢复</h2>
-        <p class="admin-section-desc">
-          可移植 ZIP 归档支持 <strong>SQLite ↔ PostgreSQL</strong> 跨库迁移恢复。目录：<code>{{ backupDir }}</code>
-        </p>
-      </div>
-      <div class="admin-section-actions">
+    <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+      <p class="text-xs text-ink-muted">
+        可移植 ZIP 归档支持 <strong>SQLite ↔ PostgreSQL</strong> 跨库迁移恢复。目录：<code>{{ backupDir }}</code>
+      </p>
+      <div class="flex flex-wrap items-center gap-1.5">
         <n-button size="tiny" type="primary" @click="createBackup('portable-zip')">+ 可移植 ZIP 备份</n-button>
         <n-button v-if="backupDialect === 'sqlite'" size="tiny" secondary @click="createBackup('sqlite-db')">
           + SQLite 快照

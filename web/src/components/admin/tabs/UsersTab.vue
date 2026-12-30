@@ -1,13 +1,7 @@
 <template>
   <div class="admin-section">
-    <div class="admin-section-head">
-      <div>
-        <h2 class="admin-section-title">用户账号</h2>
-        <p class="admin-section-desc">管理账号、可见库权限、下载许可与主屏幕展示</p>
-      </div>
-      <div class="admin-section-actions">
-        <n-button type="primary" size="small" @click="openCreateUser">+ 新建用户</n-button>
-      </div>
+    <div class="flex flex-wrap items-center justify-end gap-2 mb-3">
+      <n-button type="primary" size="small" @click="openCreateUser">+ 新建用户</n-button>
     </div>
     <div class="admin-list">
       <div v-for="u in users" :key="u.id" class="admin-row flex-wrap">
