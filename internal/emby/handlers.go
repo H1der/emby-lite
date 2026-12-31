@@ -773,7 +773,11 @@ func (h *Handler) GetItems(c *gin.Context) {
 
 	// Clients like Yamby / Infuse may request top-level libraries via /Items?IncludeItemTypes=CollectionFolder,UserView
 	// or non-recursive /Users/{id}/Items (ParentId="" or "root") without media filters.
-	wantsViews := containsCI(includeTypes, "CollectionFolder") || containsCI(includeTypes, "UserView")
+	// Only trigger when browsing at the root level: a non-root ParentId (library or folder)
+	// that happens to include CollectionFolder/UserView in IncludeItemTypes must stay scoped
+	// to that parent so expandEmbyItemTypes can resolve subfolders.
+	atRootParent := parentID == "" || parentID == "root"
+	wantsViews := atRootParent && (containsCI(includeTypes, "CollectionFolder") || containsCI(includeTypes, "UserView"))
 	if !wantsViews && !recursive && (parentID == "root") && len(includeTypes) == 0 && searchTerm == "" && idsParam == "" && len(filters) == 0 && len(genres) == 0 && len(genreIDs) == 0 && len(tags) == 0 && len(tagIDs) == 0 && len(studios) == 0 && len(studioIDs) == 0 && len(years) == 0 && len(personIDs) == 0 && personName == "" && isFavorite == "" && isPlayed == "" {
 		wantsViews = true
 	}
@@ -906,6 +910,10 @@ func (h *Handler) GetItems(c *gin.Context) {
 	// folders and ignores the requested item types, so the decision has to survive
 	// down to the shared filter chain below.
 	ignoreTypeFilters := false
+	// directFolderBrowse marks non-recursive browsing of a library or Folder container
+	// so nested subfolders stay visible and sorted ahead of media (matching the web UI)
+	// even when a client omits Folder from IncludeItemTypes or IsFolder from SortBy.
+	directFolderBrowse := false
 	if strings.HasPrefix(parentID, "vlib-") {
 		var vl model.VirtualLibrary
 		if err := h.db.Gorm.Where("id = ? AND enabled = ?", parentID, true).First(&vl).Error; err != nil {
@@ -965,18 +973,25 @@ func (h *Handler) GetItems(c *gin.Context) {
 				}
 				q = q.Where("items.library_id = ? AND items.id IN ?", parentID, rootIDs)
 				ignoreTypeFilters = true
+				directFolderBrowse = true
 			} else if len(roots) == 1 {
+				directFolderBrowse = true
 				if roots[0].DirPath != "" {
-					q = q.Where("items.library_id = ? AND (items.parent_id = ? OR items.parent_id = ? OR (items.dir_path = ? AND items.type IN ?))",
-						parentID, roots[0].ID, parentID, roots[0].DirPath, []string{"Movie", "Episode"})
+					childPref := escapeSQLLike(dirChildPrefix(roots[0].DirPath))
+					q = q.Where(
+						"items.library_id = ? AND items.id <> ? AND (items.parent_id = ? OR items.parent_id = ? OR (items.dir_path = ? AND items.type IN ?) OR (items.type = 'Folder' AND items.dir_path LIKE ? ESCAPE '\\' AND items.dir_path NOT LIKE ? ESCAPE '\\' AND items.dir_path NOT LIKE ? ESCAPE '\\'))",
+						parentID, roots[0].ID, roots[0].ID, parentID, roots[0].DirPath, []string{"Movie", "Episode"},
+						childPref+"%", childPref+"%/%", childPref+"%\\\\%",
+					)
 				} else {
-					q = q.Where("items.library_id = ? AND (items.parent_id = ? OR items.parent_id = ?)",
-						parentID, roots[0].ID, parentID)
+					q = q.Where("items.library_id = ? AND items.id <> ? AND (items.parent_id = ? OR items.parent_id = ?)",
+						parentID, roots[0].ID, roots[0].ID, parentID)
 				}
 			} else {
 				// Direct children of the library: folders (Emby Folder items), movies,
 				// series and box sets all hang off the library id. Legacy rows written
 				// before parent ids were tracked keep parent_id = '' and are matched too.
+				directFolderBrowse = true
 				q = q.Where("items.library_id = ? AND (items.parent_id = ? OR items.parent_id = '')",
 					parentID, parentID)
 			}
@@ -1010,19 +1025,24 @@ func (h *Handler) GetItems(c *gin.Context) {
 				// which is expressed through the directory prefix we keep on every item.
 				if recursive || searchTerm != "" {
 					if pItem.DirPath != "" {
-						q = q.Where("items.library_id = ? AND (items.parent_id = ? OR items.dir_path = ? OR items.dir_path LIKE ? ESCAPE '\\')",
-							pItem.LibraryID, parentID, pItem.DirPath, escapeSQLLike(dirChildPrefix(pItem.DirPath))+"%")
+						q = q.Where("items.library_id = ? AND items.id <> ? AND (items.parent_id = ? OR items.dir_path = ? OR items.dir_path LIKE ? ESCAPE '\\')",
+							pItem.LibraryID, parentID, parentID, pItem.DirPath, escapeSQLLike(dirChildPrefix(pItem.DirPath))+"%")
 					} else {
 						q = q.Where("items.library_id = ? AND items.parent_id = ?", pItem.LibraryID, parentID)
 					}
 				} else {
-					// Direct children only: nested Folder items, plus the media files whose
-					// directory is this folder (an item can live in more than one place, so
-					// its parent id alone is not enough). Containers already have a home in
-					// the hierarchy and would otherwise be listed twice.
+					// Direct children only: nested Folder items (matched by parent_id or
+					// direct child dir_path), plus the media files whose directory is this
+					// folder (an item can live in more than one place, so its parent id
+					// alone is not enough).
+					directFolderBrowse = true
 					if pItem.DirPath != "" {
-						q = q.Where("items.library_id = ? AND (items.parent_id = ? OR (items.dir_path = ? AND items.type IN ?))",
-							pItem.LibraryID, parentID, pItem.DirPath, []string{"Movie", "Episode"})
+						childPref := escapeSQLLike(dirChildPrefix(pItem.DirPath))
+						q = q.Where(
+							"items.library_id = ? AND items.id <> ? AND (items.parent_id = ? OR (items.dir_path = ? AND items.type IN ?) OR (items.type = 'Folder' AND items.dir_path LIKE ? ESCAPE '\\' AND items.dir_path NOT LIKE ? ESCAPE '\\' AND items.dir_path NOT LIKE ? ESCAPE '\\'))",
+							pItem.LibraryID, parentID, parentID, pItem.DirPath, []string{"Movie", "Episode"},
+							childPref+"%", childPref+"%/%", childPref+"%\\\\%",
+						)
 					} else {
 						q = q.Where("items.library_id = ? AND items.parent_id = ?", pItem.LibraryID, parentID)
 					}
@@ -1041,8 +1061,17 @@ func (h *Handler) GetItems(c *gin.Context) {
 		q = q.Where("items.type IN ?", []string{"Movie", "Series"})
 	}
 
+	wantFolder := !ignoreTypeFilters && (strings.EqualFold(isFolderParam, "true") || containsCI(filters, "IsFolder"))
+	wantNotFolder := !ignoreTypeFilters && (strings.EqualFold(isFolderParam, "false") || containsCI(filters, "IsNotFolder"))
+	preserveFoldersInBrowse := directFolderBrowse && !ignoreTypeFilters &&
+		idsParam == "" && len(listItemIDs) == 0 &&
+		!wantNotFolder && !containsCI(excludeTypes, "Folder")
+
 	if len(includeTypes) > 0 && !ignoreTypeFilters {
 		expandedTypes := expandEmbyItemTypes(includeTypes)
+		if preserveFoldersInBrowse && !containsCI(expandedTypes, "Folder") {
+			expandedTypes = append(expandedTypes, "Folder")
+		}
 		if len(expandedTypes) == 1 {
 			q = q.Where("items.type = ?", expandedTypes[0])
 		} else {
@@ -1057,10 +1086,12 @@ func (h *Handler) GetItems(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": startIndex, "HasMore": false})
 			return
 		}
-		q = q.Where("items.type IN ?", []string{"Movie", "Episode"})
+		if preserveFoldersInBrowse {
+			q = q.Where("items.type IN ?", []string{"Folder", "Movie", "Episode"})
+		} else {
+			q = q.Where("items.type IN ?", []string{"Movie", "Episode"})
+		}
 	}
-	wantFolder := !ignoreTypeFilters && (strings.EqualFold(isFolderParam, "true") || containsCI(filters, "IsFolder"))
-	wantNotFolder := !ignoreTypeFilters && (strings.EqualFold(isFolderParam, "false") || containsCI(filters, "IsNotFolder"))
 	if wantFolder && !wantNotFolder {
 		q = q.Where("items.type IN ?", []string{"Series", "Season", "BoxSet", "Folder"})
 	} else if wantNotFolder && !wantFolder {
@@ -1224,12 +1255,25 @@ func (h *Handler) GetItems(c *gin.Context) {
 	}
 
 	sortByParam := sortByRaw
+	sortOrderParam := sortOrderRaw
 	if sortByParam == "" && defaultVirtualSort != "" {
 		sortByParam = defaultVirtualSort
 	}
 	sortFields := splitCSV(sortByParam)
 	mask := parseDTOFields(fieldsRaw)
 	isRandomSort := containsCI(sortFields, "Random")
+	if preserveFoldersInBrowse && searchTerm == "" && !wantResumable && !isRandomSort {
+		if len(sortFields) == 0 {
+			sortByParam = "IsFolder,SortName"
+			sortFields = splitCSV(sortByParam)
+		} else if !hasAnyCI(sortFields, "IsFolder") {
+			sortByParam = "IsFolder," + sortByParam
+			if len(splitCSV(sortOrderParam)) > 1 {
+				sortOrderParam = "Ascending," + sortOrderParam
+			}
+			sortFields = splitCSV(sortByParam)
+		}
+	}
 	hasCursor := strings.TrimSpace(queryCI(c, "Cursor")) != ""
 	enableTotalCount := !strings.EqualFold(queryCI(c, "EnableTotalRecordCount"), "false")
 
@@ -1275,7 +1319,7 @@ func (h *Handler) GetItems(c *gin.Context) {
 				lowerTerm, lowerTerm, prefixTerm, prefixTerm, lowerTerm, prefixTerm,
 			))
 		} else {
-			orderClause := buildOrderClauseWithOpts(sortByParam, sortOrderRaw, orderBuildOpts{
+			orderClause := buildOrderClauseWithOpts(sortByParam, sortOrderParam, orderBuildOpts{
 				Dialect:              h.db.Dialect,
 				HasUserDataJoin:      useUserDataSort,
 				HasLatestEpisodeJoin: useLatestEpisodeSort,
@@ -1347,7 +1391,7 @@ func (h *Handler) GetItems(c *gin.Context) {
 		}
 		cacheKey := ""
 		if snapKeyErr == nil {
-			cacheKey = dtoCacheVersion + ":items:" + snap.LibraryRev + ":" + snap.UserRev + ":" + cacheUID + ":" + visibleIDsHash(visibleIDs) + ":" + snap.PolicyFP + ":" + snap.RuleVer + ":" + hex.EncodeToString(sum[:12])
+			cacheKey = dtoCacheVersion + ":items2:" + snap.LibraryRev + ":" + snap.UserRev + ":" + cacheUID + ":" + visibleIDsHash(visibleIDs) + ":" + snap.PolicyFP + ":" + snap.RuleVer + ":" + hex.EncodeToString(sum[:12])
 		}
 		hook := func(raw []byte) {
 			var meta struct {
@@ -4845,7 +4889,14 @@ func buildOrderClauseWithOpts(sortBy, sortOrder string, opts orderBuildOpts) str
 			// directory entries rank ahead of the other containers (Series/Season
 			// also report is_folder=true) so a client asking for
 			// IncludeItemTypes=Movie,Series,Video,Folder sees the folders first.
-			clauses = append(clauses, "CASE WHEN items.type = 'Folder' THEN 0 WHEN items.is_folder THEN 1 ELSE 2 END "+dir)
+			// When a client passes a single SortOrder (e.g. SortBy=IsFolder,DateCreated
+			// &SortOrder=Descending), that direction applies to the secondary sort
+			// while folders stay pinned at the top just like the web client.
+			folderDir := dir
+			if len(fields) > 1 && len(orders) <= 1 {
+				folderDir = "ASC"
+			}
+			clauses = append(clauses, "CASE WHEN items.type = 'Folder' THEN 0 WHEN items.is_folder THEN 1 ELSE 2 END "+folderDir)
 		case "sortname", "name", "default", "seriessortname":
 			clauses = append(clauses, sortExpr+" "+dir)
 		case "productionyear":
