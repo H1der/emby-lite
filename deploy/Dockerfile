@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 # emby-lite 多阶段构建：Node 构建 Vue 3 前端 → Go 静态二进制（CGO_ENABLED=0）→ Alpine 极简运行层
 
-# ---- Stage 1: Build Vue 3 frontend ----
-FROM node:22-alpine AS web-builder
+# ---- Stage 1: Build Vue 3 frontend (runs natively on BUILDPLATFORM) ----
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /src/web
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 RUN npm config set registry "${NPM_REGISTRY}" && npm install -g pnpm
@@ -11,9 +11,11 @@ RUN pnpm config set registry "${NPM_REGISTRY}" && (pnpm install --frozen-lockfil
 COPY web/ ./
 RUN pnpm run build
 
-# ---- Stage 2: Build static CGO_ENABLED=0 Go binary ----
-FROM golang:1.27-alpine AS go-builder
+# ---- Stage 2: Build static CGO_ENABLED=0 Go binary (cross-compiled natively on BUILDPLATFORM) ----
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-builder
 WORKDIR /src
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 ARG GOPROXY=https://goproxy.cn,direct
 ENV GOPROXY=${GOPROXY}
 COPY go.mod go.sum ./
@@ -22,7 +24,7 @@ COPY cmd ./cmd
 COPY internal ./internal
 COPY web/embed.go ./web/embed.go
 COPY --from=web-builder /src/web/dist ./web/dist
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/emby-lite ./cmd/emby-lite
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/emby-lite ./cmd/emby-lite
 
 # ---- Stage 3: Minimal runtime image (Alpine + ffmpeg/ffprobe for embedded/frame cover extraction & probe fallback) ----
 FROM alpine:3.21
