@@ -1113,6 +1113,49 @@ func (h *Handler) itemsToDTOsWithMaskErr(r *http.Request, p *auth.Principal, ite
 				}
 			}
 
+			// Count direct child Folders whose parent_id wasn't linked to this folder
+			// (matching GetItems' direct-child dir_path fallback) so ChildCount stays
+			// consistent with the folder's listing.
+			folderByNormDir := make(map[libDirKey]string, len(folderMetas))
+			for _, fm := range folderMetas {
+				if nk := normDirKey(fm.DirPath); nk != "" {
+					folderByNormDir[libDirKey{libID: fm.LibraryID, dir: nk}] = fm.ID
+				}
+			}
+			type subFolderRow struct {
+				ID        string
+				LibraryID string
+				ParentID  string
+				DirPath   string
+			}
+			var subFolders []subFolderRow
+			subQ := rdb.Table("items").
+				Select("id, library_id, parent_id, dir_path").
+				Where("soft_deleted_at IS NULL AND type = ? AND dir_path <> ''", "Folder")
+			if len(libIDs) > 0 {
+				subQ = subQ.Where("library_id IN ?", libIDs)
+			}
+			fail(subQ.WithContext(dtoCtx(r)).Scan(&subFolders).Error)
+			for _, sf := range subFolders {
+				nk := normDirKey(sf.DirPath)
+				if nk == "" || nk == "/" {
+					continue
+				}
+				idx := strings.LastIndexByte(nk, '/')
+				if idx < 0 {
+					continue
+				}
+				parentKey := nk[:idx]
+				if idx == 0 {
+					parentKey = "/"
+				} else if idx == 2 && len(nk) >= 3 && nk[1] == ':' {
+					parentKey = nk[:3]
+				}
+				if parentFolderID, ok := folderByNormDir[libDirKey{libID: sf.LibraryID, dir: parentKey}]; ok && parentFolderID != sf.ID && sf.ParentID != parentFolderID {
+					folderChildCounts[parentFolderID]++
+				}
+			}
+
 			// RecursiveItemCount is Emby's recursive non-container count: everything below
 			// the folder that is not itself a container (Folder/Series/Season/BoxSet).
 			// One query fetches the candidate directories, then each folder counts the
@@ -1349,6 +1392,10 @@ func (h *Handler) itemsToDTOsWithMaskErr(r *http.Request, p *auth.Principal, ite
 		if modifiedAt.IsZero() {
 			modifiedAt = item.AddedAt
 		}
+		parentID := item.ParentID
+		if item.Type == "Folder" && parentID == "" && item.LibraryID != "" {
+			parentID = item.LibraryID
+		}
 		m := map[string]any{
 			"Name":                    item.Name,
 			"OriginalTitle":           item.OriginalName,
@@ -1356,7 +1403,7 @@ func (h *Handler) itemsToDTOsWithMaskErr(r *http.Request, p *auth.Principal, ite
 			"ServerId":                serverID,
 			"Id":                      item.ID,
 			"Etag":                    itemEtag(item),
-			"ParentId":                item.ParentID,
+			"ParentId":                parentID,
 			"Type":                    item.Type,
 			"IsFolder":                isFolder,
 			"DateCreated":             formatEmbyTime(item.AddedAt),
