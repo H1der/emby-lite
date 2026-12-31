@@ -14,8 +14,9 @@ RUN pnpm run build
 # ---- Stage 2: Build static CGO_ENABLED=0 Go binary (cross-compiled natively on BUILDPLATFORM) ----
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-builder
 WORKDIR /src
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+# Leave TARGETOS/TARGETARCH without default values so BuildKit injects the per-platform target values.
+ARG TARGETOS
+ARG TARGETARCH
 ARG GOPROXY=https://goproxy.cn,direct
 ENV GOPROXY=${GOPROXY}
 COPY go.mod go.sum ./
@@ -24,7 +25,9 @@ COPY cmd ./cmd
 COPY internal ./internal
 COPY web/embed.go ./web/embed.go
 COPY --from=web-builder /src/web/dist ./web/dist
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/emby-lite ./cmd/emby-lite
+RUN GOOS_VAL="${TARGETOS:-linux}" && GOARCH_VAL="${TARGETARCH:-amd64}" \
+    && echo "Building emby-lite for ${GOOS_VAL}/${GOARCH_VAL}" \
+    && CGO_ENABLED=0 GOOS="${GOOS_VAL}" GOARCH="${GOARCH_VAL}" go build -trimpath -ldflags="-s -w" -o /out/emby-lite ./cmd/emby-lite
 
 # ---- Stage 3: Minimal runtime image (Alpine + ffmpeg/ffprobe for embedded/frame cover extraction & probe fallback) ----
 FROM alpine:3.21

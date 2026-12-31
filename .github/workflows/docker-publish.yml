@@ -11,7 +11,19 @@ on:
   workflow_dispatch:
     inputs:
       extra_tag:
-        description: '可选附加镜像标签（留空则自动按 web/package.json 版本号 + latest 发布）'
+        description: '可选附加镜像标签（留空则按版本号 + latest 发布）'
+        required: false
+        default: ''
+      tags_override:
+        description: '可选隔离测试标签列表（逗号分隔，设置后仅更新这些标签，不触碰 latest/版本号）'
+        required: false
+        default: ''
+      retry_amd64_digest:
+        description: '可选重试模式：已构建的 linux/amd64 候选摘要 (sha256:...)'
+        required: false
+        default: ''
+      retry_arm64_digest:
+        description: '可选重试模式：已构建的 linux/arm64 候选摘要 (sha256:...)'
         required: false
         default: ''
 
@@ -39,28 +51,34 @@ jobs:
             exit 1
           fi
 
-      - name: Resolve image tags
+      - name: Run Docker release gate self-tests
+        run: python3 deploy/test_docker_release.py
+
+      - name: Resolve image & version metadata
         id: meta
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          EXTRA_TAG: ${{ inputs.extra_tag }}
+          RETRY_AMD64: ${{ inputs.retry_amd64_digest }}
+          RETRY_ARM64: ${{ inputs.retry_arm64_digest }}
         run: |
-          VERSION=$(node -p "require('./web/package.json').version" | tr -d '[:space:]')
-          IMAGE="${DOCKERHUB_USERNAME}/emby-lite"
+          VERSION=$(python3 deploy/docker-release.py check-version --repo-root .)
+          IMAGE="docker.io/${DOCKERHUB_USERNAME}/emby-lite"
+          RETRY_MODE="false"
+          if [ -n "$RETRY_AMD64" ] || [ -n "$RETRY_ARM64" ]; then
+            if [ -z "$RETRY_AMD64" ] || [ -z "$RETRY_ARM64" ]; then
+              echo "::error::Retry mode requires BOTH retry_amd64_digest and retry_arm64_digest."
+              exit 1
+            fi
+            RETRY_MODE="true"
+          fi
           {
-            echo "tags<<EOF"
-            echo "${IMAGE}:latest"
-            if [ -n "$VERSION" ]; then
-              echo "${IMAGE}:${VERSION}"
-            fi
-            if [ -n "$EXTRA_TAG" ]; then
-              echo "${IMAGE}:${EXTRA_TAG}"
-            fi
-            echo "EOF"
+            echo "version=${VERSION}"
+            echo "image=${IMAGE}"
+            echo "retry_mode=${RETRY_MODE}"
           } >> "$GITHUB_OUTPUT"
-          echo "Resolved image=${IMAGE}, version=${VERSION}"
+          echo "Resolved image=${IMAGE}, version=${VERSION}, retry_mode=${RETRY_MODE}"
 
-      - name: Set up QEMU (arm64 runtime stage)
+      - name: Set up QEMU (arm64 build & verification)
         uses: docker/setup-qemu-action@v4
         with:
           platforms: arm64
@@ -74,16 +92,114 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push multi-arch image (linux/amd64, linux/arm64)
+      - name: Build linux/amd64 candidate (by digest, no formal tags)
+        id: build_amd64
+        if: steps.meta.outputs.retry_mode != 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             NPM_REGISTRY=https://registry.npmjs.org
             GOPROXY=https://proxy.golang.org,direct
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=amd64
+          cache-to: type=gha,mode=max,scope=amd64
+
+      - name: Build linux/arm64 candidate (by digest, no formal tags)
+        id: build_arm64
+        if: steps.meta.outputs.retry_mode != 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/arm64
+          provenance: false
+          sbom: false
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            NPM_REGISTRY=https://registry.npmjs.org
+            GOPROXY=https://proxy.golang.org,direct
+          cache-from: |
+            type=gha,scope=arm64
+            type=gha,scope=amd64
+          cache-to: type=gha,mode=max,scope=arm64
+
+      - name: Resolve candidate digests
+        id: digests
+        env:
+          RETRY_MODE: ${{ steps.meta.outputs.retry_mode }}
+          BUILD_AMD64: ${{ steps.build_amd64.outputs.digest }}
+          BUILD_ARM64: ${{ steps.build_arm64.outputs.digest }}
+          RETRY_AMD64: ${{ inputs.retry_amd64_digest }}
+          RETRY_ARM64: ${{ inputs.retry_arm64_digest }}
+        run: |
+          if [ "$RETRY_MODE" = "true" ]; then
+            AMD64_DIGEST="$RETRY_AMD64"
+            ARM64_DIGEST="$RETRY_ARM64"
+          else
+            AMD64_DIGEST="$BUILD_AMD64"
+            ARM64_DIGEST="$BUILD_ARM64"
+          fi
+          if [ -z "$AMD64_DIGEST" ] || [ -z "$ARM64_DIGEST" ]; then
+            echo "::error::Missing candidate digest(s): amd64=${AMD64_DIGEST}, arm64=${ARM64_DIGEST}"
+            exit 1
+          fi
+          {
+            echo "amd64=${AMD64_DIGEST}"
+            echo "arm64=${ARM64_DIGEST}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Candidate digests: linux/amd64=${AMD64_DIGEST}, linux/arm64=${ARM64_DIGEST}"
+
+      - name: Verify linux/amd64 candidate (native runtime smoke test)
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIGEST: ${{ steps.digests.outputs.amd64 }}
+        run: |
+          python3 deploy/docker-release.py verify-candidate \
+            --image "$IMAGE" \
+            --digest "$DIGEST" \
+            --platform linux/amd64 \
+            --expected-version "$VERSION" \
+            --timeout 60
+
+      - name: Verify linux/arm64 candidate (QEMU runtime smoke test)
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIGEST: ${{ steps.digests.outputs.arm64 }}
+        run: |
+          python3 deploy/docker-release.py verify-candidate \
+            --image "$IMAGE" \
+            --digest "$DIGEST" \
+            --platform linux/arm64 \
+            --expected-version "$VERSION" \
+            --timeout 90
+
+      - name: Publish verified multi-arch manifest list & audit remote tags
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          AMD64_DIGEST: ${{ steps.digests.outputs.amd64 }}
+          ARM64_DIGEST: ${{ steps.digests.outputs.arm64 }}
+          EXTRA_TAG: ${{ inputs.extra_tag }}
+          TAGS_OVERRIDE: ${{ inputs.tags_override }}
+        run: |
+          ARGS=(
+            publish-manifest
+            --image "$IMAGE"
+            --version "$VERSION"
+            --amd64-digest "$AMD64_DIGEST"
+            --arm64-digest "$ARM64_DIGEST"
+          )
+          if [ -n "$EXTRA_TAG" ]; then
+            ARGS+=(--extra-tag "$EXTRA_TAG")
+          fi
+          if [ -n "$TAGS_OVERRIDE" ]; then
+            ARGS+=(--tags "$TAGS_OVERRIDE")
+          fi
+          python3 deploy/docker-release.py "${ARGS[@]}"
