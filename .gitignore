@@ -20,3 +20,5 @@ web/dist/*
 # would break the type check in a fresh clone and inside deploy/Dockerfile.
 # Verification screenshots produced by web/scripts/shoot.mjs
 web/shots/
+__pycache__/
+*.pyc
