@@ -31,6 +31,7 @@ import (
 	"emby-lite/internal/netproxy"
 	"emby-lite/internal/playback"
 	"emby-lite/internal/plugin"
+	"emby-lite/internal/progress"
 	"emby-lite/internal/scanner"
 	"emby-lite/internal/scheduler"
 	"emby-lite/internal/scraper"
@@ -145,7 +146,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.55",
+		"version":     "0.3.56",
 	})
 }
 
@@ -663,6 +664,10 @@ func (a *AdminHandler) DeleteLibrary(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	if err := progress.ResetAll(a.db); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 	a.db.BumpLibraryRevision()
 	if a.monitor != nil && hadMonitor {
 		a.monitor.ReloadAsync()
@@ -1097,7 +1102,7 @@ func (a *AdminHandler) UpdateUser(c *gin.Context) {
 	if body.CanDownload != nil {
 		user.CanDownload = body.CanDownload
 	}
-	if err := a.db.Gorm.Save(&user).Error; err != nil {
+	if err := a.db.Gorm.Omit("data_revision").Save(&user).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -1133,6 +1138,10 @@ func (a *AdminHandler) DeleteUser(c *gin.Context) {
 	}
 	if user.IsPrimaryAdmin {
 		c.JSON(http.StatusForbidden, gin.H{"error": "cannot delete primary administrator"})
+		return
+	}
+	if err := progress.DeleteUserState(a.db, id); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	_ = a.db.Gorm.Where("user_id = ?", id).Delete(&model.Token{}).Error

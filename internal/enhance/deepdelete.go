@@ -14,6 +14,7 @@ import (
 
 	"emby-lite/internal/featuregate"
 	"emby-lite/internal/model"
+	"emby-lite/internal/progress"
 )
 
 var ErrDeepDeleteDisabled = errors.New("deep delete is disabled in enhancement config")
@@ -200,6 +201,9 @@ func (s *Service) DeepDeleteItem(ctx context.Context, itemID string, deep bool) 
 		return report, err
 	}
 	report.SoftDeletedItems = len(itemIDs)
+	if err := progress.InvalidateForItemIDs(s.db, itemIDs...); err != nil {
+		return report, err
+	}
 	s.db.BumpLibraryRevision()
 	return report, nil
 }

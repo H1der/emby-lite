@@ -42,7 +42,15 @@ func newUserDataBatch(db *gorm.DB) *userDataBatch {
 	return &userDataBatch{db: db, rows: make([]model.UserData, 0, batchSize)}
 }
 
-func (b *userDataBatch) add(row model.UserData) { b.rows = append(b.rows, row) }
+func (b *userDataBatch) add(row model.UserData) {
+	act := row.UpdatedAt
+	if row.LastPlayedAt != nil && !row.LastPlayedAt.IsZero() {
+		act = *row.LastPlayedAt
+	}
+	a := act
+	row.LastActivityAt = &a
+	b.rows = append(b.rows, row)
+}
 
 func (b *userDataBatch) length() int { return len(b.rows) }
 

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path"
 	"path/filepath"
@@ -16,13 +17,15 @@ import (
 	"emby-lite/internal/enhance"
 	"emby-lite/internal/model"
 	"emby-lite/internal/playback"
+
+	"gorm.io/gorm"
 )
 
 const ProtocolVersion = "4.10.2.0"
 
 const (
-	embyLocalAuthProviderID     = "Emby.Server.Implementations.LocalAuthenticationProvider"
-	embyLocalPasswordResetID    = "Emby.Server.Implementations.LocalPasswordResetProvider"
+	embyLocalAuthProviderID  = "Emby.Server.Implementations.LocalAuthenticationProvider"
+	embyLocalPasswordResetID = "Emby.Server.Implementations.LocalPasswordResetProvider"
 )
 
 // stableNumericID produces a deterministic positive 52-bit int64 ID for Emby NameLongIdPair
@@ -45,7 +48,11 @@ func (h *Handler) serverName() string {
 	return h.db.GetSetting("server_name", h.cfg.Server.ServerName)
 }
 
-func (h *Handler) userDTO(u *model.User, policy auth.EffectivePolicy) map[string]any {
+func (h *Handler) userDTO(ctx context.Context, u *model.User, policy auth.EffectivePolicy) (map[string]any, error) {
+	configMap, err := h.effectiveUserConfigMap(ctx, u.ID)
+	if err != nil {
+		return nil, err
+	}
 	m := map[string]any{
 		"Name":                      u.Username,
 		"ServerId":                  h.serverID(),
@@ -55,7 +62,7 @@ func (h *Handler) userDTO(u *model.User, policy auth.EffectivePolicy) map[string
 		"HasConfiguredPassword":     true,
 		"HasConfiguredEasyPassword": false,
 		"EnableAutoLogin":           false,
-		"Configuration": h.effectiveUserConfigMap(u.ID),
+		"Configuration":             configMap,
 		"Policy": map[string]any{
 			"IsAdministrator":                  u.IsAdmin,
 			"IsHidden":                         false,
@@ -104,7 +111,7 @@ func (h *Handler) userDTO(u *model.User, policy auth.EffectivePolicy) map[string
 		m["LastLoginDate"] = ts
 		m["LastActivityDate"] = ts
 	}
-	return m
+	return m, nil
 }
 
 func (h *Handler) libraryViewDTO(lib *model.Library, p *auth.Principal) map[string]any {
@@ -128,13 +135,7 @@ func (h *Handler) libraryViewDTOWithFallback(lib *model.Library, p *auth.Princip
 	} else if fallbackTag != "" {
 		imageTags["Primary"] = h.signTag(p, lib.ID, "Primary", fallbackTag)
 	} else if allowQuery {
-		var firstImg model.ItemImage
-		err := h.db.Read().Table("item_images").
-			Joins("JOIN items ON items.id = item_images.item_id").
-			Where("items.library_id = ? AND items.soft_deleted_at IS NULL AND item_images.kind = ?", lib.ID, "Primary").
-			Order("items.added_at DESC").
-			First(&firstImg).Error
-		if err == nil {
+		if firstImg, err := h.firstPrimaryImageForLibrary(lib.ID); err == nil {
 			imageTags["Primary"] = h.signTag(p, lib.ID, "Primary", firstImg.Tag)
 		}
 	}
@@ -208,40 +209,177 @@ func primaryLibraryPath(lib *model.Library) string {
 	return ""
 }
 
-func (h *Handler) libraryViewsDTOs(libs []model.Library, p *auth.Principal) []map[string]any {
+func (h *Handler) libraryViewsDTOs(ctx context.Context, libs []model.Library, p *auth.Principal) ([]map[string]any, error) {
 	if len(libs) == 0 {
-		return []map[string]any{}
+		return []map[string]any{}, nil
 	}
-	var needFallback []string
+	var needIDs []string
 	for i := range libs {
 		if libs[i].CoverRevision == "" {
-			needFallback = append(needFallback, libs[i].ID)
+			needIDs = append(needIDs, libs[i].ID)
 		}
 	}
-	fallbackTags := make(map[string]string, len(needFallback))
-	if len(needFallback) > 0 {
-		type libTagRow struct {
-			LibraryID string
-			Tag       string
+	fallbackTags := make(map[string]string, len(needIDs))
+	if len(needIDs) > 0 {
+		imgs, err := h.firstPrimaryImagesForLibrariesCtx(ctx, needIDs)
+		if err != nil {
+			return nil, err
 		}
-		var rows []libTagRow
-		_ = h.db.Read().Table("item_images").
-			Select("items.library_id, item_images.tag").
-			Joins("JOIN items ON items.id = item_images.item_id").
-			Where("items.library_id IN ? AND items.soft_deleted_at IS NULL AND item_images.kind = ?", needFallback, "Primary").
-			Order("items.added_at DESC").
-			Scan(&rows).Error
-		for _, r := range rows {
-			if _, exists := fallbackTags[r.LibraryID]; !exists {
-				fallbackTags[r.LibraryID] = r.Tag
-			}
+		for libID, img := range imgs {
+			fallbackTags[libID] = img.Tag
 		}
 	}
 	out := make([]map[string]any, 0, len(libs))
 	for i := range libs {
 		out = append(out, h.libraryViewDTOWithFallback(&libs[i], p, fallbackTags[libs[i].ID], false))
 	}
-	return out
+	return out, nil
+}
+
+func (h *Handler) libCoverNegativeKey(libID string) string {
+	return libID + ":" + h.db.GetLibraryRevision()
+}
+
+func (h *Handler) libraryCoverKnownEmpty(libID string) bool {
+	key := libID + ":" + h.db.GetLibraryRevision()
+	h.libNoCoverMu.RLock()
+	exp, ok := h.libNoCover[key]
+	h.libNoCoverMu.RUnlock()
+	return ok && time.Now().Before(exp)
+}
+
+// markLibraryCoverEmpty pins the negative-cache entry to the library revision
+// observed before the query started. If the revision moved (e.g. a scan added a
+// cover) the stale empty result is discarded instead of hiding the new cover.
+func (h *Handler) markLibraryCoverEmpty(libID, observedRev string) {
+	if observedRev == "" || h.db.GetLibraryRevision() != observedRev {
+		return
+	}
+	key := libID + ":" + observedRev
+	h.libNoCoverMu.Lock()
+	if h.libNoCover == nil || len(h.libNoCover) > 512 {
+		h.libNoCover = make(map[string]time.Time, 64)
+	}
+	h.libNoCover[key] = time.Now().Add(5 * time.Minute)
+	h.libNoCoverMu.Unlock()
+}
+
+type libraryCoverCacheEntry struct {
+	img       model.ItemImage
+	expiresAt time.Time
+}
+
+func (h *Handler) libraryCoverCached(libID, rev string) (model.ItemImage, bool) {
+	key := libID + ":" + rev
+	h.libCoverMu.RLock()
+	entry, ok := h.libCover[key]
+	h.libCoverMu.RUnlock()
+	if !ok || time.Now().After(entry.expiresAt) {
+		return model.ItemImage{}, false
+	}
+	return entry.img, true
+}
+
+// storeLibraryCover pins a positive cover result to the library revision that
+// was observed before the query started; if the revision moved meanwhile the
+// result is returned but not cached so it cannot mask newer media.
+func (h *Handler) storeLibraryCover(libID, observedRev string, img model.ItemImage) {
+	if observedRev == "" || h.db.GetLibraryRevision() != observedRev {
+		return
+	}
+	key := libID + ":" + observedRev
+	h.libCoverMu.Lock()
+	if h.libCover == nil || len(h.libCover) > 512 {
+		h.libCover = make(map[string]libraryCoverCacheEntry, 64)
+	}
+	h.libCover[key] = libraryCoverCacheEntry{img: img, expiresAt: time.Now().Add(5 * time.Minute)}
+	h.libCoverMu.Unlock()
+}
+
+// firstPrimaryImageForLibrary returns the newest library item Primary image
+// using the (library_id, soft_deleted_at, added_at DESC, id) index with LIMIT 1
+// and per-library-revision positive/negative caches.
+func (h *Handler) firstPrimaryImageForLibrary(libID string) (model.ItemImage, error) {
+	return h.firstPrimaryImageForLibraryCtx(context.Background(), libID)
+}
+
+func (h *Handler) firstPrimaryImageForLibraryCtx(ctx context.Context, libID string) (model.ItemImage, error) {
+	var img model.ItemImage
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return img, err
+	}
+	if strings.TrimSpace(libID) == "" {
+		return img, gorm.ErrRecordNotFound
+	}
+	if h.libraryCoverKnownEmpty(libID) {
+		return img, gorm.ErrRecordNotFound
+	}
+	observedRev := h.db.GetLibraryRevision()
+	if cached, ok := h.libraryCoverCached(libID, observedRev); ok {
+		return cached, nil
+	}
+	var imgs []model.ItemImage
+	err := h.db.Read().WithContext(ctx).Table("items").
+		Select("item_images.*").
+		Joins("JOIN item_images ON item_images.item_id = items.id AND item_images.kind = ?", "Primary").
+		Where("items.library_id = ? AND items.soft_deleted_at IS NULL", libID).
+		Order("items.added_at DESC, items.id ASC, item_images.index_num ASC, item_images.id ASC").
+		Limit(1).Find(&imgs).Error
+	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return img, cerr
+		}
+		return img, err
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return img, cerr
+	}
+	if len(imgs) == 0 {
+		h.markLibraryCoverEmpty(libID, observedRev)
+		return img, gorm.ErrRecordNotFound
+	}
+	h.storeLibraryCover(libID, observedRev, imgs[0])
+	return imgs[0], nil
+}
+
+// firstPrimaryImagesForLibraries resolves cover fallbacks per library via the
+// LIMIT 1 indexed query (never a window-function full scan over item_images)
+// and honors both positive and negative per-library-revision caches.
+func (h *Handler) firstPrimaryImagesForLibraries(libIDs []string) (map[string]model.ItemImage, error) {
+	return h.firstPrimaryImagesForLibrariesCtx(context.Background(), libIDs)
+}
+
+func (h *Handler) firstPrimaryImagesForLibrariesCtx(ctx context.Context, libIDs []string) (map[string]model.ItemImage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	out := make(map[string]model.ItemImage, len(libIDs))
+	for _, id := range libIDs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(id) == "" {
+			continue
+		}
+		if h.libraryCoverKnownEmpty(id) {
+			continue
+		}
+		img, err := h.firstPrimaryImageForLibraryCtx(ctx, id)
+		if err != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		out[id] = img
+	}
+	return out, nil
 }
 
 func (h *Handler) virtualLibraryViewDTO(vl *model.VirtualLibrary, p *auth.Principal) map[string]any {
@@ -286,34 +424,78 @@ func (h *Handler) virtualLibraryViewDTO(vl *model.VirtualLibrary, p *auth.Princi
 	}
 }
 
-func (h *Handler) itemDTO(r *http.Request, p *auth.Principal, item *model.Item, detail bool) map[string]any {
+func (h *Handler) itemDTOErr(r *http.Request, p *auth.Principal, item *model.Item, detail bool) (map[string]any, error) {
 	if item == nil {
-		return map[string]any{}
+		return map[string]any{}, nil
 	}
-	list := h.itemsToDTOs(r, p, []model.Item{*item}, detail)
+	list, err := h.itemsToDTOsErr(r, p, []model.Item{*item}, detail)
+	if err != nil {
+		return nil, err
+	}
 	if len(list) == 0 {
-		return map[string]any{}
+		return map[string]any{}, nil
 	}
-	return list[0]
+	return list[0], nil
 }
 
-// itemsToDTOs converts a batch of Items into Emby-compatible DTOs using O(1) batched SQL queries
+func (h *Handler) itemDTO(r *http.Request, p *auth.Principal, item *model.Item, detail bool) map[string]any {
+	out, _ := h.itemDTOErr(r, p, item, detail)
+	if out == nil {
+		return map[string]any{}
+	}
+	return out
+}
+
 // instead of per-item N+1 queries.
 func (h *Handler) itemsToDTOs(r *http.Request, p *auth.Principal, items []model.Item, detail bool) []map[string]any {
-	if detail {
-		return h.itemsToDTOsWithMask(r, p, items, dtoFieldsFull())
+	out, _ := h.itemsToDTOsErr(r, p, items, detail)
+	if out == nil {
+		return []map[string]any{}
 	}
-	return h.itemsToDTOsWithMask(r, p, items, dtoFieldsBasic())
+	return out
+}
+
+func (h *Handler) itemsToDTOsErr(r *http.Request, p *auth.Principal, items []model.Item, detail bool) ([]map[string]any, error) {
+	if detail {
+		return h.itemsToDTOsWithMaskErr(r, p, items, dtoFieldsFull())
+	}
+	return h.itemsToDTOsWithMaskErr(r, p, items, dtoFieldsBasic())
 }
 
 // itemsToDTOsWithMask converts a batch of Items into Emby-compatible DTOs, materializing
-// only the optional relations/fields requested by mask.
+// only the optional relations/fields requested by mask. Legacy wrapper: callers that
+// populate shared caches must use itemsToDTOsWithMaskErr so dependency failures abort.
 func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items []model.Item, mask dtoFieldMask) []map[string]any {
-	if len(items) == 0 {
+	out, _ := h.itemsToDTOsWithMaskErr(r, p, items, mask)
+	if out == nil {
 		return []map[string]any{}
 	}
+	return out
+}
 
-	rdb := h.db.Read()
+// itemsToDTOsWithMaskErr is the error-propagating DTO builder for cache paths.
+// Any required preload failure (images, user data, unplayed counts, genres, tags,
+// people, media sources, chapters, counts, collections, folder scan) fails the
+// whole component instead of producing a partial DTO that would be cached.
+func dtoCtx(r *http.Request) context.Context {
+	if r != nil {
+		return r.Context()
+	}
+	return context.Background()
+}
+
+func (h *Handler) itemsToDTOsWithMaskErr(r *http.Request, p *auth.Principal, items []model.Item, mask dtoFieldMask) ([]map[string]any, error) {
+	if len(items) == 0 {
+		return []map[string]any{}, nil
+	}
+
+	rdb := h.db.Read().WithContext(dtoCtx(r))
+	var qerr error
+	fail := func(err error) {
+		if qerr == nil && err != nil {
+			qerr = err
+		}
+	}
 	serverID := h.serverID()
 	uid := ""
 	if p != nil && p.User != nil {
@@ -417,10 +599,11 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			return
 		}
 		var rows []parentRow
-		_ = rdb.Table("items").
+		err := rdb.Table("items").
 			Select("id, type, name, series_id, parent_id, soft_deleted_at").
 			Where("id IN ?", pIDs).
 			Scan(&rows).Error
+		fail(err)
 		for _, pr := range rows {
 			parentRowsByID[pr.ID] = pr
 		}
@@ -580,7 +763,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 	}
 	imagesByItem := make(map[string][]model.ItemImage, len(imgLookupIDs))
 	var allImgs []model.ItemImage
-	_ = rdb.Where("item_id IN ?", imgLookupIDs).Order("index_num ASC").Find(&allImgs).Error
+	fail(rdb.WithContext(dtoCtx(r)).Where("item_id IN ?", imgLookupIDs).Order("index_num ASC").Find(&allImgs).Error)
 	for _, img := range allImgs {
 		imagesByItem[img.ItemID] = append(imagesByItem[img.ItemID], img)
 	}
@@ -590,7 +773,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 	userDataByItem := make(map[string]model.UserData, len(itemIDs))
 	if uid != "" {
 		var uds []model.UserData
-		_ = rdb.Where("user_id = ? AND item_id IN ?", uid, itemIDs).Find(&uds).Error
+		fail(rdb.WithContext(dtoCtx(r)).Where("user_id = ? AND item_id IN ?", uid, itemIDs).Find(&uds).Error)
 		for _, ud := range uds {
 			userDataByItem[ud.ItemID] = ud
 		}
@@ -608,7 +791,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		if uid != "" && !enhCfg.EnableSeriesTotalEpisodeCount {
 			uq = uq.Where("NOT EXISTS (SELECT 1 FROM user_data ud WHERE ud.user_id = ? AND ud.item_id = items.id AND ud.played = ?)", uid, true)
 		}
-		_ = uq.Group("series_id").Scan(&rows).Error
+		fail(uq.Group("series_id").Scan(&rows).Error)
 		for _, ur := range rows {
 			unplayedBySeries[ur.OwnerID] = ur.Cnt
 		}
@@ -626,7 +809,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		if uid != "" && !enhCfg.EnableSeriesTotalEpisodeCount {
 			uq = uq.Where("NOT EXISTS (SELECT 1 FROM user_data ud WHERE ud.user_id = ? AND ud.item_id = items.id AND ud.played = ?)", uid, true)
 		}
-		_ = uq.Group("season_id").Scan(&rows).Error
+		fail(uq.Group("season_id").Scan(&rows).Error)
 		for _, ur := range rows {
 			unplayedBySeason[ur.OwnerID] = ur.Cnt
 		}
@@ -637,7 +820,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 	if mask.Genres {
 		genresByItem = make(map[string][]string, len(itemIDs))
 		var allGenres []model.ItemGenre
-		_ = rdb.Where("item_id IN ?", itemIDs).Find(&allGenres).Error
+		fail(rdb.WithContext(dtoCtx(r)).Where("item_id IN ?", itemIDs).Find(&allGenres).Error)
 		for _, g := range allGenres {
 			genresByItem[g.ItemID] = append(genresByItem[g.ItemID], g.Genre)
 		}
@@ -652,16 +835,16 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 		Container  string
 	}
 	var (
-		tagsByItem         map[string][]string
-		peopleByItem       map[string][]map[string]any
-		mediaSourcesByItem map[string][]map[string]any
-		lightSourceByItem  map[string]lightSourceRow
-		introByItem        map[string]model.IntroMarker
-		introBySeriesSeas  map[string]model.IntroMarker
-		seriesSeasonCounts map[string]int64
-		seriesEpCounts     map[string]int64
-		seasonEpCounts     map[string]int64
-		boxsetMemberCounts map[string]int64
+		tagsByItem            map[string][]string
+		peopleByItem          map[string][]map[string]any
+		mediaSourcesByItem    map[string][]map[string]any
+		lightSourceByItem     map[string]lightSourceRow
+		introByItem           map[string]model.IntroMarker
+		introBySeriesSeas     map[string]model.IntroMarker
+		seriesSeasonCounts    map[string]int64
+		seriesEpCounts        map[string]int64
+		seasonEpCounts        map[string]int64
+		boxsetMemberCounts    map[string]int64
 		folderChildCounts     map[string]int64
 		folderRecursiveCounts map[string]int64
 		folderFallbackPrimary map[string]struct {
@@ -670,7 +853,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			Width  int
 			Height int
 		}
-		chaptersByItem     map[string][]model.ItemChapter
+		chaptersByItem map[string][]model.ItemChapter
 		// collectionsByItem holds the box sets an item belongs to (BaseItemDto.Collections).
 		// Emby clients read it on item detail pages; an empty slice means "no collections".
 		collectionsByItem map[string][]string
@@ -679,7 +862,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 	if mask.Tags {
 		tagsByItem = make(map[string][]string, len(itemIDs))
 		var allTags []model.ItemTag
-		_ = rdb.Where("item_id IN ?", itemIDs).Find(&allTags).Error
+		fail(rdb.WithContext(dtoCtx(r)).Where("item_id IN ?", itemIDs).Find(&allTags).Error)
 		for _, t := range allTags {
 			tagsByItem[t.ItemID] = append(tagsByItem[t.ItemID], t.Tag)
 		}
@@ -687,7 +870,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 	if mask.Chapters {
 		chaptersByItem = make(map[string][]model.ItemChapter, len(itemIDs))
 		var allChapters []model.ItemChapter
-		_ = rdb.Where("item_id IN ?", itemIDs).Order("item_id, index_num").Find(&allChapters).Error
+		fail(rdb.WithContext(dtoCtx(r)).Where("item_id IN ?", itemIDs).Order("item_id, index_num").Find(&allChapters).Error)
 		if h.introskip != nil {
 			allChapters = h.introskip.FilterChaptersIfEnabled(allChapters)
 		}
@@ -707,12 +890,12 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			ThumbPath string
 		}
 		var pRows []personRow
-		_ = rdb.Table("item_people").
+		fail(rdb.WithContext(dtoCtx(r)).Table("item_people").
 			Select("item_people.item_id, item_people.person_id, people.name, people.tmdb_id, item_people.role_type, item_people.role_name, people.thumb_path").
 			Joins("JOIN people ON people.id = item_people.person_id").
 			Where("item_people.item_id IN ?", itemIDs).
 			Order("CASE item_people.role_type WHEN 'Actor' THEN 0 WHEN 'GuestStar' THEN 1 WHEN 'Director' THEN 2 WHEN 'Writer' THEN 3 WHEN 'Producer' THEN 4 ELSE 5 END ASC, item_people.sort_idx ASC, item_people.person_id ASC").
-			Scan(&pRows).Error
+			Scan(&pRows).Error)
 		metaDir := h.embyMetadataDir()
 		canTMDB := h.canLookupTMDBPortraits()
 		reqCtx := context.Background()
@@ -745,7 +928,13 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 	}
 
 	if mask.MediaSources && len(playableItems) > 0 {
-		mediaSourcesByItem = h.playback.BuildMediaSourcesBatch(r, p, playableItems)
+		if h.playback != nil {
+			var msErr error
+			mediaSourcesByItem, msErr = h.playback.BuildMediaSourcesBatchE(dtoCtx(r), r, p, playableItems)
+			fail(msErr)
+		} else {
+			mediaSourcesByItem = make(map[string][]map[string]any, len(playableItems))
+		}
 		if enhCfg.EnablePlaybackMediaSourceName {
 			for _, srcs := range mediaSourcesByItem {
 				for _, ms := range srcs {
@@ -761,11 +950,11 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			playIDs[i] = playableItems[i].ID
 		}
 		var lRows []lightSourceRow
-		_ = rdb.Table("media_sources").
+		fail(rdb.WithContext(dtoCtx(r)).Table("media_sources").
 			Select("item_id, source_type, path, strm_url, container").
 			Where("item_id IN ?", playIDs).
 			Order("height DESC, bitrate DESC, file_size DESC, id ASC").
-			Scan(&lRows).Error
+			Scan(&lRows).Error)
 		lightSourceByItem = make(map[string]lightSourceRow, len(playIDs))
 		for _, lr := range lRows {
 			if _, exists := lightSourceByItem[lr.ItemID]; !exists {
@@ -794,7 +983,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			}
 			mq = rdb.Where("item_id IN ? OR (series_id IN ? AND item_id = '')", playableIDs, sIDs)
 		}
-		_ = mq.Find(&markers).Error
+		fail(mq.WithContext(dtoCtx(r)).Find(&markers).Error)
 		for _, mk := range markers {
 			if mk.ItemID != "" {
 				introByItem[mk.ItemID] = mk
@@ -813,11 +1002,11 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			Cnt      int64
 		}
 		var cnts []cntRow
-		_ = rdb.Table("items").
+		fail(rdb.WithContext(dtoCtx(r)).Table("items").
 			Select("series_id, type, COUNT(*) AS cnt").
 			Where("series_id IN ? AND type IN ? AND soft_deleted_at IS NULL", seriesTypeIDs, []string{"Season", "Episode"}).
 			Group("series_id, type").
-			Scan(&cnts).Error
+			Scan(&cnts).Error)
 		for _, cr := range cnts {
 			if cr.Type == "Season" {
 				seriesSeasonCounts[cr.SeriesID] = cr.Cnt
@@ -834,11 +1023,11 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			Cnt      int64
 		}
 		var cnts []cntRow
-		_ = rdb.Table("items").
+		fail(rdb.WithContext(dtoCtx(r)).Table("items").
 			Select("season_id, COUNT(*) AS cnt").
 			Where("season_id IN ? AND type = ? AND soft_deleted_at IS NULL", seasonTypeIDs, "Episode").
 			Group("season_id").
-			Scan(&cnts).Error
+			Scan(&cnts).Error)
 		for _, cr := range cnts {
 			seasonEpCounts[cr.SeasonID] = cr.Cnt
 		}
@@ -851,11 +1040,11 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			Cnt      int64
 		}
 		var cnts []boxCntRow
-		_ = rdb.Table("box_set_items").
+		fail(rdb.WithContext(dtoCtx(r)).Table("box_set_items").
 			Select("box_set_id, COUNT(*) AS cnt").
 			Where("box_set_id IN ?", boxsetTypeIDs).
 			Group("box_set_id").
-			Scan(&cnts).Error
+			Scan(&cnts).Error)
 		for _, cr := range cnts {
 			boxsetMemberCounts[cr.BoxSetID] = cr.Cnt
 		}
@@ -869,11 +1058,11 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			Cnt      int64
 		}
 		var cnts []folderCntRow
-		_ = rdb.Table("items").
+		fail(rdb.WithContext(dtoCtx(r)).Table("items").
 			Select("parent_id, COUNT(*) AS cnt").
 			Where("parent_id IN ? AND soft_deleted_at IS NULL", folderTypeIDs).
 			Group("parent_id").
-			Scan(&cnts).Error
+			Scan(&cnts).Error)
 		for _, cr := range cnts {
 			folderChildCounts[cr.ParentID] = cr.Cnt
 		}
@@ -917,7 +1106,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			if len(libIDs) > 0 {
 				dirQ = dirQ.Where("library_id IN ?", libIDs)
 			}
-			_ = dirQ.Group("library_id, dir_path").Scan(&dirCnts).Error
+			fail(dirQ.WithContext(dtoCtx(r)).Group("library_id, dir_path").Scan(&dirCnts).Error)
 			for _, dc := range dirCnts {
 				if id, ok := folderByLibDir[libDirKey{libID: dc.LibraryID, dir: dc.DirPath}]; ok {
 					folderChildCounts[id] += dc.Cnt
@@ -946,7 +1135,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			if len(libIDs) > 0 {
 				recQ = recQ.Where("library_id IN ?", libIDs)
 			}
-			_ = recQ.Scan(&recDirs).Error
+			fail(recQ.WithContext(dtoCtx(r)).Scan(&recDirs).Error)
 			for _, fm := range folderMetas {
 				if fm.DirPath == "" {
 					continue
@@ -999,12 +1188,12 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 				Height   int
 			}
 			var directCovers []childCoverRow
-			_ = rdb.Table("items").
+			fail(rdb.WithContext(dtoCtx(r)).Table("items").
 				Select("items.parent_id, item_images.item_id, item_images.tag, item_images.width, item_images.height").
 				Joins("JOIN item_images ON item_images.item_id = items.id AND item_images.kind IN ? AND item_images.index_num = 0", []string{"Primary", "primary"}).
 				Where("items.parent_id IN ? AND items.soft_deleted_at IS NULL", needIDs).
 				Order("items.sort_name ASC, items.id ASC").
-				Scan(&directCovers).Error
+				Scan(&directCovers).Error)
 			for _, dc := range directCovers {
 				if _, exists := folderFallbackPrimary[dc.ParentID]; !exists {
 					folderFallbackPrimary[dc.ParentID] = struct {
@@ -1052,7 +1241,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 				if len(subLibs) > 0 {
 					descQ = descQ.Where("items.library_id IN ?", subLibs)
 				}
-				_ = descQ.Order("items.sort_name ASC, items.id ASC").Scan(&descCovers).Error
+				fail(descQ.WithContext(dtoCtx(r)).Order("items.sort_name ASC, items.id ASC").Scan(&descCovers).Error)
 				for _, fm := range stillNeed {
 					childPref := dirChildPrefix(fm.DirPath)
 					for _, dc := range descCovers {
@@ -1084,17 +1273,20 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 			Name   string
 		}
 		var rows []collectionRow
-		_ = rdb.Table("box_set_items AS bsi").
+		fail(rdb.WithContext(dtoCtx(r)).Table("box_set_items AS bsi").
 			Select("bsi.item_id AS item_id, items.name AS name").
 			Joins("JOIN items ON items.id = bsi.box_set_id AND items.soft_deleted_at IS NULL").
 			Where("bsi.item_id IN ?", itemIDs).
 			Order("items.sort_name ASC, items.name ASC").
-			Scan(&rows).Error
+			Scan(&rows).Error)
 		for _, row := range rows {
 			collectionsByItem[row.ItemID] = append(collectionsByItem[row.ItemID], row.Name)
 		}
 	}
 
+	if qerr != nil {
+		return nil, qerr
+	}
 	out := make([]map[string]any, 0, len(items))
 	for i := range items {
 		item := &items[i]
@@ -1520,7 +1712,7 @@ func (h *Handler) itemsToDTOsWithMask(r *http.Request, p *auth.Principal, items 
 
 		out = append(out, m)
 	}
-	return out
+	return out, qerr
 }
 
 func seriesSeasonKey(seriesID string, seasonNum int) string {

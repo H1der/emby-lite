@@ -14,6 +14,7 @@ import (
 
 	"emby-lite/internal/database"
 	"emby-lite/internal/model"
+	"emby-lite/internal/progress"
 
 	"gorm.io/gorm"
 )
@@ -30,25 +31,25 @@ type ArchiveInfo struct {
 
 // PortableManifest is the cross-database (SQLite <-> PostgreSQL) backup payload.
 type PortableManifest struct {
-	Version          int                     `json:"version"`
-	CreatedAt        time.Time               `json:"created_at"`
-	SourceDialect    string                  `json:"source_dialect"`
-	PermissionGroups []model.PermissionGroup `json:"permission_groups"`
-	Users            []model.User            `json:"users"`
-	GroupLibraries   []model.GroupLibrary    `json:"group_libraries"`
-	UserLibraries    []model.UserLibrary     `json:"user_libraries"`
-	Libraries        []model.Library         `json:"libraries"`
-	VirtualLibraries []model.VirtualLibrary  `json:"virtual_libraries"`
-	Items            []model.Item            `json:"items"`
-	MediaSources     []model.MediaSource     `json:"media_sources"`
-	MediaSubtitles   []model.MediaSubtitle   `json:"media_subtitles"`
-	ItemGenres       []model.ItemGenre       `json:"item_genres"`
-	ItemTags         []model.ItemTag         `json:"item_tags"`
-	People           []model.Person          `json:"people"`
-	ItemPeople       []model.ItemPerson      `json:"item_people"`
-	ItemImages       []model.ItemImage       `json:"item_images"`
-	MetadataLocks    []model.ItemMetadataLock `json:"metadata_locks"`
-	UserData         []model.UserData        `json:"user_data"`
+	Version              int                         `json:"version"`
+	CreatedAt            time.Time                   `json:"created_at"`
+	SourceDialect        string                      `json:"source_dialect"`
+	PermissionGroups     []model.PermissionGroup     `json:"permission_groups"`
+	Users                []model.User                `json:"users"`
+	GroupLibraries       []model.GroupLibrary        `json:"group_libraries"`
+	UserLibraries        []model.UserLibrary         `json:"user_libraries"`
+	Libraries            []model.Library             `json:"libraries"`
+	VirtualLibraries     []model.VirtualLibrary      `json:"virtual_libraries"`
+	Items                []model.Item                `json:"items"`
+	MediaSources         []model.MediaSource         `json:"media_sources"`
+	MediaSubtitles       []model.MediaSubtitle       `json:"media_subtitles"`
+	ItemGenres           []model.ItemGenre           `json:"item_genres"`
+	ItemTags             []model.ItemTag             `json:"item_tags"`
+	People               []model.Person              `json:"people"`
+	ItemPeople           []model.ItemPerson          `json:"item_people"`
+	ItemImages           []model.ItemImage           `json:"item_images"`
+	MetadataLocks        []model.ItemMetadataLock    `json:"metadata_locks"`
+	UserData             []model.UserData            `json:"user_data"`
 	IntroMarkers         []model.IntroMarker         `json:"intro_markers"`
 	Settings             []model.Setting             `json:"settings"`
 	NotificationWebhooks []model.NotificationWebhook `json:"notification_webhooks,omitempty"`
@@ -247,6 +248,25 @@ func (s *Service) RestorePortable(filename string) (map[string]int, error) {
 	}
 
 	err = s.db.Gorm.Transaction(func(tx *gorm.DB) error {
+		// Acquire the EXCLUSIVE progress barrier FIRST, before writing any
+		// users row below. A shared barrier here would only keep this restore
+		// compatible with concurrent ordinary writers' shared locks -- it would
+		// not stop this transaction's lock order (users rows, then later
+		// user_data rows via the loop below) from running concurrently with an
+		// ordinary write's reverse order (user_data row via Save, then via its
+		// AfterSave hook, users.data_revision). That reverse pairing is a
+		// deadlock: the ordinary writer holds user_data and waits on users,
+		// while this restore holds users and waits on user_data. Taking the
+		// exclusive lock up front blocks every ordinary writer out before
+		// either side touches a users or user_data row, closing the cycle
+		// instead of merely reordering which row this transaction locks first.
+		// Ordinary writers call the compatible shared AcquireBarrier as the
+		// first statement of their own transaction (see emby/handlers.go),
+		// so whichever side asks first simply blocks the other out.
+		// This also remains mutually exclusive with a concurrent ResetAll's
+		if err := progress.AcquireExclusiveBarrier(tx); err != nil {
+			return err
+		}
 		// Upsert all entities safely in dependency order.
 		for i := range manifest.PermissionGroups {
 			if err := tx.Save(&manifest.PermissionGroups[i]).Error; err != nil {
@@ -321,6 +341,9 @@ func (s *Service) RestorePortable(filename string) (map[string]int, error) {
 		return nil, err
 	}
 
+	if err := progress.ResetAll(s.db); err != nil {
+		return nil, err
+	}
 	s.db.BumpLibraryRevision()
 	return map[string]int{
 		"users":     len(manifest.Users),

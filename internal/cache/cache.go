@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"log/slog"
@@ -37,34 +38,89 @@ func New(ctx context.Context, cfg *config.Config) Store {
 		slog.Warn("redis unavailable, falling back to in-memory cache", "err", err)
 	}
 	slog.Info("cache backend initialized", "backend", "memory")
-	return NewMemoryStore(4096)
+	maxBytes := int64(cfg.Storage.MemoryCacheMaxMB) << 20
+	if maxBytes <= 0 {
+		maxBytes = 64 << 20
+	}
+	return NewMemoryStoreWithLimit(4096, maxBytes)
 }
 
 type memEntry struct {
+	key       string
 	value     []byte
 	counter   int64
 	isCounter bool
 	expiresAt time.Time
+	elem      *list.Element
+	size      int64
+}
+
+type memLRUItem struct {
+	key string
 }
 
 type MemoryStore struct {
-	mu      sync.RWMutex
-	entries map[string]memEntry
-	maxSize int
-	stopCh  chan struct{}
+	mu       sync.Mutex
+	entries  map[string]*memEntry
+	lru      *list.List
+	maxSize  int
+	maxBytes int64
+	curBytes int64
+	stopCh   chan struct{}
 }
 
 func NewMemoryStore(maxSize int) *MemoryStore {
+	return NewMemoryStoreWithLimit(maxSize, 64<<20)
+}
+
+func NewMemoryStoreWithLimit(maxSize int, maxBytes int64) *MemoryStore {
 	if maxSize <= 0 {
 		maxSize = 4096
 	}
+	if maxBytes <= 0 {
+		maxBytes = 64 << 20
+	}
 	m := &MemoryStore{
-		entries: make(map[string]memEntry, 256),
-		maxSize: maxSize,
-		stopCh:  make(chan struct{}),
+		entries:  make(map[string]*memEntry, 256),
+		lru:      list.New(),
+		maxSize:  maxSize,
+		maxBytes: maxBytes,
+		stopCh:   make(chan struct{}),
 	}
 	go m.evictLoop()
 	return m
+}
+
+func (m *MemoryStore) removeLocked(key string) {
+	if e, ok := m.entries[key]; ok {
+		if e.elem != nil {
+			m.lru.Remove(e.elem)
+		}
+		m.curBytes -= e.size
+		if m.curBytes < 0 {
+			m.curBytes = 0
+		}
+		delete(m.entries, key)
+	}
+}
+
+func (m *MemoryStore) evictLocked() {
+	for len(m.entries) > m.maxSize || m.curBytes > m.maxBytes {
+		front := m.lru.Front()
+		if front == nil {
+			break
+		}
+		item, _ := front.Value.(memLRUItem)
+		m.removeLocked(item.key)
+	}
+}
+
+func (m *MemoryStore) purgeExpiredLocked(now time.Time) {
+	for _, e := range m.entries {
+		if !e.expiresAt.IsZero() && now.After(e.expiresAt) {
+			m.removeLocked(e.key)
+		}
+	}
 }
 
 func (m *MemoryStore) evictLoop() {
@@ -75,11 +131,8 @@ func (m *MemoryStore) evictLoop() {
 		case <-ticker.C:
 			now := time.Now()
 			m.mu.Lock()
-			for k, v := range m.entries {
-				if !v.expiresAt.IsZero() && now.After(v.expiresAt) {
-					delete(m.entries, k)
-				}
-			}
+			m.purgeExpiredLocked(now)
+			m.evictLocked()
 			m.mu.Unlock()
 		case <-m.stopCh:
 			return
@@ -88,17 +141,18 @@ func (m *MemoryStore) evictLoop() {
 }
 
 func (m *MemoryStore) Get(_ context.Context, key string) ([]byte, bool) {
-	m.mu.RLock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	e, ok := m.entries[key]
-	m.mu.RUnlock()
 	if !ok || e.isCounter {
 		return nil, false
 	}
 	if !e.expiresAt.IsZero() && time.Now().After(e.expiresAt) {
-		m.mu.Lock()
-		delete(m.entries, key)
-		m.mu.Unlock()
+		m.removeLocked(key)
 		return nil, false
+	}
+	if e.elem != nil {
+		m.lru.MoveToBack(e.elem)
 	}
 	out := make([]byte, len(e.value))
 	copy(out, e.value)
@@ -108,36 +162,31 @@ func (m *MemoryStore) Get(_ context.Context, key string) ([]byte, bool) {
 func (m *MemoryStore) Set(_ context.Context, key string, value []byte, ttl time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.entries) >= m.maxSize {
-		// Evict expired first, otherwise drop one arbitrary entry.
-		now := time.Now()
-		evicted := 0
-		for k, v := range m.entries {
-			if !v.expiresAt.IsZero() && now.After(v.expiresAt) {
-				delete(m.entries, k)
-				evicted++
-			}
-		}
-		if evicted == 0 {
-			for k := range m.entries {
-				delete(m.entries, k)
-				break
-			}
-		}
+	now := time.Now()
+	m.removeLocked(key)
+	size := int64(len(value))
+	if size > m.maxBytes {
+		return nil
 	}
 	val := make([]byte, len(value))
 	copy(val, value)
 	var exp time.Time
 	if ttl > 0 {
-		exp = time.Now().Add(ttl)
+		exp = now.Add(ttl)
 	}
-	m.entries[key] = memEntry{value: val, expiresAt: exp}
+	e := &memEntry{key: key, value: val, expiresAt: exp, size: size}
+	e.elem = m.lru.PushBack(memLRUItem{key: key})
+	m.entries[key] = e
+	m.curBytes += size
+	if len(m.entries) > m.maxSize || m.curBytes > m.maxBytes {
+		m.evictLocked()
+	}
 	return nil
 }
 
 func (m *MemoryStore) Delete(_ context.Context, key string) error {
 	m.mu.Lock()
-	delete(m.entries, key)
+	m.removeLocked(key)
 	m.mu.Unlock()
 	return nil
 }
@@ -146,7 +195,7 @@ func (m *MemoryStore) DeletePrefix(_ context.Context, prefix string) error {
 	m.mu.Lock()
 	for k := range m.entries {
 		if strings.HasPrefix(k, prefix) {
-			delete(m.entries, k)
+			m.removeLocked(k)
 		}
 	}
 	m.mu.Unlock()
@@ -158,17 +207,39 @@ func (m *MemoryStore) IncrWithTTL(_ context.Context, key string, ttl time.Durati
 	defer m.mu.Unlock()
 	now := time.Now()
 	e, ok := m.entries[key]
-	if !ok || (!e.expiresAt.IsZero() && now.After(e.expiresAt)) {
-		e = memEntry{
+	if ok && !e.isCounter {
+		// Explicit type conflict: drop the value entry before creating a counter.
+		m.removeLocked(key)
+		ok = false
+	}
+	if ok && !e.expiresAt.IsZero() && now.After(e.expiresAt) {
+		m.removeLocked(key)
+		ok = false
+	}
+	if !ok {
+		size := int64(len(key))
+		if size > m.maxBytes {
+			return 1, nil
+		}
+		ne := &memEntry{
+			key:       key,
 			counter:   1,
 			isCounter: true,
 			expiresAt: now.Add(ttl),
+			size:      size,
 		}
-		m.entries[key] = e
+		ne.elem = m.lru.PushBack(memLRUItem{key: key})
+		m.entries[key] = ne
+		m.curBytes += size
+		if len(m.entries) > m.maxSize || m.curBytes > m.maxBytes {
+			m.evictLocked()
+		}
 		return 1, nil
 	}
 	e.counter++
-	m.entries[key] = e
+	if e.elem != nil {
+		m.lru.MoveToBack(e.elem)
+	}
 	return e.counter, nil
 }
 

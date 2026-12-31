@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"mime"
@@ -32,6 +33,7 @@ import (
 	"emby-lite/internal/monitor"
 	"emby-lite/internal/netproxy"
 	"emby-lite/internal/playback"
+	"emby-lite/internal/progress"
 	"emby-lite/internal/scanner"
 	"emby-lite/internal/scheduler"
 	"emby-lite/internal/scraper"
@@ -63,11 +65,19 @@ type Handler struct {
 	logging   *logging.Manager
 	netproxy  *netproxy.Manager
 
-	cacheFlightMu sync.Mutex
-	cacheFlights  map[string]*jsonFlightCall
+	cacheFlightMu  sync.Mutex
+	cacheFlights   map[string]*jsonFlightCall
+	cacheRefreshMu sync.Mutex
+	cacheRefresh   map[string]bool
+	cacheBuildSem  chan struct{}
+	progress       *progress.Service
 
 	personNoImgMu  sync.RWMutex
 	personNoImgMem map[string]time.Time
+	libNoCoverMu   sync.RWMutex
+	libNoCover     map[string]time.Time
+	libCoverMu     sync.RWMutex
+	libCover       map[string]libraryCoverCacheEntry
 }
 
 func NewHandler(db *database.DB, cacheStore cache.Store, cfg *config.Config, authSvc *auth.Service, scanSvc *scanner.Service, pbSvc *playback.Service, imgPipeline *imgpipe.Pipeline, scraperSvc *scraper.Service) *Handler {
@@ -81,7 +91,12 @@ func NewHandler(db *database.DB, cacheStore cache.Store, cfg *config.Config, aut
 		images:         imgPipeline,
 		scraper:        scraperSvc,
 		cacheFlights:   make(map[string]*jsonFlightCall),
+		cacheRefresh:   make(map[string]bool),
+		cacheBuildSem:  make(chan struct{}, 8),
+		progress:       progress.NewService(db),
 		personNoImgMem: make(map[string]time.Time, 256),
+		libNoCover:     make(map[string]time.Time, 64),
+		libCover:       make(map[string]libraryCoverCacheEntry, 64),
 	}
 }
 
@@ -381,8 +396,13 @@ func (h *Handler) AuthenticateByName(c *gin.Context) {
 	policy := h.auth.ResolvePolicy(user)
 	now := formatEmbyTime(time.Now())
 	sid := h.serverID()
+	userView, userViewErr := h.userDTO(c.Request.Context(), user, policy)
+	if userViewErr != nil {
+		jsonErr(c, http.StatusInternalServerError, userViewErr.Error())
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"User":        h.userDTO(user, policy),
+		"User":        userView,
 		"AccessToken": token,
 		"ServerId":    sid,
 		"SessionInfo": gin.H{
@@ -421,7 +441,12 @@ func (h *Handler) UserMe(c *gin.Context) {
 		jsonErr(c, http.StatusUnauthorized, "user token required")
 		return
 	}
-	c.JSON(http.StatusOK, h.userDTO(p.User, p.Policy))
+	userView, err := h.userDTO(c.Request.Context(), p.User, p.Policy)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, userView)
 }
 
 func (h *Handler) GetUser(c *gin.Context) {
@@ -436,7 +461,12 @@ func (h *Handler) GetUser(c *gin.Context) {
 		jsonErr(c, http.StatusNotFound, "user not found")
 		return
 	}
-	c.JSON(http.StatusOK, h.userDTO(&u, h.auth.ResolvePolicy(&u)))
+	userView, err := h.userDTO(c.Request.Context(), &u, h.auth.ResolvePolicy(&u))
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, userView)
 }
 
 func (h *Handler) Logout(c *gin.Context) {
@@ -450,8 +480,8 @@ func (h *Handler) Logout(c *gin.Context) {
 // --- Libraries & Views ---
 
 func (h *Handler) UserViews(c *gin.Context) {
-	p := getPrincipal(c)
-	if !h.checkUserScope(c, p, c.Param("userId")) {
+	p, ok := h.resolveScopedPrincipal(c, getPrincipal(c), c.Param("userId"))
+	if !ok {
 		return
 	}
 	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
@@ -473,18 +503,25 @@ func (h *Handler) UserViews(c *gin.Context) {
 	// per-user "sidebar" section toggles to apply; /library/mediafolders must still
 	// list every visible library.
 	filterSidebar := includeHidden && !isMediaFolders
-	userRev := h.getUserDataRev(c.Request.Context(), uid)
-	cacheKey := dtoCacheVersion + ":views:" + h.db.GetLibraryRevision() + ":" + userRev + ":" + uid + ":" + visibleIDsHash(visibleIDs) + ":" + strconv.FormatBool(includeHidden) + ":" + strconv.FormatBool(filterSidebar)
-	h.writeCachedJSON(c, cacheKey, hotCacheTTL, func() (any, error) {
-		items, err := h.buildUserViewsItems(p, visibleIDs, includeHidden, filterSidebar)
-		if err != nil {
-			return nil, err
-		}
-		return gin.H{
-			"Items":            items,
-			"TotalRecordCount": len(items),
-			"StartIndex":       0,
-		}, nil
+	start := time.Now()
+	ctx, _, snapErr := h.captureCacheSnapshot(c.Request.Context(), p, uid)
+	if snapErr != nil {
+		ctx = progress.WithRuleSnapshot(c.Request.Context(), progress.LoadRule(h.db))
+	}
+	viewsSnap, viewsSnapErr := h.buildViewsConfigSnapshot(ctx, p, uid, visibleIDs)
+	if viewsSnapErr != nil {
+		jsonErr(c, http.StatusInternalServerError, viewsSnapErr.Error())
+		return
+	}
+	cacheKey, kerr := h.viewsCacheKeyWithSnapshot(ctx, p, uid, visibleIDs, includeHidden, filterSidebar, viewsSnap)
+	if snapErr != nil {
+		kerr = snapErr
+	}
+	pSnap := freezePrincipal(p)
+	h.handleCachedJSON(c, ctx, cacheKey, kerr, 5*time.Minute, func(raw []byte) {
+		addServerTiming(c, "views", time.Since(start))
+	}, func(ctx context.Context) (any, error) {
+		return h.buildViewsPayloadWithSnapshot(ctx, pSnap, visibleIDs, includeHidden, filterSidebar, viewsSnap)
 	})
 }
 
@@ -525,7 +562,11 @@ func (h *Handler) virtualFolderInfo(lib *model.Library, p *auth.Principal) map[s
 
 func (h *Handler) VirtualFolders(c *gin.Context) {
 	p := getPrincipal(c)
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	var libs []model.Library
 	if len(visibleIDs) > 0 {
 		_ = h.db.Gorm.Where("id IN ?", visibleIDs).Order("sort_order ASC, name ASC").Find(&libs).Error
@@ -543,7 +584,11 @@ func (h *Handler) VirtualFolders(c *gin.Context) {
 
 func (h *Handler) SelectableMediaFolders(c *gin.Context) {
 	p := getPrincipal(c)
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	var libs []model.Library
 	if len(visibleIDs) > 0 {
 		_ = h.db.Gorm.Where("id IN ?", visibleIDs).Order("sort_order ASC, name ASC").Find(&libs).Error
@@ -577,7 +622,11 @@ func (h *Handler) SelectableMediaFolders(c *gin.Context) {
 
 func (h *Handler) RootItem(c *gin.Context) {
 	p := getPrincipal(c)
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"Name":                 "Media Folders",
 		"SortName":             "media folders",
@@ -637,15 +686,16 @@ func isUnscopedBoxSetList(includeTypes []string, parentID, searchTerm, idsParam,
 }
 
 func (h *Handler) GetItems(c *gin.Context) {
-	p := getPrincipal(c)
+	caller := getPrincipal(c)
 	uidScope := c.Param("userId")
 	if uidScope == "" {
 		uidScope = queryCI(c, "UserId")
 	}
-	if uidScope != "" && !h.checkUserScope(c, p, uidScope) {
+	resolvedP, ok := h.resolveScopedPrincipal(c, caller, uidScope)
+	if !ok {
 		return
 	}
-	p = h.principalWithScopedUser(p, uidScope)
+	p := resolvedP
 	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
 	if err != nil {
 		jsonErr(c, http.StatusInternalServerError, err.Error())
@@ -729,7 +779,7 @@ func (h *Handler) GetItems(c *gin.Context) {
 	}
 	if wantsViews && idsParam == "" && searchTerm == "" {
 		includeHidden := strings.EqualFold(queryCI(c, "IncludeHidden"), "true")
-		items, err := h.buildUserViewsItems(p, visibleIDs, includeHidden, false)
+		items, err := h.buildUserViewsItems(c.Request.Context(), p, visibleIDs, includeHidden, false)
 		if err != nil {
 			jsonErr(c, http.StatusInternalServerError, err.Error())
 			return
@@ -764,6 +814,10 @@ func (h *Handler) GetItems(c *gin.Context) {
 	uid := ""
 	if p != nil && p.User != nil {
 		uid = p.User.ID
+	}
+	ctx, _, snapErr := h.captureCacheSnapshot(c.Request.Context(), p, uid)
+	if snapErr != nil {
+		ctx = progress.WithRuleSnapshot(c.Request.Context(), progress.LoadRule(h.db))
 	}
 	scopeHash := cursorScopeHash(
 		uid,
@@ -810,8 +864,21 @@ func (h *Handler) GetItems(c *gin.Context) {
 		studios = append(studios, resolved...)
 	}
 
-	q := h.db.Read().Model(&model.Item{}).
-		Where("items.soft_deleted_at IS NULL AND items.library_id IN ?", visibleIDs)
+	parentIsLibrary := false
+	if parentID != "" && parentID != "root" && !strings.HasPrefix(parentID, "vlib-") {
+		for _, vid := range visibleIDs {
+			if vid == parentID {
+				parentIsLibrary = true
+				break
+			}
+		}
+	}
+	q := h.db.Read().Model(&model.Item{})
+	if parentIsLibrary {
+		q = q.Where("items.soft_deleted_at IS NULL AND items.library_id = ?", parentID)
+	} else {
+		q = q.Where("items.soft_deleted_at IS NULL AND items.library_id IN ?", visibleIDs)
+	}
 
 	if idsParam != "" {
 		q = q.Where("items.id IN ?", splitCSV(idsParam))
@@ -839,15 +906,6 @@ func (h *Handler) GetItems(c *gin.Context) {
 	// folders and ignores the requested item types, so the decision has to survive
 	// down to the shared filter chain below.
 	ignoreTypeFilters := false
-	parentIsLibrary := false
-	if parentID != "" && parentID != "root" && !strings.HasPrefix(parentID, "vlib-") {
-		for _, vid := range visibleIDs {
-			if vid == parentID {
-				parentIsLibrary = true
-				break
-			}
-		}
-	}
 	if strings.HasPrefix(parentID, "vlib-") {
 		var vl model.VirtualLibrary
 		if err := h.db.Gorm.Where("id = ? AND enabled = ?", parentID, true).First(&vl).Error; err != nil {
@@ -984,7 +1042,12 @@ func (h *Handler) GetItems(c *gin.Context) {
 	}
 
 	if len(includeTypes) > 0 && !ignoreTypeFilters {
-		q = q.Where("items.type IN ?", expandEmbyItemTypes(includeTypes))
+		expandedTypes := expandEmbyItemTypes(includeTypes)
+		if len(expandedTypes) == 1 {
+			q = q.Where("items.type = ?", expandedTypes[0])
+		} else {
+			q = q.Where("items.type IN ?", expandedTypes)
+		}
 	}
 	if len(excludeTypes) > 0 && !ignoreTypeFilters {
 		q = q.Where("items.type NOT IN ?", excludeTypes)
@@ -1122,14 +1185,18 @@ func (h *Handler) GetItems(c *gin.Context) {
 		}
 		if wantResumable {
 			if parentID == "" || parentID == "root" {
-				resumeLibIDs := h.filterLibraryIDsForSection(p, visibleIDs, "resume")
+				resumeLibIDs, rlErr := h.filterLibraryIDsForSection(p, visibleIDs, "resume")
+				if rlErr != nil {
+					jsonErr(c, http.StatusInternalServerError, rlErr.Error())
+					return
+				}
 				if len(resumeLibIDs) == 0 {
 					q = q.Where("1 = 0")
 				} else {
 					q = q.Where("items.library_id IN ?", resumeLibIDs)
 				}
 			}
-			rt := h.resumeThresholds()
+			rt := h.resumeThresholdsCtx(ctx)
 			minDurTicks := int64(rt.MinResumeDurationSeconds) * ticksPerSecond
 			minUnknownTicks := int64(rt.MinResumeUnknownSeconds) * ticksPerSecond
 			q = q.Where(
@@ -1168,18 +1235,23 @@ func (h *Handler) GetItems(c *gin.Context) {
 
 	// Cache standard deterministic browse pages (non-Random, non-Search, non-Cursor) in CacheStore
 	// keyed by library_revision + user_rev so repeated library browsing is sub-millisecond.
-	canCacheList := !isRandomSort && searchTerm == "" && !hasCursor && !wantResumable
-	buildItemsResp := func() (any, error) {
+	delegated := caller == nil || p == nil || caller.User == nil || p.User == nil || caller.User.ID != p.User.ID
+	canCacheList := !isRandomSort && searchTerm == "" && !hasCursor && !wantResumable && !mustBypassSharedDTOCache(p, mask, delegated)
+	reqSnap := freezeRequest(c.Request)
+	pSnap := freezePrincipal(p)
+	buildItemsResp := func(ctx context.Context) (any, error) {
+		req := reqSnap.WithContext(ctx)
+		baseQ := q.Session(&gorm.Session{}).WithContext(ctx)
 		var total int64
 		if enableTotalCount {
-			if err := q.Session(&gorm.Session{}).Count(&total).Error; err != nil {
+			if err := baseQ.Session(&gorm.Session{}).Count(&total).Error; err != nil {
 				return nil, err
 			}
 		}
 
 		useUserDataSort := uid != "" && hasAnyCI(sortFields, "DatePlayed", "SeriesDatePlayed", "PlayCount", "IsPlayed", "IsUnplayed", "IsFavoriteOrLiked")
 		useLatestEpisodeSort := hasAnyCI(sortFields, "DateLastContentAdded", "SeriesDateLastContentAdded", "DateLastEpisodeAdded")
-		listQ := q.Session(&gorm.Session{})
+		listQ := baseQ.Session(&gorm.Session{}).WithContext(ctx)
 		if useUserDataSort || useLatestEpisodeSort {
 			listQ = listQ.Select("items.*")
 		}
@@ -1214,10 +1286,13 @@ func (h *Handler) GetItems(c *gin.Context) {
 			return nil, err
 		}
 
-		out := h.itemsToDTOsWithMask(c.Request, p, rows, mask)
+		out, derr := h.itemsToDTOsWithMaskErr(req, pSnap, rows, mask)
+		if derr != nil {
+			return nil, derr
+		}
 		if wantResumable {
 			attachResumeSeriesArtwork(out)
-			if isFilmlyRequest(c, p) {
+			if isFilmlyRequestFor(req, pSnap) {
 				applyFilmlyResumeCompatibility(out)
 			}
 		}
@@ -1235,7 +1310,7 @@ func (h *Handler) GetItems(c *gin.Context) {
 				Exp:       time.Now().Add(15 * time.Minute).Unix(),
 			})
 			if !canCacheList {
-				c.Header("X-Next-Cursor", nextCursor)
+				_ = nextCursor
 			}
 		}
 
@@ -1266,22 +1341,35 @@ func (h *Handler) GetItems(c *gin.Context) {
 		if cacheUID == "" {
 			cacheUID = "anon"
 		}
-		cacheKey := dtoCacheVersion + ":items:" + h.db.GetLibraryRevision() + ":" + h.getUserDataRev(c.Request.Context(), cacheUID) + ":" + cacheUID + ":" + visibleIDsHash(visibleIDs) + ":" + hex.EncodeToString(sum[:12])
-		h.writeCachedJSONWithHook(c, cacheKey, hotCacheTTL, func(raw []byte) {
+		snap, snapKeyErr := h.snapshotForKeys(ctx, p, cacheUID)
+		if snapErr != nil {
+			snapKeyErr = snapErr
+		}
+		cacheKey := ""
+		if snapKeyErr == nil {
+			cacheKey = dtoCacheVersion + ":items:" + snap.LibraryRev + ":" + snap.UserRev + ":" + cacheUID + ":" + visibleIDsHash(visibleIDs) + ":" + snap.PolicyFP + ":" + snap.RuleVer + ":" + hex.EncodeToString(sum[:12])
+		}
+		hook := func(raw []byte) {
 			var meta struct {
 				NextCursor string `json:"NextCursor"`
 			}
 			if json.Unmarshal(raw, &meta) == nil && meta.NextCursor != "" {
 				c.Header("X-Next-Cursor", meta.NextCursor)
 			}
-		}, buildItemsResp)
+		}
+		h.handleCachedJSON(c, ctx, cacheKey, snapKeyErr, hotCacheTTL, hook, buildItemsResp)
 		return
 	}
 
-	resp, err := buildItemsResp()
+	resp, err := buildItemsResp(ctx)
 	if err != nil {
 		jsonErr(c, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if hmap, ok := resp.(gin.H); ok {
+		if nc, ok := hmap["NextCursor"].(string); ok && nc != "" {
+			c.Header("X-Next-Cursor", nc)
+		}
 	}
 	c.JSON(http.StatusOK, resp)
 }
@@ -1333,7 +1421,7 @@ func (h *Handler) resolveStudioIDs(visibleIDs, ids []string) []string {
 	for _, id := range ids {
 		wanted[strings.TrimSpace(id)] = true
 	}
-	all := h.collectStudioNames(visibleIDs, "")
+	all, _ := h.collectStudioNames(context.Background(), visibleIDs, "")
 	var out []string
 	for _, st := range all {
 		numStr := strconv.FormatInt(stableNumericID("studio", st), 10)
@@ -1350,10 +1438,11 @@ func (h *Handler) GetItemDetail(c *gin.Context) {
 	if uidParam == "" {
 		uidParam = queryCI(c, "UserId")
 	}
-	if uidParam != "" && !h.checkUserScope(c, p, uidParam) {
+	resolvedP, ok := h.resolveScopedPrincipal(c, p, uidParam)
+	if !ok {
 		return
 	}
-	p = h.principalWithScopedUser(p, uidParam)
+	p = resolvedP
 	itemID := c.Param("itemId")
 
 	// Check if itemID is a VirtualLibrary ID.
@@ -1398,7 +1487,11 @@ func (h *Handler) GetItemDetail(c *gin.Context) {
 	if h.mediainfo != nil {
 		h.mediainfo.OnItemDetailViewed(&item)
 	}
-	dto := h.itemDTO(c.Request, p, &item, true)
+	dto, dtoErr := h.itemDTOErr(c.Request, p, &item, true)
+	if dtoErr != nil {
+		jsonErr(c, http.StatusInternalServerError, dtoErr.Error())
+		return
+	}
 	if selectedSourceID := strings.TrimSpace(queryCI(c, "MediaSourceId")); selectedSourceID != "" {
 		applySelectedMediaSourceToItemDTO(dto, item.ID, selectedSourceID)
 	}
@@ -1406,15 +1499,21 @@ func (h *Handler) GetItemDetail(c *gin.Context) {
 }
 
 func (h *Handler) GetLatest(c *gin.Context) {
-	p := getPrincipal(c)
+	caller := getPrincipal(c)
 	uidScope := c.Param("userId")
 	if uidScope == "" {
 		uidScope = queryCI(c, "UserId")
 	}
-	if uidScope != "" && !h.checkUserScope(c, p, uidScope) {
+	resolvedP, ok := h.resolveScopedPrincipal(c, caller, uidScope)
+	if !ok {
 		return
 	}
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	p := resolvedP
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if len(visibleIDs) == 0 {
 		c.JSON(http.StatusOK, []any{})
 		return
@@ -1436,30 +1535,54 @@ func (h *Handler) GetLatest(c *gin.Context) {
 	if mask.MediaSources {
 		originSuffix = ":" + playback.PublicOrigin(c.Request, h.cfg.Server.PublicURL)
 	}
-	cacheKey := dtoCacheVersion + ":latest:" + h.db.GetLibraryRevision() + ":" + h.getUserDataRev(c.Request.Context(), uid) + ":" + uid + ":" + visibleIDsHash(visibleIDs) + ":" + parentID + ":" + strconv.Itoa(limit) + ":" + includeTypesRaw + ":" + isPlayed + ":" + mask.cacheKey() + originSuffix
-	h.writeCachedJSON(c, cacheKey, hotCacheTTL, func() (any, error) {
+	start := time.Now()
+	ctx, _, snapErr := h.captureCacheSnapshot(c.Request.Context(), p, uid)
+	if snapErr != nil {
+		ctx = progress.WithRuleSnapshot(c.Request.Context(), progress.LoadRule(h.db))
+	}
+	cacheKey, kerr := h.latestCacheKey(ctx, p, uid, visibleIDs, parentID, limit, includeTypesRaw, isPlayed, mask, originSuffix)
+	if snapErr != nil {
+		kerr = snapErr
+	}
+	pSnap := freezePrincipal(p)
+	reqSnap := freezeRequest(c.Request)
+	hook := func(raw []byte) {
+		addServerTiming(c, "latest", time.Since(start))
+	}
+	build := func(ctx context.Context) (any, error) {
 		// Per Emby spec, /Items/Latest returns a plain JSON array.
-		return h.buildLatestDTOsWithMask(c.Request, p, visibleIDs, parentID, limit, splitCSV(includeTypesRaw), isPlayed, mask), nil
-	})
+		return h.buildLatestPayload(reqSnap.WithContext(ctx), pSnap, visibleIDs, parentID, limit, includeTypesRaw, isPlayed, mask)
+	}
+	delegated := caller == nil || p == nil || caller.User == nil || p.User == nil || caller.User.ID != p.User.ID
+	if mustBypassSharedDTOCache(p, mask, delegated) {
+		h.writeDirectJSON(c, ctx, hook, build)
+		return
+	}
+	h.handleCachedJSON(c, ctx, cacheKey, kerr, hotCacheTTL, hook, build)
 }
 
 func (h *Handler) GetResume(c *gin.Context) {
-	p := getPrincipal(c)
+	caller := getPrincipal(c)
 	uidScope := c.Param("userId")
 	if uidScope == "" {
 		uidScope = queryCI(c, "UserId")
 	}
-	if uidScope != "" && !h.checkUserScope(c, p, uidScope) {
+	resolvedP, ok := h.resolveScopedPrincipal(c, caller, uidScope)
+	if !ok {
 		return
 	}
+	p := resolvedP
 	// Continue Watching is per-user state; API-key callers must still resolve the
 	// scoped user or every resume entry disappears for them.
-	p = h.principalWithScopedUser(p, uidScope)
 	if p == nil || p.User == nil {
 		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
 	}
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if len(visibleIDs) == 0 {
 		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
@@ -1485,28 +1608,40 @@ func (h *Handler) GetResume(c *gin.Context) {
 	if mask.MediaSources {
 		originSuffix = ":" + playback.PublicOrigin(c.Request, h.cfg.Server.PublicURL)
 	}
-	cacheKey := dtoCacheVersion + ":resume:" + h.db.GetLibraryRevision() + ":" + h.getUserDataRev(c.Request.Context(), p.User.ID) + ":" + p.User.ID + ":" + visibleIDsHash(visibleIDs) + ":" + parentID + ":" + strconv.Itoa(startIndex) + ":" + strconv.Itoa(limit) + ":" + includeTypesRaw + ":" + excludeTypesRaw + ":" + mediaTypesRaw + ":" + includeNextUpRaw + ":" + mask.cacheKey() + ":" + strconv.FormatBool(filmlyMode) + originSuffix
-	h.writeCachedJSON(c, cacheKey, hotCacheTTL, func() (any, error) {
-		out, total := h.buildResumeDTOsWithOpts(c.Request, p, visibleIDs, resumeQueryOpts{
-			ParentID:     parentID,
-			IncludeTypes: splitCSV(includeTypesRaw),
-			ExcludeTypes: splitCSV(excludeTypesRaw),
-			MediaTypes:   splitCSV(mediaTypesRaw),
-			StartIndex:   startIndex,
-			Limit:        limit,
-			Mask:         mask,
-			HasMask:      true,
-			SkipNextUp:   skipNextUp,
-		})
-		if filmlyMode {
-			applyFilmlyResumeCompatibility(out)
-		}
-		return gin.H{
-			"Items":            out,
-			"TotalRecordCount": total,
-			"StartIndex":       startIndex,
-		}, nil
-	})
+	start := time.Now()
+	opts := resumeQueryOpts{
+		ParentID:     parentID,
+		IncludeTypes: splitCSV(includeTypesRaw),
+		ExcludeTypes: splitCSV(excludeTypesRaw),
+		MediaTypes:   splitCSV(mediaTypesRaw),
+		StartIndex:   startIndex,
+		Limit:        limit,
+		Mask:         mask,
+		HasMask:      true,
+		SkipNextUp:   skipNextUp,
+	}
+	ctx, _, snapErr := h.captureCacheSnapshot(c.Request.Context(), p, p.User.ID)
+	if snapErr != nil {
+		ctx = progress.WithRuleSnapshot(c.Request.Context(), progress.LoadRule(h.db))
+	}
+	cacheKey, kerr := h.resumeCacheKey(ctx, p, p.User.ID, visibleIDs, parentID, startIndex, limit, includeTypesRaw, excludeTypesRaw, mediaTypesRaw, includeNextUpRaw, mask, filmlyMode, originSuffix)
+	if snapErr != nil {
+		kerr = snapErr
+	}
+	pSnap := freezePrincipal(p)
+	reqSnap := freezeRequest(c.Request)
+	hook := func(raw []byte) {
+		addServerTiming(c, "resume", time.Since(start))
+	}
+	build := func(ctx context.Context) (any, error) {
+		return h.buildResumePayload(reqSnap.WithContext(ctx), pSnap, visibleIDs, opts, filmlyMode)
+	}
+	delegated := caller == nil || p == nil || caller.User == nil || p.User == nil || caller.User.ID != p.User.ID
+	if mustBypassSharedDTOCache(p, mask, delegated) {
+		h.writeDirectJSON(c, ctx, hook, build)
+		return
+	}
+	h.handleCachedJSON(c, ctx, cacheKey, kerr, hotCacheTTL, hook, build)
 }
 
 func (h *Handler) GetSeasons(c *gin.Context) {
@@ -1515,13 +1650,24 @@ func (h *Handler) GetSeasons(c *gin.Context) {
 	if uidScope == "" {
 		uidScope = queryCI(c, "UserId")
 	}
-	if uidScope != "" && !h.checkUserScope(c, p, uidScope) {
+	resolvedP, ok := h.resolveScopedPrincipal(c, p, uidScope)
+	if !ok {
 		return
 	}
+	p = resolvedP
 	seriesID := c.Param("seriesId")
 	series := h.getItemByID(seriesID)
 	if series == nil || !h.auth.CanAccessLibrary(p, series.LibraryID) {
 		jsonErr(c, http.StatusNotFound, "series not found")
+		return
+	}
+	visibleIDs, verr := h.auth.VisibleLibraryIDs(p)
+	if verr != nil {
+		jsonErr(c, http.StatusInternalServerError, verr.Error())
+		return
+	}
+	if len(visibleIDs) == 0 {
+		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
 	}
 	startIndex := queryIntCI(c, "StartIndex", 0)
@@ -1532,12 +1678,23 @@ func (h *Handler) GetSeasons(c *gin.Context) {
 	if limit <= 0 || limit > 2000 {
 		limit = 500
 	}
-	q := h.db.Read().Model(&model.Item{}).Where("series_id = ? AND type = ? AND soft_deleted_at IS NULL", seriesID, "Season")
+	q := h.db.Read().Model(&model.Item{}).
+		Where("series_id = ? AND type = ? AND soft_deleted_at IS NULL AND library_id IN ?", seriesID, "Season", visibleIDs)
 	var total int64
-	_ = q.Count(&total).Error
+	if err := q.Session(&gorm.Session{}).Count(&total).Error; err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	var seasons []model.Item
-	_ = q.Order("season_num ASC").Offset(startIndex).Limit(limit).Find(&seasons).Error
-	out := h.itemsToDTOsWithMask(c.Request, p, seasons, parseDTOFields(queryAllCI(c, "Fields")))
+	if err := q.Session(&gorm.Session{}).Order("season_num ASC").Offset(startIndex).Limit(limit).Find(&seasons).Error; err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out, derr := h.itemsToDTOsWithMaskErr(c.Request, p, seasons, parseDTOFields(queryAllCI(c, "Fields")))
+	if derr != nil {
+		jsonErr(c, http.StatusInternalServerError, derr.Error())
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"Items": out, "TotalRecordCount": total, "StartIndex": startIndex})
 }
 
@@ -1547,7 +1704,18 @@ func (h *Handler) GetEpisodes(c *gin.Context) {
 	if uidScope == "" {
 		uidScope = queryCI(c, "UserId")
 	}
-	if uidScope != "" && !h.checkUserScope(c, p, uidScope) {
+	resolvedP, ok := h.resolveScopedPrincipal(c, p, uidScope)
+	if !ok {
+		return
+	}
+	p = resolvedP
+	visibleIDs, verr := h.auth.VisibleLibraryIDs(p)
+	if verr != nil {
+		jsonErr(c, http.StatusInternalServerError, verr.Error())
+		return
+	}
+	if len(visibleIDs) == 0 {
+		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
 	}
 
@@ -1565,7 +1733,7 @@ func (h *Handler) GetEpisodes(c *gin.Context) {
 			jsonErr(c, http.StatusNotFound, "season not found")
 			return
 		}
-		q = h.db.Read().Model(&model.Item{}).Where("season_id = ? AND type = ? AND soft_deleted_at IS NULL", seasonItem.ID, "Episode")
+		q = h.db.Read().Model(&model.Item{}).Where("season_id = ? AND type = ? AND soft_deleted_at IS NULL AND library_id IN ?", seasonItem.ID, "Episode", visibleIDs)
 	} else {
 		target := h.getItemByID(pathID)
 		if target == nil || !h.auth.CanAccessLibrary(p, target.LibraryID) {
@@ -1574,17 +1742,17 @@ func (h *Handler) GetEpisodes(c *gin.Context) {
 		}
 		switch target.Type {
 		case "Season":
-			q = h.db.Read().Model(&model.Item{}).Where("season_id = ? AND type = ? AND soft_deleted_at IS NULL", target.ID, "Episode")
+			q = h.db.Read().Model(&model.Item{}).Where("season_id = ? AND type = ? AND soft_deleted_at IS NULL AND library_id IN ?", target.ID, "Episode", visibleIDs)
 		case "Episode":
 			if target.SeasonID != "" {
-				q = h.db.Read().Model(&model.Item{}).Where("season_id = ? AND type = ? AND soft_deleted_at IS NULL", target.SeasonID, "Episode")
+				q = h.db.Read().Model(&model.Item{}).Where("season_id = ? AND type = ? AND soft_deleted_at IS NULL AND library_id IN ?", target.SeasonID, "Episode", visibleIDs)
 			} else if target.SeriesID != "" {
-				q = h.db.Read().Model(&model.Item{}).Where("series_id = ? AND type = ? AND soft_deleted_at IS NULL", target.SeriesID, "Episode")
+				q = h.db.Read().Model(&model.Item{}).Where("series_id = ? AND type = ? AND soft_deleted_at IS NULL AND library_id IN ?", target.SeriesID, "Episode", visibleIDs)
 			} else {
-				q = h.db.Read().Model(&model.Item{}).Where("id = ? AND soft_deleted_at IS NULL", target.ID)
+				q = h.db.Read().Model(&model.Item{}).Where("id = ? AND soft_deleted_at IS NULL AND library_id IN ?", target.ID, visibleIDs)
 			}
 		default:
-			q = h.db.Read().Model(&model.Item{}).Where("series_id = ? AND type = ? AND soft_deleted_at IS NULL", target.ID, "Episode")
+			q = h.db.Read().Model(&model.Item{}).Where("series_id = ? AND type = ? AND soft_deleted_at IS NULL AND library_id IN ?", target.ID, "Episode", visibleIDs)
 			if snum := queryCI(c, "Season"); snum != "" {
 				if n, err := strconv.Atoi(snum); err == nil {
 					q = q.Where("season_num = ?", n)
@@ -1601,34 +1769,49 @@ func (h *Handler) GetEpisodes(c *gin.Context) {
 		limit = 2000
 	}
 	var total int64
-	_ = q.Count(&total).Error
+	if err := q.Session(&gorm.Session{}).Count(&total).Error; err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	var eps []model.Item
 	epOrder := "season_num ASC, episode_num ASC, LOWER(sort_name) ASC, id ASC"
 	if containsCI(splitCSV(queryAllCI(c, "SortBy")), "Random") {
 		epOrder = "RANDOM()"
 	}
-	_ = q.Order(epOrder).Offset(startIndex).Limit(limit).Find(&eps).Error
-	out := h.itemsToDTOsWithMask(c.Request, p, eps, parseDTOFields(queryAllCI(c, "Fields")))
+	if err := q.Session(&gorm.Session{}).Order(epOrder).Offset(startIndex).Limit(limit).Find(&eps).Error; err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out, derr := h.itemsToDTOsWithMaskErr(c.Request, p, eps, parseDTOFields(queryAllCI(c, "Fields")))
+	if derr != nil {
+		jsonErr(c, http.StatusInternalServerError, derr.Error())
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"Items": out, "TotalRecordCount": total, "StartIndex": startIndex})
 }
 
 func (h *Handler) GetNextUp(c *gin.Context) {
-	p := getPrincipal(c)
+	caller := getPrincipal(c)
 	uidScope := c.Param("userId")
 	if uidScope == "" {
 		uidScope = queryCI(c, "UserId")
 	}
-	if uidScope != "" && !h.checkUserScope(c, p, uidScope) {
+	resolvedP, ok := h.resolveScopedPrincipal(c, caller, uidScope)
+	if !ok {
 		return
 	}
+	p := resolvedP
 	// Next Up is per-user state; resolve the scoped user for API-key principals
 	// the same way GetResume does, otherwise integrations see an empty rail.
-	p = h.principalWithScopedUser(p, uidScope)
 	if p == nil || p.User == nil {
 		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
 	}
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if len(visibleIDs) == 0 {
 		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
@@ -1649,20 +1832,39 @@ func (h *Handler) GetNextUp(c *gin.Context) {
 	if mask.MediaSources {
 		originSuffix = ":" + playback.PublicOrigin(c.Request, h.cfg.Server.PublicURL)
 	}
-	cacheKey := dtoCacheVersion + ":nextup:" + h.db.GetLibraryRevision() + ":" + h.getUserDataRev(c.Request.Context(), p.User.ID) + ":" + p.User.ID + ":" + visibleIDsHash(visibleIDs) + ":" + parentID + ":" + seriesID + ":" + strconv.Itoa(startIndex) + ":" + strconv.Itoa(limit) + ":" + mask.cacheKey() + originSuffix
-	h.writeCachedJSON(c, cacheKey, hotCacheTTL, func() (any, error) {
-		out, total := h.buildNextUpDTOsPagedMask(c.Request, p, visibleIDs, parentID, seriesID, startIndex, limit, mask)
-		return gin.H{"Items": out, "TotalRecordCount": total, "StartIndex": startIndex}, nil
-	})
+	start := time.Now()
+	ctx, _, snapErr := h.captureCacheSnapshot(c.Request.Context(), p, p.User.ID)
+	if snapErr != nil {
+		ctx = progress.WithRuleSnapshot(c.Request.Context(), progress.LoadRule(h.db))
+	}
+	cacheKey, kerr := h.nextUpCacheKey(ctx, p, p.User.ID, visibleIDs, parentID, seriesID, startIndex, limit, mask, originSuffix)
+	if snapErr != nil {
+		kerr = snapErr
+	}
+	pSnap := freezePrincipal(p)
+	reqSnap := freezeRequest(c.Request)
+	hook := func(raw []byte) {
+		addServerTiming(c, "nextup", time.Since(start))
+	}
+	build := func(ctx context.Context) (any, error) {
+		return h.buildNextUpPayload(reqSnap.WithContext(ctx), pSnap, visibleIDs, parentID, seriesID, startIndex, limit, mask)
+	}
+	delegated := caller == nil || p == nil || caller.User == nil || p.User == nil || caller.User.ID != p.User.ID
+	if mustBypassSharedDTOCache(p, mask, delegated) {
+		h.writeDirectJSON(c, ctx, hook, build)
+		return
+	}
+	h.handleCachedJSON(c, ctx, cacheKey, kerr, hotCacheTTL, hook, build)
 }
 
 func (h *Handler) GetSimilar(c *gin.Context) {
-	p := getPrincipal(c)
+	caller := getPrincipal(c)
 	uidScope := c.Param("userId")
 	if uidScope == "" {
 		uidScope = queryCI(c, "UserId")
 	}
-	if uidScope != "" && !h.checkUserScope(c, p, uidScope) {
+	p, ok := h.resolveScopedPrincipal(c, caller, uidScope)
+	if !ok {
 		return
 	}
 	itemID := c.Param("itemId")
@@ -1674,7 +1876,11 @@ func (h *Handler) GetSimilar(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
 	}
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if len(visibleIDs) == 0 {
 		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
@@ -1694,13 +1900,40 @@ func (h *Handler) GetSimilar(c *gin.Context) {
 		uid = p.User.ID
 	}
 	excludeParam := queryAllCI(c, "ExcludeItemIds")
-	simCacheKey := dtoCacheVersion + ":similar:" + h.db.GetLibraryRevision() + ":" + h.getUserDataRev(c.Request.Context(), uid) + ":" + uid + ":" + visibleIDsHash(visibleIDs) + ":" + item.ID + ":" + strconv.Itoa(limit) + ":" + excludeParam + ":" + mask.cacheKey()
-	h.writeCachedJSON(c, simCacheKey, hotCacheTTL, func() (any, error) {
-		return h.buildSimilarResponse(c.Request, p, item, visibleIDs, limit, splitCSV(excludeParam), mask), nil
-	})
+	ctx, _, snapErr := h.captureCacheSnapshot(c.Request.Context(), p, uid)
+	if snapErr != nil {
+		ctx = progress.WithRuleSnapshot(c.Request.Context(), progress.LoadRule(h.db))
+	}
+	snap, snapKeyErr := h.snapshotForKeys(ctx, p, uid)
+	if snapErr != nil {
+		snapKeyErr = snapErr
+	}
+	simCacheKey := ""
+	if snapKeyErr == nil {
+		simCacheKey = dtoCacheVersion + ":similar:" + snap.LibraryRev + ":" + snap.UserRev + ":" + uid + ":" + visibleIDsHash(visibleIDs) + ":" + snap.PolicyFP + ":" + snap.RuleVer + ":" + item.ID + ":" + strconv.Itoa(limit) + ":" + excludeParam + ":" + mask.cacheKey()
+	}
+	pSnap := freezePrincipal(p)
+	reqSnap := freezeRequest(c.Request)
+	build := func(bctx context.Context) (any, error) {
+		return h.buildSimilarResponseE(reqSnap.WithContext(bctx), pSnap, item, visibleIDs, limit, splitCSV(excludeParam), mask)
+	}
+	delegated := caller == nil || p == nil || caller.User == nil || p.User == nil || caller.User.ID != p.User.ID
+	if mustBypassSharedDTOCache(p, mask, delegated) {
+		h.writeDirectJSON(c, ctx, nil, build)
+		return
+	}
+	h.handleCachedJSON(c, ctx, simCacheKey, snapKeyErr, hotCacheTTL, nil, build)
 }
 
 func (h *Handler) buildSimilarResponse(r *http.Request, p *auth.Principal, item *model.Item, visibleIDs []string, limit int, extraExclude []string, mask dtoFieldMask) gin.H {
+	out, _ := h.buildSimilarResponseE(r, p, item, visibleIDs, limit, extraExclude, mask)
+	if out == nil {
+		return gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0}
+	}
+	return out
+}
+
+func (h *Handler) buildSimilarResponseE(r *http.Request, p *auth.Principal, item *model.Item, visibleIDs []string, limit int, extraExclude []string, mask dtoFieldMask) (gin.H, error) {
 	// Emby official behavior: Episode and Season detail pages recommend similar Series (never Episodes/Seasons),
 	// and always exclude the episode's/season's own parent Series.
 	targetItem := item
@@ -1711,6 +1944,11 @@ func (h *Handler) buildSimilarResponse(r *http.Request, p *auth.Principal, item 
 			targetItem = series
 		}
 	}
+	ctx := context.Background()
+	if r != nil {
+		ctx = r.Context()
+	}
+	rdb := h.db.Read().WithContext(ctx)
 
 	preferLibID := item.LibraryID
 	if targetItem != nil && targetItem.LibraryID != "" {
@@ -1722,11 +1960,17 @@ func (h *Handler) buildSimilarResponse(r *http.Request, p *auth.Principal, item 
 	// - When viewing an item inside a hidden/excluded library, keep recommendations strictly within that same library.
 	var userCfg UserConfiguration
 	if p != nil && p.User != nil {
-		userCfg = h.loadUserConfig(p.User.ID)
+		cfg, cfgErr := h.loadUserConfigCtx(ctx, p.User.ID)
+		if cfgErr != nil {
+			return nil, cfgErr
+		}
+		userCfg = cfg
 	}
 	myMediaExc := idSliceToSet(userCfg.MyMediaExcludes)
 	var visibleLibs []model.Library
-	_ = h.db.Read().Select("id, hidden, show_in_my_media").Where("id IN ?", visibleIDs).Find(&visibleLibs).Error
+	if err := rdb.Select("id, hidden, show_in_my_media").Where("id IN ?", visibleIDs).Find(&visibleLibs).Error; err != nil {
+		return nil, err
+	}
 	isLibHidden := func(l model.Library) bool {
 		return l.Hidden || !l.ShowInMyMedia || myMediaExc[l.ID]
 	}
@@ -1766,15 +2010,16 @@ func (h *Handler) buildSimilarResponse(r *http.Request, p *auth.Principal, item 
 	playedSet := map[string]bool{}
 	if hidePlayed {
 		var playedIDs []string
-		_ = h.db.Read().Model(&model.UserData{}).
+		if err := rdb.Model(&model.UserData{}).
 			Where("user_id = ? AND played = ?", p.User.ID, true).
-			Pluck("item_id", &playedIDs).Error
+			Pluck("item_id", &playedIDs).Error; err != nil {
+			return nil, err
+		}
 		for _, pid := range playedIDs {
 			playedSet[pid] = true
 		}
 	}
 
-	rdb := h.db.Read()
 	scores := make(map[string]int, 128)
 	genreMatchCounts := make(map[string]int, 128)
 	addScore := func(id string, delta int) {
@@ -1788,15 +2033,19 @@ func (h *Handler) buildSimilarResponse(r *http.Request, p *auth.Principal, item 
 	if targetItem != nil {
 		// 1. Same BoxSet / Collection siblings (+120).
 		var boxIDs []string
-		_ = rdb.Model(&model.BoxSetItem{}).Where("item_id = ?", targetItem.ID).Pluck("box_set_id", &boxIDs).Error
+		if err := rdb.Model(&model.BoxSetItem{}).Where("item_id = ?", targetItem.ID).Pluck("box_set_id", &boxIDs).Error; err != nil {
+			return nil, err
+		}
 		if len(boxIDs) > 0 {
 			var siblingIDs []string
-			_ = rdb.Table("box_set_items bs").
+			if err := rdb.Table("box_set_items bs").
 				Select("DISTINCT bs.item_id").
 				Joins("JOIN items i ON i.id = bs.item_id").
 				Where("bs.box_set_id IN ? AND i.library_id IN ? AND i.type = ? AND i.id NOT IN ? AND i.soft_deleted_at IS NULL",
 					boxIDs, candidateLibIDs, targetType, excludeIDs).
-				Pluck("bs.item_id", &siblingIDs).Error
+				Pluck("bs.item_id", &siblingIDs).Error; err != nil {
+				return nil, err
+			}
 			for _, sid := range siblingIDs {
 				addScore(sid, 120)
 			}
@@ -1808,11 +2057,13 @@ func (h *Handler) buildSimilarResponse(r *http.Request, p *auth.Principal, item 
 			RoleType string
 		}
 		var tPeople []targetPersonRow
-		_ = rdb.Table("item_people").
+		if err := rdb.Table("item_people").
 			Select("person_id, role_type").
 			Where("item_id = ? AND role_type IN ?", targetItem.ID, []string{"Director", "Writer", "Actor", "GuestStar"}).
 			Order("sort_idx ASC, person_id ASC").
-			Scan(&tPeople).Error
+			Scan(&tPeople).Error; err != nil {
+			return nil, err
+		}
 		var directorIDs, writerIDs, actorIDs []string
 		seenP := map[string]bool{}
 		for _, tp := range tPeople {
@@ -1840,12 +2091,12 @@ func (h *Handler) buildSimilarResponse(r *http.Request, p *auth.Principal, item 
 			ItemID string
 			Cnt    int
 		}
-		scoreByPeople := func(personIDs []string, roles []string, weight int) {
+		scoreByPeople := func(personIDs []string, roles []string, weight int) error {
 			if len(personIDs) == 0 {
-				return
+				return nil
 			}
 			var hits []itemCntRow
-			_ = rdb.Table("item_people ip").
+			if err := rdb.Table("item_people ip").
 				Select("ip.item_id AS item_id, COUNT(DISTINCT ip.person_id) AS cnt").
 				Joins("JOIN items i ON i.id = ip.item_id").
 				Where("ip.person_id IN ? AND ip.role_type IN ? AND i.library_id IN ? AND i.type = ? AND i.id NOT IN ? AND i.soft_deleted_at IS NULL",
@@ -1853,21 +2104,32 @@ func (h *Handler) buildSimilarResponse(r *http.Request, p *auth.Principal, item 
 				Group("ip.item_id").
 				Order("cnt DESC").
 				Limit(200).
-				Scan(&hits).Error
+				Scan(&hits).Error; err != nil {
+				return err
+			}
 			for _, h := range hits {
 				addScore(h.ItemID, h.Cnt*weight)
 			}
+			return nil
 		}
-		scoreByPeople(directorIDs, []string{"Director"}, 50)
-		scoreByPeople(writerIDs, []string{"Writer"}, 25)
-		scoreByPeople(actorIDs, []string{"Actor", "GuestStar"}, 18)
+		if err := scoreByPeople(directorIDs, []string{"Director"}, 50); err != nil {
+			return nil, err
+		}
+		if err := scoreByPeople(writerIDs, []string{"Writer"}, 25); err != nil {
+			return nil, err
+		}
+		if err := scoreByPeople(actorIDs, []string{"Actor", "GuestStar"}, 18); err != nil {
+			return nil, err
+		}
 
 		// 3. Shared Tags (+20 each).
 		var targetTags []string
-		_ = rdb.Model(&model.ItemTag{}).Where("item_id = ?", targetItem.ID).Pluck("tag", &targetTags).Error
+		if err := rdb.Model(&model.ItemTag{}).Where("item_id = ?", targetItem.ID).Pluck("tag", &targetTags).Error; err != nil {
+			return nil, err
+		}
 		if len(targetTags) > 0 {
 			var hits []itemCntRow
-			_ = rdb.Table("item_tags it").
+			if err := rdb.Table("item_tags it").
 				Select("it.item_id AS item_id, COUNT(DISTINCT it.tag) AS cnt").
 				Joins("JOIN items i ON i.id = it.item_id").
 				Where("it.tag IN ? AND i.library_id IN ? AND i.type = ? AND i.id NOT IN ? AND i.soft_deleted_at IS NULL",
@@ -1875,17 +2137,21 @@ func (h *Handler) buildSimilarResponse(r *http.Request, p *auth.Principal, item 
 				Group("it.item_id").
 				Order("cnt DESC").
 				Limit(300).
-				Scan(&hits).Error
+				Scan(&hits).Error; err != nil {
+				return nil, err
+			}
 			for _, h := range hits {
 				addScore(h.ItemID, h.Cnt*20)
 			}
 		}
 
 		// 4. Shared Genres (+15 each, plus +10 exact-set bonus when >= 2 genres all match).
-		_ = rdb.Model(&model.ItemGenre{}).Where("item_id = ?", targetItem.ID).Pluck("genre", &targetGenres).Error
+		if err := rdb.Model(&model.ItemGenre{}).Where("item_id = ?", targetItem.ID).Pluck("genre", &targetGenres).Error; err != nil {
+			return nil, err
+		}
 		if len(targetGenres) > 0 {
 			var hits []itemCntRow
-			_ = rdb.Table("item_genres ig").
+			if err := rdb.Table("item_genres ig").
 				Select("ig.item_id AS item_id, COUNT(DISTINCT ig.genre) AS cnt").
 				Joins("JOIN items i ON i.id = ig.item_id").
 				Where("ig.genre IN ? AND i.library_id IN ? AND i.type = ? AND i.id NOT IN ? AND i.soft_deleted_at IS NULL",
@@ -1893,7 +2159,9 @@ func (h *Handler) buildSimilarResponse(r *http.Request, p *auth.Principal, item 
 				Group("ig.item_id").
 				Order(gorm.Expr("cnt DESC, CASE WHEN i.library_id = ? THEN 0 ELSE 1 END ASC, i.community_rating DESC", preferLibID)).
 				Limit(300).
-				Scan(&hits).Error
+				Scan(&hits).Error; err != nil {
+				return nil, err
+			}
 			for _, h := range hits {
 				genreMatchCounts[h.ItemID] = h.Cnt
 				bonus := h.Cnt * 15
@@ -1937,9 +2205,11 @@ func (h *Handler) buildSimilarResponse(r *http.Request, p *auth.Principal, item 
 			poolIDs[i] = r.id
 		}
 		var candidates []model.Item
-		_ = rdb.Model(&model.Item{}).
+		if err := rdb.Model(&model.Item{}).
 			Where("id IN ? AND library_id IN ? AND type = ? AND soft_deleted_at IS NULL", poolIDs, candidateLibIDs, targetType).
-			Find(&candidates).Error
+			Find(&candidates).Error; err != nil {
+			return nil, err
+		}
 
 		targetStudios := stringSetFromJSON(targetItem.StudiosJSON)
 		targetCountries := stringSetFromJSON(targetItem.ProductionLocationsJSON)
@@ -2023,14 +2293,19 @@ func (h *Handler) buildSimilarResponse(r *http.Request, p *auth.Principal, item 
 		if hidePlayed {
 			fbQ = fbQ.Where("NOT EXISTS (SELECT 1 FROM user_data ud WHERE ud.user_id = ? AND ud.item_id = items.id AND ud.played = ?)", p.User.ID, true)
 		}
-		_ = fbQ.Order("items.community_rating DESC, items.added_at DESC, items.id ASC").
+		if err := fbQ.Order("items.community_rating DESC, items.added_at DESC, items.id ASC").
 			Limit(rem).
-			Find(&fallback).Error
+			Find(&fallback).Error; err != nil {
+			return nil, err
+		}
 		rows = append(rows, fallback...)
 	}
 
-	out := h.itemsToDTOsWithMask(r, p, rows, mask)
-	return gin.H{"Items": out, "TotalRecordCount": len(out), "StartIndex": 0}
+	out, derr := h.itemsToDTOsWithMaskErr(r, p, rows, mask)
+	if derr != nil {
+		return nil, derr
+	}
+	return gin.H{"Items": out, "TotalRecordCount": len(out), "StartIndex": 0}, nil
 }
 
 func stringSetFromJSON(raw string) map[string]bool {
@@ -2118,10 +2393,16 @@ func (h *Handler) GetInstantMix(c *gin.Context) {
 	if uidScope == "" {
 		uidScope = queryCI(c, "UserId")
 	}
-	if uidScope != "" && !h.checkUserScope(c, p, uidScope) {
+	resolvedP, ok := h.resolveScopedPrincipal(c, p, uidScope)
+	if !ok {
 		return
 	}
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	p = resolvedP
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if len(visibleIDs) == 0 {
 		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
@@ -2176,7 +2457,6 @@ func (h *Handler) GetInstantMix(c *gin.Context) {
 			q = q.Where("items.library_id = ? AND items.type = ?", item.LibraryID, "Movie")
 		}
 	}
-
 	var rows []model.Item
 	_ = q.Order("RANDOM()").Limit(limit).Find(&rows).Error
 	out := h.itemsToDTOsWithMask(c.Request, p, rows, parseDTOFields(queryAllCI(c, "Fields")))
@@ -2185,16 +2465,34 @@ func (h *Handler) GetInstantMix(c *gin.Context) {
 
 func (h *Handler) GetCounts(c *gin.Context) {
 	p := getPrincipal(c)
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
-	cacheKey := dtoCacheVersion + ":counts:" + h.db.GetLibraryRevision() + ":" + visibleIDsHash(visibleIDs)
-	h.writeCachedJSON(c, cacheKey, hotCacheTTL, func() (any, error) {
-		return h.buildCounts(visibleIDs), nil
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ctx, _, snapErr := h.captureCacheSnapshot(c.Request.Context(), p, "")
+	if snapErr != nil {
+		ctx = progress.WithRuleSnapshot(c.Request.Context(), progress.LoadRule(h.db))
+	}
+	start := time.Now()
+	cacheKey, kerr := h.countsCacheKey(ctx, visibleIDs)
+	if snapErr != nil {
+		kerr = snapErr
+	}
+	h.handleCachedJSON(c, ctx, cacheKey, kerr, hotCacheTTL, func(raw []byte) {
+		addServerTiming(c, "counts", time.Since(start))
+	}, func(ctx context.Context) (any, error) {
+		return h.buildCounts(ctx, visibleIDs)
 	})
 }
 
 func (h *Handler) GetGenres(c *gin.Context) {
 	p := getPrincipal(c)
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	parentID := queryCI(c, "ParentId")
 	searchTerm := strings.TrimSpace(queryCI(c, "SearchTerm"))
 	nameStartsWith := strings.TrimSpace(queryCI(c, "NameStartsWith"))
@@ -2204,15 +2502,33 @@ func (h *Handler) GetGenres(c *gin.Context) {
 	limit := queryIntCI(c, "Limit", 0)
 
 	if searchTerm == "" && nameStartsWith == "" && sortBy == "" && sortOrder == "" && startIndex == 0 && limit == 0 {
-		cacheKey := dtoCacheVersion + ":genres:" + h.db.GetLibraryRevision() + ":" + visibleIDsHash(visibleIDs) + ":" + parentID
-		h.writeCachedJSON(c, cacheKey, hotCacheTTL, func() (any, error) {
-			names := h.collectGenreNames(visibleIDs, parentID)
+		ctx, _, snapErr := h.captureCacheSnapshot(c.Request.Context(), p, "")
+		if snapErr != nil {
+			ctx = progress.WithRuleSnapshot(c.Request.Context(), progress.LoadRule(h.db))
+		}
+		start := time.Now()
+		cacheKey, kerr := h.genresCacheKey(ctx, visibleIDs, parentID)
+		if snapErr != nil {
+			kerr = snapErr
+		}
+		h.handleCachedJSON(c, ctx, cacheKey, kerr, hotCacheTTL, func(raw []byte) {
+			addServerTiming(c, "genres", time.Since(start))
+		}, func(ctx context.Context) (any, error) {
+			names, err := h.collectGenreNames(ctx, visibleIDs, parentID)
+			if err != nil {
+				return nil, err
+			}
 			items := h.buildNameEntityDTOs("genre", "Genre", names)
 			return gin.H{"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}, nil
 		})
 		return
 	}
-	names := filterSortSlice(h.collectGenreNames(visibleIDs, parentID), searchTerm, nameStartsWith, sortBy, sortOrder)
+	allNames, gerr := h.collectGenreNames(c.Request.Context(), visibleIDs, parentID)
+	if gerr != nil {
+		jsonErr(c, http.StatusInternalServerError, gerr.Error())
+		return
+	}
+	names := filterSortSlice(allNames, searchTerm, nameStartsWith, sortBy, sortOrder)
 	page, total, start := slicePage(names, startIndex, limit)
 	items := h.buildNameEntityDTOs("genre", "Genre", page)
 	c.JSON(http.StatusOK, gin.H{"Items": items, "TotalRecordCount": total, "StartIndex": start})
@@ -2343,24 +2659,30 @@ func (h *Handler) parentLibraryID(visibleIDs []string, parentID string) string {
 	return ""
 }
 
-func (h *Handler) collectGenreNames(visibleIDs []string, parentID string) []string {
+func (h *Handler) collectGenreNames(ctx context.Context, visibleIDs []string, parentID string) ([]string, error) {
 	var names []string
 	if len(visibleIDs) > 0 {
-		gq := h.db.Read().Table("item_genres").
+		gq := h.db.Read().WithContext(ctx).Table("item_genres").
 			Select("DISTINCT item_genres.genre").
 			Joins("JOIN items ON items.id = item_genres.item_id").
 			Where("items.library_id IN ? AND items.soft_deleted_at IS NULL", visibleIDs)
 		if libID := h.parentLibraryID(visibleIDs, parentID); libID != "" {
 			gq = gq.Where("items.library_id = ?", libID)
 		}
-		_ = gq.Order("item_genres.genre ASC").Pluck("genre", &names).Error
+		if err := gq.Order("item_genres.genre ASC").Pluck("genre", &names).Error; err != nil {
+			return nil, err
+		}
 	}
-	return names
+	return names, nil
 }
 
 func (h *Handler) GetTags(c *gin.Context) {
 	p := getPrincipal(c)
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	parentID := queryCI(c, "ParentId")
 	searchTerm := strings.TrimSpace(queryCI(c, "SearchTerm"))
 	nameStartsWith := strings.TrimSpace(queryCI(c, "NameStartsWith"))
@@ -2370,33 +2692,55 @@ func (h *Handler) GetTags(c *gin.Context) {
 	limit := queryIntCI(c, "Limit", 0)
 
 	if searchTerm == "" && nameStartsWith == "" && sortBy == "" && sortOrder == "" && startIndex == 0 && limit == 0 {
-		cacheKey := dtoCacheVersion + ":tags:" + h.db.GetLibraryRevision() + ":" + visibleIDsHash(visibleIDs) + ":" + parentID
-		h.writeCachedJSON(c, cacheKey, hotCacheTTL, func() (any, error) {
-			names := h.collectTagNames(visibleIDs, parentID)
+		ctx, _, snapErr := h.captureCacheSnapshot(c.Request.Context(), p, "")
+		if snapErr != nil {
+			ctx = progress.WithRuleSnapshot(c.Request.Context(), progress.LoadRule(h.db))
+		}
+		cacheKey := ""
+		kerr := snapErr
+		if kerr == nil {
+			if snap, ok := cacheSnapshotFromCtx(ctx); ok {
+				cacheKey = dtoCacheVersion + ":tags:" + snap.LibraryRev + ":" + visibleIDsHash(visibleIDs) + ":" + parentID
+			} else {
+				kerr = fmt.Errorf("cache snapshot unavailable")
+			}
+		}
+		h.handleCachedJSON(c, ctx, cacheKey, kerr, hotCacheTTL, nil, func(ctx context.Context) (any, error) {
+			names, err := h.collectTagNames(ctx, visibleIDs, parentID)
+			if err != nil {
+				return nil, err
+			}
 			items := h.buildNameEntityDTOs("tag", "Tag", names)
 			return gin.H{"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}, nil
 		})
 		return
 	}
-	names := filterSortSlice(h.collectTagNames(visibleIDs, parentID), searchTerm, nameStartsWith, sortBy, sortOrder)
+	allNames, terr := h.collectTagNames(c.Request.Context(), visibleIDs, parentID)
+	if terr != nil {
+		jsonErr(c, http.StatusInternalServerError, terr.Error())
+		return
+	}
+	names := filterSortSlice(allNames, searchTerm, nameStartsWith, sortBy, sortOrder)
 	page, total, start := slicePage(names, startIndex, limit)
 	items := h.buildNameEntityDTOs("tag", "Tag", page)
 	c.JSON(http.StatusOK, gin.H{"Items": items, "TotalRecordCount": total, "StartIndex": start})
 }
 
-func (h *Handler) collectTagNames(visibleIDs []string, parentID string) []string {
+func (h *Handler) collectTagNames(ctx context.Context, visibleIDs []string, parentID string) ([]string, error) {
 	var names []string
 	if len(visibleIDs) > 0 {
-		tq := h.db.Read().Table("item_tags").
+		tq := h.db.Read().WithContext(ctx).Table("item_tags").
 			Select("DISTINCT item_tags.tag").
 			Joins("JOIN items ON items.id = item_tags.item_id").
 			Where("items.library_id IN ? AND items.soft_deleted_at IS NULL", visibleIDs)
 		if libID := h.parentLibraryID(visibleIDs, parentID); libID != "" {
 			tq = tq.Where("items.library_id = ?", libID)
 		}
-		_ = tq.Order("item_tags.tag ASC").Pluck("tag", &names).Error
+		if err := tq.Order("item_tags.tag ASC").Pluck("tag", &names).Error; err != nil {
+			return nil, err
+		}
 	}
-	return names
+	return names, nil
 }
 
 func (h *Handler) buildNameEntityDTOs(prefix, itemType string, names []string) []map[string]any {
@@ -2472,28 +2816,42 @@ func slicePage(list []string, startIndex, limit int) ([]string, int, int) {
 
 func (h *Handler) GetFilters(c *gin.Context) {
 	p := getPrincipal(c)
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	parentID := queryCI(c, "ParentId")
 	isV2 := strings.HasSuffix(strings.ToLower(c.Request.URL.Path), "filters2")
-	cacheKey := dtoCacheVersion + ":filters:" + h.db.GetLibraryRevision() + ":" + visibleIDsHash(visibleIDs) + ":" + parentID + ":" + strconv.FormatBool(isV2)
-	h.writeCachedJSON(c, cacheKey, hotCacheTTL, func() (any, error) {
+	ctx, _, snapErr := h.captureCacheSnapshot(c.Request.Context(), p, "")
+	if snapErr != nil {
+		ctx = progress.WithRuleSnapshot(c.Request.Context(), progress.LoadRule(h.db))
+	}
+	start := time.Now()
+	cacheKey, kerr := h.filtersCacheKey(ctx, visibleIDs, parentID, isV2)
+	if snapErr != nil {
+		kerr = snapErr
+	}
+	h.handleCachedJSON(c, ctx, cacheKey, kerr, hotCacheTTL, func(raw []byte) {
+		addServerTiming(c, "filters", time.Since(start))
+	}, func(ctx context.Context) (any, error) {
 		var genres []string
 		var tags []string
 		var ratings []string
 		var years []int
 		if len(visibleIDs) > 0 {
-			gq := h.db.Read().Table("item_genres").
+			gq := h.db.Read().WithContext(ctx).Table("item_genres").
 				Select("DISTINCT item_genres.genre").
 				Joins("JOIN items ON items.id = item_genres.item_id").
 				Where("items.library_id IN ? AND items.soft_deleted_at IS NULL", visibleIDs)
-			tq := h.db.Read().Table("item_tags").
+			tq := h.db.Read().WithContext(ctx).Table("item_tags").
 				Select("DISTINCT item_tags.tag").
 				Joins("JOIN items ON items.id = item_tags.item_id").
 				Where("items.library_id IN ? AND items.soft_deleted_at IS NULL", visibleIDs)
-			yq := h.db.Read().Model(&model.Item{}).
+			yq := h.db.Read().WithContext(ctx).Model(&model.Item{}).
 				Select("DISTINCT year").
 				Where("library_id IN ? AND soft_deleted_at IS NULL AND year > 0", visibleIDs)
-			rq := h.db.Read().Model(&model.Item{}).
+			rq := h.db.Read().WithContext(ctx).Model(&model.Item{}).
 				Select("DISTINCT official_rating").
 				Where("library_id IN ? AND soft_deleted_at IS NULL AND official_rating <> ''", visibleIDs)
 			if libID := h.parentLibraryID(visibleIDs, parentID); libID != "" {
@@ -2502,10 +2860,18 @@ func (h *Handler) GetFilters(c *gin.Context) {
 				yq = yq.Where("library_id = ?", libID)
 				rq = rq.Where("library_id = ?", libID)
 			}
-			_ = gq.Order("item_genres.genre ASC").Pluck("genre", &genres).Error
-			_ = tq.Order("item_tags.tag ASC").Pluck("tag", &tags).Error
-			_ = yq.Order("year DESC").Pluck("year", &years).Error
-			_ = rq.Order("official_rating ASC").Pluck("official_rating", &ratings).Error
+			if err := gq.Order("item_genres.genre ASC").Pluck("genre", &genres).Error; err != nil {
+				return nil, err
+			}
+			if err := tq.Order("item_tags.tag ASC").Pluck("tag", &tags).Error; err != nil {
+				return nil, err
+			}
+			if err := yq.Order("year DESC").Pluck("year", &years).Error; err != nil {
+				return nil, err
+			}
+			if err := rq.Order("official_rating ASC").Pluck("official_rating", &ratings).Error; err != nil {
+				return nil, err
+			}
 		}
 		if genres == nil {
 			genres = []string{}
@@ -2529,7 +2895,10 @@ func (h *Handler) GetFilters(c *gin.Context) {
 			for _, t := range tags {
 				tObjs = append(tObjs, map[string]any{"Name": t, "Id": stableNumericID("tag", t)})
 			}
-			studioNames := h.collectStudioNames(visibleIDs, parentID)
+			studioNames, sErr := h.collectStudioNames(ctx, visibleIDs, parentID)
+			if sErr != nil {
+				return nil, sErr
+			}
 			sObjs := make([]map[string]any, 0, len(studioNames))
 			for _, st := range studioNames {
 				sObjs = append(sObjs, map[string]any{"Name": st, "Id": stableNumericID("studio", st)})
@@ -2644,12 +3013,8 @@ func (h *Handler) GetItemImage(c *gin.Context) {
 				return
 			}
 			// Fallback to latest item's Primary image in that library.
-			var firstImg model.ItemImage
-			err := h.db.Read().Table("item_images").
-				Joins("JOIN items ON items.id = item_images.item_id").
-				Where("items.library_id = ? AND items.soft_deleted_at IS NULL AND item_images.kind = ?", lib.ID, "Primary").
-				Order("items.added_at DESC").
-				First(&firstImg).Error
+			firstImg, ferr := h.firstPrimaryImageForLibrary(lib.ID)
+			err := ferr
 			if err == nil && (firstImg.SourceType == "local" || firstImg.SourceType == "extracted" || firstImg.SourceType == "upload") {
 				h.serveLocalImage(c, firstImg.SourceRef, firstImg.Tag, maxWidth, maxHeight, quality)
 				return
@@ -2740,7 +3105,11 @@ func (h *Handler) GetItemImage(c *gin.Context) {
 
 func (h *Handler) GetPersons(c *gin.Context) {
 	p := getPrincipal(c)
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if len(visibleIDs) == 0 {
 		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
@@ -3157,12 +3526,38 @@ func (h *Handler) GetSubtitleStream(c *gin.Context) {
 // --- Playback & Progress ---
 
 func (h *Handler) PlaybackInfo(c *gin.Context) {
-	p := getPrincipal(c)
+	caller := getPrincipal(c)
 	uidScope := c.Param("userId")
 	if uidScope == "" {
 		uidScope = queryCI(c, "UserId")
 	}
-	if uidScope != "" && !h.checkUserScope(c, p, uidScope) {
+	p, ok := h.resolveScopedPrincipal(c, caller, uidScope)
+	if !ok {
+		return
+	}
+	if caller == nil || p == nil {
+		jsonErr(c, http.StatusUnauthorized, "user token required")
+		return
+	}
+	// An authenticated server API key with no explicit UserId scope keeps its
+	// own API-key authorization: p == caller and p.User legitimately stays
+	// nil. Any other caller must resolve to a concrete target user;
+	// resolveScopedPrincipal above already turns an unknown explicit UserId
+	// into 404 and an unauthorized cross-user scope into 403 before we get
+	// here, so it never falls back to the global/admin principal.
+	apiKeyNoUserScope := p.IsAPIKey && p.User == nil && strings.TrimSpace(uidScope) == ""
+	if !apiKeyNoUserScope && p.User == nil {
+		jsonErr(c, http.StatusUnauthorized, "user token required")
+		return
+	}
+	if !caller.IsAPIKey && caller.User == nil {
+		jsonErr(c, http.StatusUnauthorized, "user token required")
+		return
+	}
+	// Independently constrain the caller credential and the resolved target
+	// policy: a delegated request must be playback-permitted for both.
+	if !p.Policy.AllowPlayback || (!caller.IsAPIKey && !caller.Policy.AllowPlayback) {
+		jsonErr(c, http.StatusForbidden, "playback not permitted")
 		return
 	}
 	itemID := c.Param("itemId")
@@ -3202,9 +3597,12 @@ func (h *Handler) PlaybackInfo(c *gin.Context) {
 	}
 
 	enhCfg := h.enhanceConfig()
-	resp := h.playback.BuildPlaybackInfoWithSource(c.Request, p, item, "")
+	resp, pbErr := h.playback.BuildPlaybackInfoWithSourceE(c.Request.Context(), c.Request, p, item, "")
+	if pbErr != nil {
+		jsonErr(c, http.StatusInternalServerError, pbErr.Error())
+		return
+	}
 	sources, _ := resp["MediaSources"].([]map[string]any)
-
 	// Non-destructive cross-library virtual multi-version aggregation (strictly bounded by visibleIDs).
 	wantCrossLib := enhCfg.MergeMultiVersion &&
 		((item.Type == "Movie" && enhCfg.MergeMoviesScope == "global") ||
@@ -3214,24 +3612,31 @@ func (h *Handler) PlaybackInfo(c *gin.Context) {
 			peerIDs := enhance.FindCrossLibraryPeerIDs(h.db, visibleIDs, item)
 			if len(peerIDs) > 0 {
 				var peerItems []model.Item
-				if h.db.Read().Where("id IN ? AND soft_deleted_at IS NULL", peerIDs).Find(&peerItems).Error == nil {
-					seenSrc := make(map[string]bool, len(sources))
-					for _, ms := range sources {
-						if sid, ok := ms["Id"].(string); ok && sid != "" {
+				if err := h.db.Read().WithContext(c.Request.Context()).Where("id IN ? AND soft_deleted_at IS NULL", peerIDs).Find(&peerItems).Error; err != nil {
+					jsonErr(c, http.StatusInternalServerError, err.Error())
+					return
+				}
+				seenSrc := make(map[string]bool, len(sources))
+				for _, ms := range sources {
+					if sid, ok := ms["Id"].(string); ok && sid != "" {
+						seenSrc[sid] = true
+					}
+				}
+				for i := range peerItems {
+					pmsList, pmsErr := h.playback.BuildMediaSourcesE(c.Request.Context(), c.Request, p, &peerItems[i])
+					if pmsErr != nil {
+						jsonErr(c, http.StatusInternalServerError, pmsErr.Error())
+						return
+					}
+					for _, pms := range pmsList {
+						sid, _ := pms["Id"].(string)
+						if sid != "" && seenSrc[sid] {
+							continue
+						}
+						if sid != "" {
 							seenSrc[sid] = true
 						}
-					}
-					for i := range peerItems {
-						for _, pms := range h.playback.BuildMediaSources(c.Request, p, &peerItems[i]) {
-							sid, _ := pms["Id"].(string)
-							if sid != "" && seenSrc[sid] {
-								continue
-							}
-							if sid != "" {
-								seenSrc[sid] = true
-							}
-							sources = append(sources, pms)
-						}
+						sources = append(sources, pms)
 					}
 				}
 			}
@@ -3312,43 +3717,80 @@ type playbackEventBody struct {
 	EventName     string     `json:"EventName"`
 }
 
-func (h *Handler) resolvePlaybackRuntimeTicks(item *model.Item, body playbackEventBody) int64 {
+func (h *Handler) backfillRuntimeTicks(itemID string, rt int64) error {
+	if h == nil || h.db == nil || itemID == "" || rt <= 0 {
+		return nil
+	}
+	affected := false
+	txErr := h.db.Gorm.Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&model.Item{}).Where("id = ? AND runtime_ticks = 0", itemID).Update("runtime_ticks", rt)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil
+		}
+		affected = true
+		// Record the pending invalidation in the SAME transaction as the
+		// runtime_ticks write: if the immediate invalidation attempt below
+		// fails, this durable row survives for a later flush to retry --
+		// unlike relying on runtime_ticks still being 0, which it no longer is.
+		return progress.RecordPendingInvalidation(tx, itemID, "runtime")
+	})
+	if txErr != nil {
+		return txErr
+	}
+	if !affected {
+		return nil
+	}
+	return progress.FlushPendingInvalidations(h.db)
+}
+
+func (h *Handler) resolvePlaybackRuntimeTicks(item *model.Item, body playbackEventBody) (int64, error) {
 	if body.RunTimeTicks != nil && int64(*body.RunTimeTicks) > 0 {
 		rt := int64(*body.RunTimeTicks)
 		if item != nil && item.RuntimeTicks <= 0 {
 			item.RuntimeTicks = rt
-			_ = h.db.Gorm.Model(&model.Item{}).Where("id = ? AND runtime_ticks = 0", item.ID).Update("runtime_ticks", rt).Error
+			if err := h.backfillRuntimeTicks(item.ID, rt); err != nil {
+				return rt, err
+			}
 		}
-		return rt
+		return rt, nil
 	}
 	if item == nil {
-		return 0
+		return 0, nil
 	}
 	if item.RuntimeTicks > 0 {
-		return item.RuntimeTicks
+		return item.RuntimeTicks, nil
 	}
 	// Fallback to probed media_sources.duration_secs (matching playback.BuildMediaSourcesBatch)
 	// and backfill items.runtime_ticks so future completion checks have the duration immediately.
 	var durSecs float64
 	if msID := strings.TrimSpace(body.MediaSourceID); msID != "" {
 		var src model.MediaSource
-		if h.db.Read().Select("duration_secs").Where("id = ? AND item_id = ?", msID, item.ID).First(&src).Error == nil && src.DurationSecs > 0 {
+		if err := h.db.Read().Select("duration_secs").Where("id = ? AND item_id = ?", msID, item.ID).First(&src).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, err
+		} else if err == nil && src.DurationSecs > 0 {
 			durSecs = src.DurationSecs
 		}
 	}
 	if durSecs <= 0 {
 		var src model.MediaSource
-		if h.db.Read().Select("duration_secs").Where("item_id = ? AND duration_secs > 0", item.ID).Order("duration_secs DESC").First(&src).Error == nil && src.DurationSecs > 0 {
+		if err := h.db.Read().Select("duration_secs").Where("item_id = ? AND duration_secs > 0", item.ID).Order("duration_secs DESC").First(&src).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, err
+		} else if err == nil && src.DurationSecs > 0 {
 			durSecs = src.DurationSecs
 		}
 	}
 	if durSecs > 0 {
 		rt := int64(durSecs * 1e7)
 		item.RuntimeTicks = rt
-		_ = h.db.Gorm.Model(&model.Item{}).Where("id = ? AND runtime_ticks = 0", item.ID).Update("runtime_ticks", rt).Error
-		return rt
+		if err := h.backfillRuntimeTicks(item.ID, rt); err != nil {
+			return rt, err
+		}
+		return rt, nil
 	}
-	return 0
+	return 0, nil
 }
 
 func (h *Handler) ReportPlaying(c *gin.Context) {
@@ -3452,11 +3894,15 @@ func (h *Handler) handlePlaybackEvent(c *gin.Context, kind string) {
 		// it neither marks the item completed nor overwrites existing resume progress.
 	} else if hasPos && pos > 0 {
 		item := getItem()
-		runtime := h.resolvePlaybackRuntimeTicks(item, body)
+		runtime, rtErr := h.resolvePlaybackRuntimeTicks(item, body)
+		if rtErr != nil {
+			jsonErr(c, http.StatusInternalServerError, rtErr.Error())
+			return
+		}
 		if runtime <= 0 && h.mediainfo != nil && item != nil {
 			h.mediainfo.EnsurePlaybackMediaInfo(item, "playback_"+kind)
 		}
-		decision := classifyPlaybackPosition(pos, runtime, h.resumeThresholds())
+		decision := classifyPlaybackPosition(pos, runtime, h.resumeThresholdsCtx(progress.WithRuleSnapshot(c.Request.Context(), progress.LoadRule(h.db))))
 		switch decision {
 		case playbackDecisionCompleted:
 			playedToCompletion = true
@@ -3505,10 +3951,21 @@ func (h *Handler) handlePlaybackEvent(c *gin.Context, kind string) {
 	}
 
 	if shouldPersist {
-		_ = h.db.Gorm.Save(&ud).Error
-		h.bumpUserDataRev(c.Request.Context(), p.User.ID)
+		err := h.db.Gorm.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := progress.AcquireBarrier(tx); err != nil {
+				return err
+			}
+			if err := tx.Save(&ud).Error; err != nil {
+				return err
+			}
+			return nil
+		})
+		if err != nil {
+			jsonErr(c, http.StatusInternalServerError, err.Error())
+			return
+		}
+		h.refreshProgressForItem(c.Request.Context(), p.User.ID, body.ItemID)
 	}
-
 	if h.webhooks != nil {
 		var whEvent string
 		switch kind {
@@ -3560,6 +4017,44 @@ func (h *Handler) Capabilities(c *gin.Context) {
 
 // --- UserData, Played, Favorite, Resume ---
 
+// refreshProgressForItem incrementally repairs the materialized series state for
+// one item after a user_data write. Non-episode items are read live and no-op.
+func (h *Handler) refreshProgressForItem(ctx context.Context, userID, itemID string) {
+	if h == nil || h.progress == nil || userID == "" || itemID == "" {
+		return
+	}
+	_ = h.progress.RecomputeForItem(ctx, userID, itemID)
+}
+
+// progressItemSeriesKey resolves the series progress key for an item id at the handler layer.
+func progressItemSeriesKey(db *database.DB, itemID string) (string, error) {
+	if db == nil || itemID == "" {
+		return "", nil
+	}
+	var it model.Item
+	if err := db.Read().Select("id, type, series_id, season_id").Where("id = ?", itemID).First(&it).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", nil
+		}
+		return "", err
+	}
+	if it.Type == "Episode" {
+		if it.SeriesID != "" {
+			return it.SeriesID, nil
+		}
+		if it.SeasonID != "" {
+			var season model.Item
+			if err := db.Read().Select("id, series_id").Where("id = ?", it.SeasonID).First(&season).Error; err == nil && season.SeriesID != "" {
+				return season.SeriesID, nil
+			}
+			return "season:" + it.SeasonID, nil
+		}
+	}
+	if it.Type == "Series" {
+		return it.ID, nil
+	}
+	return "", nil
+}
 func (h *Handler) GetUserData(c *gin.Context) {
 	p := getPrincipal(c)
 	if !h.checkUserScope(c, p, c.Param("userId")) {
@@ -3632,8 +4127,20 @@ func (h *Handler) UpdateUserData(c *gin.Context) {
 		ud.LastPlayedAt = &now
 	}
 	ud.UpdatedAt = now
-	_ = h.db.Gorm.Save(ud).Error
-	h.bumpUserDataRev(c.Request.Context(), targetUser.ID)
+	err := h.db.Gorm.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := progress.AcquireBarrier(tx); err != nil {
+			return err
+		}
+		if err := tx.Save(ud).Error; err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	h.refreshProgressForItem(c.Request.Context(), targetUser.ID, itemID)
 	if h.webhooks != nil {
 		playedChanged := body.Played != nil && *body.Played != prevPlayed
 		favChanged := body.IsFavorite != nil && *body.IsFavorite != prevFav
@@ -3672,8 +4179,20 @@ func (h *Handler) SetPlayed(played bool) gin.HandlerFunc {
 			ud.LastPlayedAt = &now
 		}
 		ud.UpdatedAt = time.Now().UTC()
-		_ = h.db.Gorm.Save(ud).Error
-		h.bumpUserDataRev(c.Request.Context(), targetUser.ID)
+		err := h.db.Gorm.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := progress.AcquireBarrier(tx); err != nil {
+				return err
+			}
+			if err := tx.Save(ud).Error; err != nil {
+				return err
+			}
+			return nil
+		})
+		if err != nil {
+			jsonErr(c, http.StatusInternalServerError, err.Error())
+			return
+		}
+		h.refreshProgressForItem(c.Request.Context(), targetUser.ID, itemID)
 		if h.webhooks != nil && prevPlayed != played {
 			if item := h.getItemByID(itemID); item != nil {
 				h.webhooks.EmitPlayedStatus(played, targetUser, item, ud, webhookSessionFromPrincipal(c, p))
@@ -3695,8 +4214,20 @@ func (h *Handler) SetFavorite(fav bool) gin.HandlerFunc {
 		prevFav := ud.IsFavorite
 		ud.IsFavorite = fav
 		ud.UpdatedAt = time.Now().UTC()
-		_ = h.db.Gorm.Save(ud).Error
-		h.bumpUserDataRev(c.Request.Context(), targetUser.ID)
+		err := h.db.Gorm.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := progress.AcquireBarrier(tx); err != nil {
+				return err
+			}
+			if err := tx.Save(ud).Error; err != nil {
+				return err
+			}
+			return nil
+		})
+		if err != nil {
+			jsonErr(c, http.StatusInternalServerError, err.Error())
+			return
+		}
+		h.refreshProgressForItem(c.Request.Context(), targetUser.ID, itemID)
 		if h.webhooks != nil && prevFav != fav {
 			if item := h.getItemByID(itemID); item != nil {
 				h.webhooks.EmitFavorite(fav, targetUser, item, ud, webhookSessionFromPrincipal(c, p))
@@ -3744,8 +4275,20 @@ func (h *Handler) HideFromResume(c *gin.Context) {
 	ud := h.loadOrInitUserData(targetUser.ID, itemID)
 	ud.HideFromResume = hide
 	ud.UpdatedAt = time.Now().UTC()
-	_ = h.db.Gorm.Save(ud).Error
-	h.bumpUserDataRev(c.Request.Context(), targetUser.ID)
+	err := h.db.Gorm.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := progress.AcquireBarrier(tx); err != nil {
+			return err
+		}
+		if err := tx.Save(ud).Error; err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	h.refreshProgressForItem(c.Request.Context(), targetUser.ID, itemID)
 	c.JSON(http.StatusOK, userDataResponse(itemID, ud))
 }
 
@@ -3755,16 +4298,73 @@ func (h *Handler) ClearResume(c *gin.Context) {
 		jsonErr(c, http.StatusUnauthorized, "user token required")
 		return
 	}
+	ctx := c.Request.Context()
 	if itemID := c.Param("itemId"); itemID != "" {
-		_ = h.db.Gorm.Model(&model.UserData{}).
-			Where("user_id = ? AND item_id = ?", p.User.ID, itemID).
-			Updates(map[string]any{"position_ticks": 0, "hide_from_resume": false}).Error
+		seriesKey, serr := progressItemSeriesKey(h.db, itemID)
+		if serr != nil {
+			jsonErr(c, http.StatusInternalServerError, serr.Error())
+			return
+		}
+		err := h.db.Gorm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := progress.AcquireBarrier(tx); err != nil {
+				return err
+			}
+			now := time.Now().UTC()
+			res := tx.Model(&model.UserData{}).
+				Where("user_id = ? AND item_id = ?", p.User.ID, itemID).
+				Updates(map[string]any{
+					"position_ticks":   0,
+					"hide_from_resume": false,
+					"updated_at":       now,
+					"last_activity_at": gorm.Expr("COALESCE(last_played_at, ?)", now),
+				})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return nil
+			}
+			if seriesKey != "" {
+				return model.BumpUserGenerationDirtySeries(tx, p.User.ID, seriesKey)
+			}
+			// Movies/non-series rows still need a user data_revision bump so
+			// prewarmed Resume/WebHome/list caches are immediately invalidated.
+			return model.BumpUserGenerationDirtyItem(tx, p.User.ID, itemID)
+		})
+		if err != nil {
+			jsonErr(c, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if seriesKey != "" {
+			h.refreshProgressForItem(ctx, p.User.ID, itemID)
+		}
 	} else {
-		_ = h.db.Gorm.Model(&model.UserData{}).
-			Where("user_id = ?", p.User.ID).
-			Updates(map[string]any{"position_ticks": 0, "hide_from_resume": false}).Error
+		err := h.db.Gorm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := progress.AcquireBarrier(tx); err != nil {
+				return err
+			}
+			now := time.Now().UTC()
+			res := tx.Model(&model.UserData{}).
+				Where("user_id = ?", p.User.ID).
+				Updates(map[string]any{
+					"position_ticks":   0,
+					"hide_from_resume": false,
+					"updated_at":       now,
+					"last_activity_at": gorm.Expr("COALESCE(last_played_at, ?)", now),
+				})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return nil
+			}
+			return model.BumpUserGenerationDirty(tx, p.User.ID)
+		})
+		if err != nil {
+			jsonErr(c, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
-	h.bumpUserDataRev(c.Request.Context(), p.User.ID)
 	c.Status(http.StatusNoContent)
 }
 
@@ -3780,7 +4380,12 @@ func (h *Handler) ListUsersCompat(c *gin.Context) {
 	_ = h.db.Gorm.Order("created_at ASC").Find(&users).Error
 	out := make([]map[string]any, 0, len(users))
 	for i := range users {
-		out = append(out, h.userDTO(&users[i], h.auth.ResolvePolicy(&users[i])))
+		view, err := h.userDTO(c.Request.Context(), &users[i], h.auth.ResolvePolicy(&users[i]))
+		if err != nil {
+			jsonErr(c, http.StatusInternalServerError, err.Error())
+			return
+		}
+		out = append(out, view)
 	}
 	if strings.HasSuffix(strings.ToLower(c.Request.URL.Path), "/query") {
 		c.JSON(http.StatusOK, gin.H{"Items": out, "TotalRecordCount": len(out)})
@@ -3897,6 +4502,50 @@ func (h *Handler) SplitVersionsCompat(c *gin.Context) {
 // integrations authenticate with an API key only. Without this, those endpoints
 // returned an empty result for every API-key caller even though the scoped
 // user's state existed.
+// resolveScopedPrincipal resolves an explicit per-user scope (":userId" path
+// segment or UserId query parameter) into a concrete (principal, error) pair.
+// API-key callers keep their APIKeyID, admin callers may target any existing
+// user, regular users may only target themselves, missing users map to 404 and
+// DB failures map to 500. It never silently falls back to the higher-privilege
+// caller or to the global branch.
+func (h *Handler) resolveScopedPrincipal(c *gin.Context, p *auth.Principal, targetUserID string) (*auth.Principal, bool) {
+	targetUserID = strings.TrimSpace(targetUserID)
+	if p == nil {
+		jsonErr(c, http.StatusUnauthorized, "user token required")
+		return nil, false
+	}
+	if targetUserID == "" {
+		return p, true
+	}
+	if p.User != nil && p.User.ID == targetUserID {
+		return p, true
+	}
+	if !p.IsAPIKey && (p.User == nil || !p.User.IsAdmin) {
+		jsonErr(c, http.StatusForbidden, "cannot access another user's scope")
+		return nil, false
+	}
+	var u model.User
+	if err := h.db.Read().WithContext(c.Request.Context()).Where("id = ?", targetUserID).First(&u).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			jsonErr(c, http.StatusNotFound, "user not found")
+			return nil, false
+		}
+		jsonErr(c, http.StatusInternalServerError, "failed to load user")
+		return nil, false
+	}
+	return &auth.Principal{
+		User:     &u,
+		Token:    p.Token,
+		TokenID:  p.TokenID,
+		IsAPIKey: p.IsAPIKey,
+		APIKeyID: p.APIKeyID,
+		Client:   p.Client,
+		Policy:   h.auth.ResolvePolicy(&u),
+	}, true
+}
+
+// principalWithScopedUser is kept for legacy call sites; new code should use
+// resolveScopedPrincipal so errors are never silently swallowed.
 func (h *Handler) principalWithScopedUser(p *auth.Principal, scopedUserID string) *auth.Principal {
 	scopedUserID = strings.TrimSpace(scopedUserID)
 	if p == nil || scopedUserID == "" {
@@ -3911,15 +4560,10 @@ func (h *Handler) principalWithScopedUser(p *auth.Principal, scopedUserID string
 	if u == nil {
 		return p
 	}
-	return &auth.Principal{IsAPIKey: p.IsAPIKey, User: u, Policy: h.auth.ResolvePolicy(u)}
+	return &auth.Principal{IsAPIKey: p.IsAPIKey, APIKeyID: p.APIKeyID, User: u, Policy: h.auth.ResolvePolicy(u)}
 }
 
 // userByID loads a user record by identifier, returning nil when absent.
-//
-// API-key authenticated requests carry no user of their own, but several
-// per-user endpoints are scoped by an explicit userId in the path or query. This
-// resolves that scoped user so user-state queries (e.g. Continue Watching) run
-// against the requested user instead of short-circuiting to an empty result.
 func (h *Handler) userByID(userID string) *model.User {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
@@ -3932,15 +4576,10 @@ func (h *Handler) userByID(userID string) *model.User {
 	return &u
 }
 
+// checkUserScope legacy helper: delegates to resolveScopedPrincipal.
 func (h *Handler) checkUserScope(c *gin.Context, p *auth.Principal, targetUserID string) bool {
-	if targetUserID == "" || p == nil || p.IsAPIKey || (p.User != nil && p.User.IsAdmin) {
-		return true
-	}
-	if p.User == nil || p.User.ID != targetUserID {
-		jsonErr(c, http.StatusForbidden, "cannot access another user's scope")
-		return false
-	}
-	return true
+	_, ok := h.resolveScopedPrincipal(c, p, targetUserID)
+	return ok
 }
 
 // resolveUserWriteTarget authorizes a write against user-scoped playback state

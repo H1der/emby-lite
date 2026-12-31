@@ -538,10 +538,12 @@ func (s *Service) VisibleLibraryIDs(p *Principal) ([]string, error) {
 		return nil, nil
 	}
 	libRev := s.db.GetLibraryRevision()
-	cacheKey := fmt.Sprintf("%s:%d:api:%v", libRev, s.userEpoch.Load(), p.IsAPIKey)
+	targetUID := ""
 	if p.User != nil {
-		cacheKey = fmt.Sprintf("%s:%d:u:%s:%v:%v", libRev, s.userEpoch.Load(), p.User.ID, p.User.IsAdmin, p.Policy.CanViewHidden)
+		targetUID = p.User.ID
 	}
+	policyKey := fmt.Sprintf("%v:%v:%v:%v:%v:%v", p.Policy.AllowPlayback, p.Policy.AllowDownload, p.Policy.MaxDevices, p.Policy.MaxConcurrentStreams, p.Policy.CanViewHidden, p.User != nil && p.User.IsAdmin)
+	cacheKey := fmt.Sprintf("%s:%d:kind:api:%v:key:%s:uid:%s:policy:%s", libRev, s.userEpoch.Load(), p.IsAPIKey, p.APIKeyID, targetUID, policyKey)
 	now := time.Now()
 	s.memMu.RLock()
 	if cached, ok := s.visCache[cacheKey]; ok && now.Before(cached.expiresAt) {
@@ -556,7 +558,9 @@ func (s *Service) VisibleLibraryIDs(p *Principal) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.IsAPIKey || (p.User != nil && p.User.IsAdmin) {
+	// API keys without a scoped user remain server-admin equivalents; API keys
+	// scoped to a user are intersected with that user's own library ACL.
+	if p.User == nil && p.IsAPIKey {
 		ids := make([]string, 0, len(allLibs))
 		for _, l := range allLibs {
 			ids = append(ids, l.ID)
@@ -564,20 +568,36 @@ func (s *Service) VisibleLibraryIDs(p *Principal) ([]string, error) {
 		s.storeVisibleCache(cacheKey, ids, now)
 		return ids, nil
 	}
-
+	if p.User == nil {
+		return nil, nil
+	}
 	user := p.User
+	if user.IsAdmin {
+		ids := make([]string, 0, len(allLibs))
+		for _, l := range allLibs {
+			ids = append(ids, l.ID)
+		}
+		s.storeVisibleCache(cacheKey, ids, now)
+		return ids, nil
+	}
 	allowedSet := map[string]bool{}
 	hasExplicit := false
 
 	var userLibs []model.UserLibrary
-	if err := s.db.Read().Where("user_id = ?", user.ID).Find(&userLibs).Error; err == nil && len(userLibs) > 0 {
+	if err := s.db.Read().Where("user_id = ?", user.ID).Find(&userLibs).Error; err != nil {
+		return nil, fmt.Errorf("load user libraries: %w", err)
+	}
+	if len(userLibs) > 0 {
 		hasExplicit = true
 		for _, ul := range userLibs {
 			allowedSet[ul.LibraryID] = true
 		}
 	} else if user.PermissionGroupID != "" {
 		var groupLibs []model.GroupLibrary
-		if err := s.db.Read().Where("group_id = ?", user.PermissionGroupID).Find(&groupLibs).Error; err == nil && len(groupLibs) > 0 {
+		if err := s.db.Read().Where("group_id = ?", user.PermissionGroupID).Find(&groupLibs).Error; err != nil {
+			return nil, fmt.Errorf("load group libraries: %w", err)
+		}
+		if len(groupLibs) > 0 {
 			hasExplicit = true
 			for _, gl := range groupLibs {
 				allowedSet[gl.LibraryID] = true
@@ -585,9 +605,10 @@ func (s *Service) VisibleLibraryIDs(p *Principal) ([]string, error) {
 		}
 	}
 
+	canViewHidden := p.Policy.CanViewHidden
 	ids := make([]string, 0, len(allLibs))
 	for _, l := range allLibs {
-		if l.Hidden && !p.Policy.CanViewHidden {
+		if l.Hidden && !canViewHidden {
 			continue
 		}
 		if hasExplicit && !allowedSet[l.ID] {

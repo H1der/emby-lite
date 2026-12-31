@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { resolveLegacyAdminTab } from '../components/admin/adminMenu'
+import { resolveAuthorizedTarget } from './guard'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -207,17 +208,10 @@ const router = createRouter({
 router.beforeEach(async (to) => {
   const auth = useAuthStore()
   if (!auth.bootstrapped) await auth.bootstrap()
-  if (!auth.initialized) {
-    return to.name !== 'setup' ? { name: 'setup' } : true
-  }
-  if (to.name === 'setup') {
-    return auth.isAuthenticated ? { name: 'home' } : { name: 'login' }
-  }
-  if (!to.meta.public && !auth.isAuthenticated) {
-    return { name: 'login', query: { redirect: to.fullPath } }
-  }
-  if (to.meta.admin && !auth.isAdmin) return { name: 'home' }
-  return true
+  // Bootstrap still failing: App renders the failure/retry screen; keep the
+  // attempted target so a retry can re-evaluate it without guessing setup/login.
+  if (!auth.bootstrapped) return true
+  return resolveAuthorizedTarget(to, auth)
 })
 
 router.afterEach((to) => {

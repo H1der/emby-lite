@@ -79,21 +79,50 @@ func (s *Service) ShouldInterceptSTRMForRequest(r *http.Request, rawStrmURL stri
 
 // BuildMediaSources builds Emby-compatible MediaSources DTO list for an Item.
 func (s *Service) BuildMediaSources(r *http.Request, p *auth.Principal, item *model.Item) []map[string]any {
+	out, _ := s.BuildMediaSourcesE(requestContext(r), r, p, item)
+	return out
+}
+
+func (s *Service) BuildMediaSourcesE(ctx context.Context, r *http.Request, p *auth.Principal, item *model.Item) ([]map[string]any, error) {
 	if item == nil {
-		return []map[string]any{}
+		return []map[string]any{}, nil
 	}
-	res := s.BuildMediaSourcesBatch(r, p, []model.Item{*item})
+	res, err := s.BuildMediaSourcesBatchE(ctx, r, p, []model.Item{*item})
+	if err != nil {
+		return nil, err
+	}
 	if out, ok := res[item.ID]; ok {
-		return out
+		return out, nil
 	}
-	return []map[string]any{}
+	return []map[string]any{}, nil
+}
+
+func requestContext(r *http.Request) context.Context {
+	if r != nil && r.Context() != nil {
+		return r.Context()
+	}
+	return context.Background()
 }
 
 // BuildMediaSourcesBatch builds Emby-compatible MediaSources DTOs for multiple items in 2 batched queries.
 func (s *Service) BuildMediaSourcesBatch(r *http.Request, p *auth.Principal, items []model.Item) map[string][]map[string]any {
+	out, _ := s.BuildMediaSourcesBatchE(requestContext(r), r, p, items)
+	if out == nil {
+		return map[string][]map[string]any{}
+	}
+	return out
+}
+
+// BuildMediaSourcesBatchE is the error-propagating, context-bound batch builder.
+// Empty sources are a valid result; any query failure aborts so callers never
+// cache or publish a partial DTO.
+func (s *Service) BuildMediaSourcesBatchE(ctx context.Context, r *http.Request, p *auth.Principal, items []model.Item) (map[string][]map[string]any, error) {
 	result := make(map[string][]map[string]any, len(items))
 	if len(items) == 0 {
-		return result
+		return result, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	itemByID := make(map[string]*model.Item, len(items))
@@ -104,8 +133,11 @@ func (s *Service) BuildMediaSourcesBatch(r *http.Request, p *auth.Principal, ite
 	}
 
 	var sources []model.MediaSource
-	if err := s.db.Read().Where("item_id IN ?", itemIDs).Order("height DESC, bitrate DESC, file_size DESC, id ASC").Find(&sources).Error; err != nil || len(sources) == 0 {
-		return result
+	if err := s.db.Read().WithContext(ctx).Where("item_id IN ?", itemIDs).Order("height DESC, bitrate DESC, file_size DESC, id ASC").Find(&sources).Error; err != nil {
+		return nil, err
+	}
+	if len(sources) == 0 {
+		return result, nil
 	}
 
 	sourceCountByItem := make(map[string]int, len(items))
@@ -117,13 +149,17 @@ func (s *Service) BuildMediaSourcesBatch(r *http.Request, p *auth.Principal, ite
 
 	subsBySource := make(map[string][]model.MediaSubtitle, len(sourceIDs))
 	var allSubs []model.MediaSubtitle
-	if err := s.db.Read().Where("media_source_id IN ?", sourceIDs).Order("stream_index ASC").Find(&allSubs).Error; err == nil {
-		for _, sub := range allSubs {
-			subsBySource[sub.MediaSourceID] = append(subsBySource[sub.MediaSourceID], sub)
-		}
+	if err := s.db.Read().WithContext(ctx).Where("media_source_id IN ?", sourceIDs).Order("stream_index ASC").Find(&allSubs).Error; err != nil {
+		return nil, err
+	}
+	for _, sub := range allSubs {
+		subsBySource[sub.MediaSourceID] = append(subsBySource[sub.MediaSourceID], sub)
 	}
 
-	seriesNamesByItem := s.resolveEpisodeSeriesNames(items)
+	seriesNamesByItem, err := s.resolveEpisodeSeriesNamesE(ctx, items)
+	if err != nil {
+		return nil, err
+	}
 	for _, src := range sources {
 		item := itemByID[src.ItemID]
 		if item == nil {
@@ -273,7 +309,7 @@ func (s *Service) BuildMediaSourcesBatch(r *http.Request, p *auth.Principal, ite
 		}
 		result[item.ID] = append(result[item.ID], ms)
 	}
-	return result
+	return result, nil
 }
 
 func (s *Service) resolveMediaSourceDisplayPath(r *http.Request, src *model.MediaSource) (pathVal, protocol string, isRemote bool) {
@@ -309,6 +345,14 @@ func (s *Service) resolveMediaSourceDisplayPath(r *http.Request, src *model.Medi
 }
 
 func (s *Service) resolveEpisodeSeriesNames(items []model.Item) map[string]string {
+	out, _ := s.resolveEpisodeSeriesNamesE(context.Background(), items)
+	return out
+}
+
+func (s *Service) resolveEpisodeSeriesNamesE(ctx context.Context, items []model.Item) (map[string]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	epItems := make([]*model.Item, 0)
 	parentIDSet := make(map[string]bool)
 	for i := range items {
@@ -327,9 +371,8 @@ func (s *Service) resolveEpisodeSeriesNames(items []model.Item) map[string]strin
 		}
 	}
 	if len(epItems) == 0 {
-		return nil
+		return nil, nil
 	}
-
 	type parentRow struct {
 		ID            string
 		Type          string
@@ -339,7 +382,7 @@ func (s *Service) resolveEpisodeSeriesNames(items []model.Item) map[string]strin
 		SoftDeletedAt *time.Time
 	}
 	rowsByID := make(map[string]parentRow, len(parentIDSet))
-	load := func(idSet map[string]bool) {
+	load := func(idSet map[string]bool) error {
 		ids := make([]string, 0, len(idSet))
 		for id := range idSet {
 			if id != "" {
@@ -349,18 +392,23 @@ func (s *Service) resolveEpisodeSeriesNames(items []model.Item) map[string]strin
 			}
 		}
 		if len(ids) == 0 {
-			return
+			return nil
 		}
 		var rows []parentRow
-		_ = s.db.Read().Table("items").
+		if err := s.db.Read().WithContext(ctx).Table("items").
 			Select("id, type, name, series_id, parent_id, soft_deleted_at").
 			Where("id IN ?", ids).
-			Scan(&rows).Error
+			Scan(&rows).Error; err != nil {
+			return err
+		}
 		for _, r := range rows {
 			rowsByID[r.ID] = r
 		}
+		return nil
 	}
-	load(parentIDSet)
+	if err := load(parentIDSet); err != nil {
+		return nil, err
+	}
 
 	secondHop := make(map[string]bool)
 	for _, r := range rowsByID {
@@ -375,7 +423,9 @@ func (s *Service) resolveEpisodeSeriesNames(items []model.Item) map[string]strin
 			}
 		}
 	}
-	load(secondHop)
+	if err := load(secondHop); err != nil {
+		return nil, err
+	}
 
 	out := make(map[string]string, len(epItems))
 	for _, it := range epItems {
@@ -444,7 +494,7 @@ func (s *Service) resolveEpisodeSeriesNames(items []model.Item) map[string]strin
 			out[it.ID] = name
 		}
 	}
-	return out
+	return out, nil
 }
 
 func formatMediaSourceName(item *model.Item, seriesName string, src *model.MediaSource, sourceCount int) string {
@@ -762,15 +812,23 @@ func (s *Service) BuildPlaybackInfo(r *http.Request, p *auth.Principal, item *mo
 // BuildPlaybackInfoWithSource builds Emby PlaybackInfo. When selectedSourceID is specified,
 // only that selected MediaSource is returned instead of all versions (matching Emby/Jellyfin).
 func (s *Service) BuildPlaybackInfoWithSource(r *http.Request, p *auth.Principal, item *model.Item, selectedSourceID string) map[string]any {
+	out, _ := s.BuildPlaybackInfoWithSourceE(requestContext(r), r, p, item, selectedSourceID)
+	return out
+}
+
+func (s *Service) BuildPlaybackInfoWithSourceE(ctx context.Context, r *http.Request, p *auth.Principal, item *model.Item, selectedSourceID string) (map[string]any, error) {
 	playSessionID := strings.ReplaceAll(uuid.NewString(), "-", "")
-	sources := s.BuildMediaSources(r, p, item)
-	if strings.TrimSpace(selectedSourceID) != "" {
+	sources, err := s.BuildMediaSourcesE(ctx, r, p, item)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(selectedSourceID) != "" && item != nil {
 		sources = FilterMediaSources(sources, item.ID, selectedSourceID)
 	}
 	return map[string]any{
 		"MediaSources":  sources,
 		"PlaySessionId": playSessionID,
-	}
+	}, nil
 }
 
 // Stream serves either a local file (HTTP Range/206) or a 302 redirect for STRM sources.

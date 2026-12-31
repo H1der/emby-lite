@@ -1,13 +1,16 @@
 package emby
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"emby-lite/internal/auth"
+	"emby-lite/internal/progress"
 
 	"github.com/gin-gonic/gin"
 )
@@ -54,6 +57,19 @@ func (h *Handler) resumeThresholds() resumeThresholdConfig {
 		cfg.MinResumeUnknownSeconds = v
 	}
 	return cfg
+}
+
+func (h *Handler) resumeThresholdsCtx(ctx context.Context) resumeThresholdConfig {
+	if ctx == nil {
+		return h.resumeThresholds()
+	}
+	r := progress.RuleFromContext(ctx, h.db)
+	return resumeThresholdConfig{
+		MinResumePct:             r.MinResumePct,
+		MaxResumePct:             r.MaxResumePct,
+		MinResumeDurationSeconds: r.MinResumeDurationSeconds,
+		MinResumeUnknownSeconds:  r.MinResumeUnknownSeconds,
+	}
 }
 
 type playbackDecisionKind int
@@ -173,15 +189,23 @@ func attachResumeSeriesArtwork(items []map[string]any) {
 	}
 }
 
-func isFilmlyRequest(c *gin.Context, p *auth.Principal) bool {
+func isFilmlyRequestFor(r *http.Request, p *auth.Principal) bool {
 	if p != nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(p.Client.Client)), "filmly") {
 		return true
 	}
-	if c == nil || c.Request == nil {
+	if r == nil {
 		return false
 	}
-	meta := auth.ExtractClientMeta(c.Request)
+	meta := auth.ExtractClientMeta(r)
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(meta.Client)), "filmly")
+}
+
+func isFilmlyRequest(c *gin.Context, p *auth.Principal) bool {
+	var r *http.Request
+	if c != nil {
+		r = c.Request
+	}
+	return isFilmlyRequestFor(r, p)
 }
 
 // applyFilmlyResumeCompatibility mirrors MediaStationGo's Filmly (网易爆米花) Resume

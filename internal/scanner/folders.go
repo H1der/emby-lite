@@ -1,6 +1,8 @@
 package scanner
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -12,7 +14,32 @@ import (
 	"gorm.io/gorm"
 
 	"emby-lite/internal/model"
+	"emby-lite/internal/progress"
 )
+
+const (
+	foldersCleanupMarkerKey     = "migration:folders_cleanup_v1"
+	libraryRootFoldersMarkerKey = "migration:library_root_folders_v2"
+)
+
+func folderRootsFingerprint(libs []model.Library, rev string) string {
+	cp := append([]model.Library(nil), libs...)
+	sort.Slice(cp, func(i, j int) bool { return cp[i].ID < cp[j].ID })
+	var sb strings.Builder
+	sb.WriteString("v3|")
+	sb.WriteString(rev)
+	sb.WriteByte('|')
+	for _, l := range cp {
+		sb.WriteString(l.ID)
+		sb.WriteByte('|')
+		sb.WriteString(l.Kind)
+		sb.WriteByte('|')
+		sb.WriteString(l.PathsJSON)
+		sb.WriteByte(';')
+	}
+	sum := sha256.Sum256([]byte(sb.String()))
+	return "v3:" + hex.EncodeToString(sum[:8])
+}
 
 // Emby models directories as browsable Folder items (type=3). Clients rely on
 // that: browsing a library in "folder" mode sends
@@ -475,7 +502,11 @@ func (s *Service) reparentExistingItems(lib *model.Library, plan *folderPlan, se
 // immediately without forcing users to run a full rescan on every library.
 func (s *Service) CleanupInvalidFolders() int {
 	var libs []model.Library
-	if err := s.db.Read().Select("id, paths_json").Find(&libs).Error; err != nil {
+	if err := s.db.Read().Select("id, paths_json").Order("id ASC").Find(&libs).Error; err != nil {
+		return 0
+	}
+	fp := folderRootsFingerprint(libs, s.db.GetLibraryRevision())
+	if s.db.GetSetting(foldersCleanupMarkerKey, "") == fp {
 		return 0
 	}
 	rootsByLib := make(map[string][]string, len(libs))
@@ -502,7 +533,12 @@ func (s *Service) CleanupInvalidFolders() int {
 	if err := s.db.Read().
 		Select("id, library_id, parent_id, name, dir_path").
 		Where("type = ? AND soft_deleted_at IS NULL", "Folder").
-		Find(&rows).Error; err != nil || len(rows) == 0 {
+		Order("id ASC").
+		Find(&rows).Error; err != nil {
+		return 0
+	}
+	if len(rows) == 0 {
+		_ = s.db.SetSetting(foldersCleanupMarkerKey, fp, false)
 		return 0
 	}
 
@@ -524,12 +560,14 @@ func (s *Service) CleanupInvalidFolders() int {
 		}
 	}
 	if len(badIDs) == 0 {
+		_ = s.db.SetSetting(foldersCleanupMarkerKey, fp, false)
 		return 0
 	}
 
 	now := time.Now().UTC()
 	removed := 0
 	const batchSize = 500
+	failed := false
 	for i := 0; i < len(badIDs); i += batchSize {
 		end := i + batchSize
 		if end > len(badIDs) {
@@ -540,12 +578,21 @@ func (s *Service) CleanupInvalidFolders() int {
 			Update("soft_deleted_at", now)
 		if res.Error == nil {
 			removed += int(res.RowsAffected)
+		} else {
+			failed = true
 		}
+	}
+	if failed {
+		if removed > 0 {
+			s.db.BumpLibraryRevision()
+		}
+		return removed
 	}
 	if removed > 0 {
 		s.db.BumpLibraryRevision()
 		slog.Info("cleaned up invalid folder items on startup", "removed", removed)
 	}
+	_ = s.db.SetSetting(foldersCleanupMarkerKey, fp, false)
 	return removed
 }
 
@@ -621,18 +668,43 @@ func folderBaseName(raw string) string {
 // just like Emby.
 func (s *Service) EnsureLibraryRootFolders() (rootsEnsured int, reparented int) {
 	var libs []model.Library
-	if err := s.db.Read().Select("id, name, kind, paths_json").Find(&libs).Error; err != nil {
+	if err := s.db.Read().Select("id, name, kind, paths_json").Order("id ASC").Find(&libs).Error; err != nil {
 		return 0, 0
 	}
+	fp := folderRootsFingerprint(libs, s.db.GetLibraryRevision())
+	if s.db.GetSetting(libraryRootFoldersMarkerKey, "") == fp {
+		return 0, 0
+	}
+	failed := false
 	for i := range libs {
-		r, m := s.ensureLibraryRootFoldersOne(&libs[i])
+		r, m, err := s.ensureLibraryRootFoldersOne(&libs[i])
+		// Accumulate any already-committed roots/reparents before checking
+		// the error, so a later library's failure doesn't swallow an
+		// earlier library's successfully committed changes (the revision
+		// bump/log below still needs to reflect them).
 		rootsEnsured += r
 		reparented += m
+		if err != nil {
+			slog.Warn("ensure library root folders failed", "library", libs[i].ID, "err", err)
+			failed = true
+			continue
+		}
 	}
 	if rootsEnsured > 0 || reparented > 0 {
-		s.db.BumpLibraryRevision()
-		slog.Info("ensured library physical root folders", "roots_ensured", rootsEnsured, "items_reparented", reparented)
+		if bumpErr := progress.BumpLibraryRevision(s.db); bumpErr != nil {
+			slog.Warn("ensure library root folders revision bump failed", "err", bumpErr)
+			failed = true
+		} else {
+			slog.Info("ensured library physical root folders", "roots_ensured", rootsEnsured, "items_reparented", reparented)
+			fp = folderRootsFingerprint(libs, s.db.GetLibraryRevision())
+		}
 	}
+	if failed {
+		// Publish any already-committed library changes but leave the
+		// completion marker unset so the next startup retries failed libraries.
+		return rootsEnsured, reparented
+	}
+	_ = s.db.SetSetting(libraryRootFoldersMarkerKey, fp, false)
 	return rootsEnsured, reparented
 }
 
@@ -646,16 +718,28 @@ func (s *Service) EnsureLibraryRootFoldersFor(libID string) (rootsEnsured int, r
 	if err := s.db.Read().Select("id, name, kind, paths_json").Where("id = ?", libID).First(&lib).Error; err != nil {
 		return 0, 0
 	}
-	rootsEnsured, reparented = s.ensureLibraryRootFoldersOne(&lib)
+	var err error
+	rootsEnsured, reparented, err = s.ensureLibraryRootFoldersOne(&lib)
+	if err != nil {
+		slog.Warn("ensure library root folders failed", "library", lib.ID, "err", err)
+		if rootsEnsured > 0 || reparented > 0 {
+			if bumpErr := progress.BumpLibraryRevision(s.db); bumpErr != nil {
+				slog.Warn("ensure library root folders revision bump failed", "library", lib.ID, "err", bumpErr)
+			}
+		}
+		return rootsEnsured, reparented
+	}
 	if rootsEnsured > 0 || reparented > 0 {
-		s.db.BumpLibraryRevision()
+		if bumpErr := progress.BumpLibraryRevision(s.db); bumpErr != nil {
+			slog.Warn("ensure library root folders revision bump failed", "library", lib.ID, "err", bumpErr)
+		}
 	}
 	return rootsEnsured, reparented
 }
 
-func (s *Service) ensureLibraryRootFoldersOne(lib *model.Library) (rootsEnsured int, reparented int) {
+func (s *Service) ensureLibraryRootFoldersOne(lib *model.Library) (rootsEnsured int, reparented int, retErr error) {
 	if lib == nil || lib.ID == "" || lib.Kind == "boxsets" {
-		return 0, 0
+		return 0, 0, nil
 	}
 	var rawPaths []string
 	_ = json.Unmarshal([]byte(lib.PathsJSON), &rawPaths)
@@ -682,7 +766,7 @@ func (s *Service) ensureLibraryRootFoldersOne(lib *model.Library) (rootsEnsured 
 		})
 	}
 	if len(roots) == 0 {
-		return 0, 0
+		return 0, 0, nil
 	}
 
 	var existingFolders []model.Item
@@ -690,7 +774,7 @@ func (s *Service) ensureLibraryRootFoldersOne(lib *model.Library) (rootsEnsured 
 		Select("id, parent_id, is_folder, dir_path, scan_key").
 		Where("library_id = ? AND type = ? AND soft_deleted_at IS NULL", lib.ID, "Folder").
 		Find(&existingFolders).Error; err != nil {
-		return 0, 0
+		return 0, 0, err
 	}
 
 	liveFolderByNorm := make(map[string]model.Item, len(existingFolders)+len(roots))
@@ -718,6 +802,8 @@ func (s *Service) ensureLibraryRootFoldersOne(lib *model.Library) (rootsEnsured 
 					existing.IsFolder = true
 					liveFolderByNorm[r.normKey] = existing
 					rootsEnsured++
+				} else if retErr == nil {
+					retErr = err
 				}
 			}
 			rootIDByNorm[r.normKey] = existing.ID
@@ -744,6 +830,8 @@ func (s *Service) ensureLibraryRootFoldersOne(lib *model.Library) (rootsEnsured 
 				rootIDByNorm[r.normKey] = byKey.ID
 				rootIDSet[byKey.ID] = true
 				rootsEnsured++
+			} else if retErr == nil {
+				retErr = saveErr
 			}
 			continue
 		}
@@ -777,11 +865,13 @@ func (s *Service) ensureLibraryRootFoldersOne(lib *model.Library) (rootsEnsured 
 			rootIDByNorm[r.normKey] = item.ID
 			rootIDSet[item.ID] = true
 			rootsEnsured++
+		} else if retErr == nil {
+			retErr = err
 		}
 	}
 
 	if len(rootIDByNorm) == 0 {
-		return rootsEnsured, 0
+		return rootsEnsured, 0, retErr
 	}
 
 	// Resolve the nearest live Folder ancestor for any Folder/Series/Movie item
@@ -805,8 +895,12 @@ func (s *Service) ensureLibraryRootFoldersOne(lib *model.Library) (rootsEnsured 
 	if err := s.db.Read().
 		Select("id, parent_id, type, dir_path").
 		Where("library_id = ? AND soft_deleted_at IS NULL AND type IN ?", lib.ID, []string{"Folder", "Series", "Movie"}).
-		Find(&rows).Error; err != nil || len(rows) == 0 {
-		return rootsEnsured, 0
+		Order("id ASC").
+		Find(&rows).Error; err != nil {
+		return rootsEnsured, 0, err
+	}
+	if len(rows) == 0 {
+		return rootsEnsured, 0, retErr
 	}
 
 	byTarget := make(map[string][]string)
@@ -848,11 +942,13 @@ func (s *Service) ensureLibraryRootFoldersOne(lib *model.Library) (rootsEnsured 
 		byTarget[want] = append(byTarget[want], row.ID)
 	}
 	if len(byTarget) == 0 {
-		return rootsEnsured, 0
+		return rootsEnsured, 0, retErr
 	}
 
 	const batchSize = 500
-	_ = s.db.Gorm.Transaction(func(tx *gorm.DB) error {
+	committedReparented := 0
+	txErr := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
+		batchReparented := 0
 		for targetID, ids := range byTarget {
 			for i := 0; i < len(ids); i += batchSize {
 				end := i + batchSize
@@ -865,10 +961,18 @@ func (s *Service) ensureLibraryRootFoldersOne(lib *model.Library) (rootsEnsured 
 				if res.Error != nil {
 					return res.Error
 				}
-				reparented += int(res.RowsAffected)
+				batchReparented += int(res.RowsAffected)
 			}
 		}
+		// Only count rows as reparented once this transaction is known to
+		// commit; a rollback must not leave rows touched by in-flight,
+		// never-committed batches counted in the function's return value.
+		committedReparented = batchReparented
 		return nil
 	})
-	return rootsEnsured, reparented
+	if txErr != nil && retErr == nil {
+		retErr = txErr
+	}
+	reparented += committedReparented
+	return rootsEnsured, reparented, retErr
 }

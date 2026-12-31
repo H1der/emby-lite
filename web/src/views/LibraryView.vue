@@ -62,7 +62,6 @@
 
       <!-- Facets Row: Type / Genre / Year / Quick Filters -->
       <div class="flex flex-wrap items-center gap-2">
-        <!-- Media Type Filter (useful in All / Mixed views) -->
         <div class="flex items-center gap-1 p-1 rounded-xl neu-inset">
           <button
             v-for="opt in typeFilterOptions"
@@ -129,6 +128,15 @@
         </button>
 
         <button
+          v-if="filtersError"
+          type="button"
+          class="px-2.5 py-1 rounded-xl text-xs font-medium text-[var(--text-secondary)] hover:bg-surface-hover transition"
+          role="status"
+          @click="retryFilters"
+        >
+          {{ filtersError }} · 点击重试
+        </button>
+        <button
           v-if="hasActiveFilters"
           type="button"
           class="px-2.5 py-1 rounded-xl text-xs font-medium text-[var(--text-secondary)] hover:bg-surface-hover transition"
@@ -165,6 +173,15 @@
     <PosterSkeleton v-if="loading && items.length === 0" :count="18" :compact="compactGrid" />
 
     <StateBlock
+      v-else-if="metaError"
+      kind="error"
+      title="目录信息加载失败"
+      :description="metaError"
+    >
+      <n-button type="primary" @click="retryMeta">重试加载目录</n-button>
+    </StateBlock>
+
+    <StateBlock
       v-else-if="loadError"
       kind="error"
       title="媒体库加载失败"
@@ -193,9 +210,15 @@
           <span class="w-1.5 h-1.5 rounded-full animate-pulse" style="background: var(--accent)" aria-hidden="true"></span>
           <span>正在加载更多…</span>
         </div>
-        <n-button v-else-if="hasMore" secondary @click="loadMore">
-          加载更多（已显示 {{ items.length }} / {{ total }}）
-        </n-button>
+        <div v-else-if="loadMoreError" class="flex items-center gap-2 text-xs text-ink-secondary" role="status">
+          <span>{{ loadMoreError }}</span>
+          <n-button size="tiny" secondary @click="loadMore">重试加载更多</n-button>
+        </div>
+        <div v-else-if="hasMore" class="flex items-center gap-2">
+          <n-button secondary @click="loadMore">加载更多（已显示 {{ items.length }} / {{ total }}）</n-button>
+          <n-button v-if="filtersError" size="tiny" tertiary @click="retryFilters">{{ filtersError }} · 重试加载筛选</n-button>
+        </div>
+        <n-button v-else-if="filtersError" size="tiny" secondary @click="retryFilters">重试加载筛选</n-button>
         <div v-else class="text-xs text-ink-muted">
           已展示全部 {{ total }} 项内容
         </div>
@@ -205,7 +228,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NInput, NSelect } from 'naive-ui'
 import IconArrowDown from '~icons/lucide/arrow-down'
@@ -215,8 +238,22 @@ import IconCircleDot from '~icons/lucide/circle-dot'
 import IconGrid2x2X from '~icons/lucide/grid-2x2-x'
 import IconHeart from '~icons/lucide/heart'
 import IconLayoutGrid from '~icons/lucide/layout-grid'
-import { apiFetch, apiFetchCached } from '../api/client'
+import {
+  apiFetch,
+  apiFetchCached,
+  captureApiIdentity,
+  getPathResourceRevision,
+  evictApiCache,
+  evictApiCacheExact,
+  prefixOverlaps,
+  isAbortError,
+  isForbiddenError,
+  isTimeoutError,
+  onResourceInvalidated,
+  type ApiIdentity,
+} from '../api/client'
 import { useAuthStore } from '../stores/auth'
+import { useLibraryViewsStore } from '../stores/libraryViews'
 import PosterCard from '../components/PosterCard.vue'
 import PosterSkeleton from '../components/PosterSkeleton.vue'
 import StateBlock from '../components/StateBlock.vue'
@@ -227,6 +264,7 @@ const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('')
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+const viewsStore = useLibraryViewsStore()
 
 const title = ref('媒体库')
 const items = ref<any[]>([])
@@ -235,6 +273,9 @@ const hasMore = ref(false)
 const loading = ref(false)
 const loadingMore = ref(false)
 const loadError = ref('')
+const metaError = ref('')
+const filtersError = ref('')
+const loadMoreError = ref('')
 
 const search = ref(typeof route.query.q === 'string' ? route.query.q : '')
 const sortBy = ref('DateCreated')
@@ -243,12 +284,8 @@ const favOnly = ref(route.query.fav === '1')
 const unplayedOnly = ref(false)
 const typeFilter = ref<string>('all')
 const collectionType = ref('')
-// When the current ParentId is an Emby Folder item we are browsing a directory,
-// not a library: show a back affordance to the parent folder/library.
 const parentType = ref('')
 const parentBackId = ref('')
-// A library's physical root folder has no parent item, so going up means going
-// back to the library it belongs to.
 const parentLibraryId = ref('')
 const selectedGenre = ref<string | null>(null)
 const selectedYear = ref<number | null>(null)
@@ -261,7 +298,28 @@ const yearOptions = ref<{ label: string; value: number }[]>([])
 const sentinelRef = ref<HTMLElement | null>(null)
 let observer: IntersectionObserver | null = null
 let searchTimer: number | undefined
-let loadSeq = 0
+let requestGen = 0
+let metaGen = 0
+let metaGenLibId: string | null = null
+let disposed = false
+let metaCtrl: AbortController | null = null
+let filtersCtrl: AbortController | null = null
+let itemsCtrl: AbortController | null = null
+let appendCtrl: AbortController | null = null
+let metaLoadedRouteKey = ''
+let metaForceRefresh = false
+let filtersRouteKey = ''
+let filtersRevision = 0
+let suppressSearchWatch = false
+let unsubscribeInvalidation: (() => void) | null = null
+
+interface CommittedQuery {
+  uid: string
+  params: URLSearchParams
+  routeToken: string
+}
+
+let committed: CommittedQuery | null = null
 
 const sortOptions = [
   { label: '最近添加', value: 'DateCreated' },
@@ -302,7 +360,44 @@ const hasActiveFilters = computed(() =>
   ),
 )
 
-function buildQueryParams(startIndex: number) {
+function abortController(ctrl: AbortController | null) {
+  if (!ctrl) return
+  try {
+    ctrl.abort()
+  } catch {
+    // ignore abort errors
+  }
+}
+
+function currentRouteToken(): string {
+  const id = String(route.params.id || '')
+  const q = typeof route.query.q === 'string' ? route.query.q : ''
+  const fav = route.query.fav === '1' ? '1' : ''
+  return `${id}|${q}|${fav}`
+}
+
+function isIdentityCurrent(identity: ApiIdentity | null | undefined): boolean {
+  if (!identity) return false
+  return identity.epoch === captureApiIdentity().epoch && identity.userId === captureApiIdentity().userId
+}
+
+function isAlive(gen: number): boolean {
+  return !disposed && gen === requestGen
+}
+
+// metaGen is independent of requestGen: it must only move on an actual
+// library switch or an explicit forced/invalidated refetch -- never on a
+// favorite/sort/filter change, which bumps requestGen but leaves the
+// directory's own metadata (and any in-flight background correction of it)
+// just as valid as before. Using requestGen here would silently drop a
+// still-current background meta correction the instant the user touched an
+// unrelated filter control while it was in flight.
+function isMetaAlive(mgen: number): boolean {
+  return !disposed && mgen === metaGen
+}
+
+
+function buildQueryParams(startIndex: number): URLSearchParams {
   const libId = String(route.params.id || '')
   const isFolderBrowse = parentType.value === 'Folder' || typeFilter.value === 'Folder'
   const hasMediaSubFilter = Boolean(
@@ -332,11 +427,8 @@ function buildQueryParams(startIndex: number) {
   }
 
   if (browseDirectoryDirectly) {
-    // Explicit folder browsing (either inside a Folder or on the library's 文件夹 tab).
     params.set('IncludeItemTypes', 'Movie,Series,Video,Folder')
   } else {
-    // Match Emby clients' library main tab: query media items recursively so raw
-    // directory/Folder rows (or physical library root folders) never pollute the media grid.
     params.set('Recursive', 'true')
     if (typeFilter.value !== 'all' && typeFilter.value !== 'Folder') {
       params.set('IncludeItemTypes', typeFilter.value)
@@ -372,107 +464,417 @@ function buildQueryParams(startIndex: number) {
   return params
 }
 
-async function loadMeta() {
-  const libId = String(route.params.id || '')
+function normalizeTypeFilterForMeta() {
+  if (collectionType.value === 'boxsets') {
+    if (typeFilter.value !== 'all' && typeFilter.value !== 'BoxSet') typeFilter.value = 'all'
+  } else if (typeFilter.value === 'BoxSet') {
+    typeFilter.value = 'all'
+  } else if (parentType.value === 'Folder' && typeFilter.value === 'Folder') {
+    typeFilter.value = 'all'
+  }
+}
+
+function clearMetaState(libId: string) {
+  collectionType.value = ''
+  parentType.value = ''
+  parentBackId.value = ''
+  parentLibraryId.value = ''
   if (libId && libId !== 'all') {
-    const info = await apiFetchCached(`/emby/Items/${libId}`, { ttlMs: 60000 }).catch(() => null)
-    title.value = info?.Name || '媒体库'
-    collectionType.value = String(info?.CollectionType || '')
-    parentType.value = String(info?.Type || '')
-    parentBackId.value = String(info?.ParentId || '')
-    parentLibraryId.value = String(info?.LibraryId || '')
-    if (collectionType.value === 'boxsets') {
-      if (typeFilter.value !== 'all' && typeFilter.value !== 'BoxSet') typeFilter.value = 'all'
-    } else if (typeFilter.value === 'BoxSet') {
-      typeFilter.value = 'all'
-    } else if (parentType.value === 'Folder' && typeFilter.value === 'Folder') {
-      typeFilter.value = 'all'
-    }
+    title.value = '媒体库'
   } else if (favOnly.value) {
-    collectionType.value = ''
-    parentType.value = ''
-    parentBackId.value = ''
-    parentLibraryId.value = ''
-    if (typeFilter.value === 'Folder' || typeFilter.value === 'BoxSet') typeFilter.value = 'all'
     title.value = '我的收藏'
   } else if (search.value.trim()) {
-    collectionType.value = ''
-    parentType.value = ''
-    parentBackId.value = ''
-    parentLibraryId.value = ''
-    if (typeFilter.value === 'Folder' || typeFilter.value === 'BoxSet') typeFilter.value = 'all'
     title.value = `搜索：${search.value.trim()}`
   } else {
-    collectionType.value = ''
-    parentType.value = ''
-    parentBackId.value = ''
-    parentLibraryId.value = ''
-    if (typeFilter.value === 'Folder' || typeFilter.value === 'BoxSet') typeFilter.value = 'all'
     title.value = '全部影视'
   }
 }
 
-async function loadFilters() {
+function applyLibraryProjection(lib: any, libId: string, identity: ApiIdentity) {
+  if (!viewsStore.matchesIdentity(identity)) return
+  title.value = String(lib?.Name || '媒体库')
+  collectionType.value = String(lib?.CollectionType || '')
+  parentType.value = String(lib?.Type || 'CollectionFolder')
+  parentBackId.value = ''
+  parentLibraryId.value = libId
+  normalizeTypeFilterForMeta()
+}
+
+const VALID_LIBRARY_TYPES = new Set(['CollectionFolder', 'Folder', 'BoxSet', 'UserView', 'VirtualLibrary'])
+
+function applyItemMeta(info: any, targetId: string, identity: ApiIdentity): boolean {
+  if (!viewsStore.matchesIdentity(identity)) return false
+  if (!info || typeof info !== 'object') return false
+  if (!info.Id || String(info.Id) !== targetId) return false
+  if (!info.Type || typeof info.Type !== 'string' || !VALID_LIBRARY_TYPES.has(info.Type)) return false
+  title.value = info.Name || '媒体库'
+  collectionType.value = String(info.CollectionType || '')
+  parentType.value = String(info.Type || '')
+  parentBackId.value = String(info.ParentId || '')
+  parentLibraryId.value = String(info.LibraryId || '')
+  normalizeTypeFilterForMeta()
+  return true
+}
+
+function applyDefaultMeta(libId: string) {
+  collectionType.value = ''
+  parentType.value = ''
+  parentBackId.value = ''
+  parentLibraryId.value = ''
+  if (libId && libId !== 'all') {
+    title.value = '媒体库'
+  } else if (favOnly.value) {
+    title.value = '我的收藏'
+  } else if (search.value.trim()) {
+    title.value = `搜索：${search.value.trim()}`
+  } else {
+    title.value = '全部影视'
+  }
+  normalizeTypeFilterForMeta()
+}
+
+function resolveProjection(libId: string): any | undefined {
+  if (!libId || libId === 'all') return undefined
+  return viewsStore.getMetadata(libId)
+}
+
+function resetRouteStateFromQuery() {
+  suppressSearchWatch = true
+  search.value = typeof route.query.q === 'string' ? route.query.q : ''
+  favOnly.value = route.query.fav === '1'
+  void nextTick(() => {
+    suppressSearchWatch = false
+  })
+  search.value = typeof route.query.q === 'string' ? route.query.q : ''
+  favOnly.value = route.query.fav === '1'
+  typeFilter.value = 'all'
+  selectedGenre.value = null
+  selectedYear.value = null
+  letter.value = ''
+  genreOptions.value = []
+  yearOptions.value = []
+  filtersRouteKey = ''
+  metaLoadedRouteKey = ''
+}
+
+function scheduleSearchReload() {
+  if (searchTimer) window.clearTimeout(searchTimer)
+  requestGen += 1
+  abortController(itemsCtrl)
+  abortController(appendCtrl)
+  itemsCtrl = null
+  appendCtrl = null
+  loadingMore.value = false
+  loadMoreError.value = ''
+  committed = null
+  searchTimer = window.setTimeout(() => {
+    searchTimer = undefined
+    if (disposed) return
+    reload()
+  }, 260)
+}
+
+async function loadPage() {
+  const gen = ++requestGen
+  abortController(metaCtrl)
+  abortController(filtersCtrl)
+  abortController(itemsCtrl)
+  abortController(appendCtrl)
+  metaCtrl = null
+  filtersCtrl = null
+  itemsCtrl = null
+  appendCtrl = null
+  loadingMore.value = false
+  loadMoreError.value = ''
+  if (searchTimer) {
+    window.clearTimeout(searchTimer)
+    searchTimer = undefined
+  }
+  const token = currentRouteToken()
+  const identity = captureApiIdentity()
+  items.value = []
+  total.value = 0
+  hasMore.value = false
+  loadError.value = ''
+  metaError.value = ''
+  loading.value = true
+  committed = null
+  clearMetaState(String(route.params.id || ''))
+
   const libId = String(route.params.id || '')
+  const projection = resolveProjection(libId)
+  // Bump metaGen only on an actual library switch or an explicit forced
+  // refetch (retryMeta, or a resource-invalidation listener clearing
+  // metaLoadedRouteKey) -- never merely because loadPage() itself was
+  // re-invoked for a favorite/sort/filter change.
+  if (metaGenLibId !== libId || metaForceRefresh) {
+    metaGen += 1
+    metaGenLibId = libId
+  }
+  const mgen = metaGen
+  if (projection) {
+    applyLibraryProjection(projection, libId, identity)
+    metaLoadedRouteKey = token
+  } else if (libId && libId !== 'all') {
+    const ctrl = new AbortController()
+    metaCtrl = ctrl
+    try {
+      const info = await apiFetchCached(`/emby/Items/${libId}`, {
+        force: metaForceRefresh,
+        ttlMs: 60000,
+        signal: ctrl.signal,
+        onUpdate: (fresh: any) => {
+          if (disposed || !isMetaAlive(mgen) || !isIdentityCurrent(identity)) return
+          const prevParentType = parentType.value
+          const prevCollectionType = collectionType.value
+          if (!applyItemMeta(fresh, libId, identity)) {
+            evictApiCache(`/emby/Items/${libId}`)
+            return
+          }
+          metaError.value = ''
+          if (parentType.value !== prevParentType || collectionType.value !== prevCollectionType) {
+            // The directory's effective type changed underneath us (e.g. a
+            // background refresh corrected Folder -> an actual collection
+            // type); the already-committed query/results reflect the OLD
+            // type and must be redone from page 0.
+            requestGen += 1
+            abortController(itemsCtrl)
+            abortController(appendCtrl)
+            itemsCtrl = null
+            appendCtrl = null
+            loadingMore.value = false
+            loadMoreError.value = ''
+            committed = null
+            void fetchFirstPage(requestGen, currentRouteToken(), identity)
+          }
+        },
+        onError: (err) => {
+          if (disposed || !isMetaAlive(mgen) || !isIdentityCurrent(identity)) return
+          if (isAbortError(err) && !isTimeoutError(err)) return
+          metaError.value = isForbiddenError(err)
+            ? '无权查看该目录'
+            : isTimeoutError(err)
+              ? '目录信息加载超时，请检查网络后重试'
+              : `目录信息加载失败：${(err as any)?.message || '请检查网络后重试'}`
+        },
+      })
+      if (!isMetaAlive(mgen) || !isIdentityCurrent(identity)) return
+      if (!applyItemMeta(info, libId, identity)) {
+        evictApiCache(`/emby/Items/${libId}`)
+        metaError.value = '目录信息无效，请重试'
+        metaLoadedRouteKey = ''
+        loading.value = false
+        return
+      }
+      metaLoadedRouteKey = token
+    } catch (e: any) {
+      if (isAbortError(e) && !isTimeoutError(e)) return
+      if (!isMetaAlive(mgen) || !isIdentityCurrent(identity)) return
+      if (isForbiddenError(e)) {
+        metaError.value = '无权查看该目录'
+      } else if (isTimeoutError(e)) {
+        metaError.value = '目录信息加载超时，请检查网络后重试'
+      } else {
+        metaError.value = `目录信息加载失败：${e?.message || '请检查网络后重试'}`
+      }
+      metaLoadedRouteKey = ''
+      loading.value = false
+      return
+    } finally {
+      if (metaCtrl === ctrl) metaCtrl = null
+      metaForceRefresh = false
+    }
+  } else {
+    applyDefaultMeta(libId)
+    metaLoadedRouteKey = token
+  }
+  if (!isAlive(gen) || !isIdentityCurrent(identity)) return
+
+  await fetchFirstPage(gen, token, identity)
+}
+
+async function retryMeta() {
+  metaLoadedRouteKey = ''
+  metaForceRefresh = true
+  await loadPage()
+}
+
+function scheduleFiltersLoad(libId: string, identity: ApiIdentity, token: string) {
+  if (disposed || token !== currentRouteToken() || !isIdentityCurrent(identity)) return
+  const rev = getPathResourceRevision('/emby/Items/Filters')
+  const key = `${identity.epoch}|${identity.userId}|${libId}|${rev}`
+  if (filtersRouteKey === key) return
+  // Do not wait for the caller; schedule after the first page has been committed.
+  window.setTimeout(() => {
+    if (disposed || !isIdentityCurrent(identity)) return
+    void loadFilters(token, identity, libId)
+  }, 0)
+}
+
+async function loadFilters(token: string, identity: ApiIdentity, libId: string) {
+  if (disposed || token !== currentRouteToken() || !isIdentityCurrent(identity)) return
+  const rev = getPathResourceRevision('/emby/Items/Filters')
+  const key = `${identity.epoch}|${identity.userId}|${libId}|${rev}`
+  if (filtersRouteKey === key && filtersRevision === rev) return
+  abortController(filtersCtrl)
+  const ctrl = new AbortController()
+  filtersCtrl = ctrl
   const filterUrl =
     libId && libId !== 'all' && !libId.startsWith('vlib-')
       ? `/emby/Items/Filters?ParentId=${encodeURIComponent(libId)}`
       : '/emby/Items/Filters'
-  const f = await apiFetchCached(filterUrl, { ttlMs: 60000 }).catch(() => null)
-  genreOptions.value = (f?.Genres || []).map((g: string) => ({ label: g, value: g }))
-  yearOptions.value = (f?.Years || []).map((y: number) => ({ label: String(y), value: y }))
+  try {
+    const f = await apiFetchCached(filterUrl, {
+      ttlMs: 60000,
+      signal: ctrl.signal,
+      onUpdate: (fresh: any) => {
+        if (disposed || token !== currentRouteToken() || !isIdentityCurrent(identity)) return
+        genreOptions.value = (fresh?.Genres || []).map((g: string) => ({ label: g, value: g }))
+        yearOptions.value = (fresh?.Years || []).map((y: number) => ({ label: String(y), value: y }))
+        filtersError.value = ''
+      },
+      onError: (err) => {
+        if (disposed || token !== currentRouteToken() || !isIdentityCurrent(identity) || isAbortError(err)) return
+        filtersError.value = isForbiddenError(err)
+          ? '无权加载筛选条件'
+          : '筛选条件刷新失败，可点击重试'
+      },
+    })
+    if (disposed || token !== currentRouteToken() || filtersCtrl !== ctrl || !isIdentityCurrent(identity)) return
+    genreOptions.value = (f?.Genres || []).map((g: string) => ({ label: g, value: g }))
+    yearOptions.value = (f?.Years || []).map((y: number) => ({ label: String(y), value: y }))
+    filtersRouteKey = key
+    filtersRevision = rev
+    filtersError.value = ''
+  } catch (e) {
+    if (isAbortError(e)) return
+    if (isForbiddenError(e)) {
+      filtersError.value = '无权加载筛选条件'
+    } else {
+      filtersError.value = '筛选条件加载失败，可点击重试'
+    }
+  } finally {
+    if (filtersCtrl === ctrl) filtersCtrl = null
+  }
 }
 
-async function loadPage() {
-  await loadMeta()
-  await Promise.all([loadFilters(), reload()])
+async function retryFilters() {
+  const libId = String(route.params.id || '')
+  const identity = captureApiIdentity()
+  const token = currentRouteToken()
+  filtersRouteKey = ''
+  filtersError.value = ''
+  await loadFilters(token, identity, libId)
 }
 
-async function reload() {
+async function fetchFirstPage(gen: number, token: string, identity: ApiIdentity) {
   const uid = auth.user?.Id
-  if (!uid) return
-  const seq = ++loadSeq
+  if (!uid || !isIdentityCurrent(identity)) {
+    loading.value = false
+    return
+  }
+  abortController(itemsCtrl)
+  const ctrl = new AbortController()
+  itemsCtrl = ctrl
   loading.value = true
   loadError.value = ''
+  const params = buildQueryParams(0)
+  const frozen = new URLSearchParams(params.toString())
   try {
-    const params = buildQueryParams(0)
-    const res = await apiFetch(`/emby/Users/${uid}/Items?${params.toString()}`)
-    if (seq !== loadSeq) return
+    const res = await apiFetch(`/emby/Users/${uid}/Items?${params.toString()}`, { signal: ctrl.signal })
+    if (!isAlive(gen) || token !== currentRouteToken() || !isIdentityCurrent(identity)) return
     items.value = res?.Items || []
     total.value = res?.TotalRecordCount ?? items.value.length
     hasMore.value = Boolean(res?.HasMore) || items.value.length < total.value
+    committed = { uid, params: frozen, routeToken: token }
+    await nextTick()
+    if (isAlive(gen) && token === currentRouteToken() && isIdentityCurrent(identity) && observer && sentinelRef.value) {
+      observer.observe(sentinelRef.value)
+    }
+    // Schedule filters after a successful current first batch; independent failures stay retryable.
+    scheduleFiltersLoad(String(route.params.id || ''), identity, token)
   } catch (e: any) {
-    if (seq !== loadSeq) return
-    // A failed request must never look like an empty library.
-    items.value = []
-    total.value = 0
-    hasMore.value = false
-    loadError.value = e?.message || '网络请求失败，请检查服务器是否可访问。'
+    if (isAbortError(e) || !isAlive(gen) || token !== currentRouteToken() || !isIdentityCurrent(identity)) return
+    if (isForbiddenError(e)) {
+      items.value = []
+      total.value = 0
+      hasMore.value = false
+      loadError.value = '无权查看该媒体库内容'
+    } else {
+      items.value = []
+      total.value = 0
+      hasMore.value = false
+      loadError.value = e?.message || '网络请求失败，请检查服务器是否可访问。'
+    }
   } finally {
-    if (seq === loadSeq) loading.value = false
+    if (itemsCtrl === ctrl) itemsCtrl = null
+    if (isAlive(gen)) loading.value = false
   }
+}
+
+function reload() {
+  if (disposed) return
+  if (searchTimer) {
+    window.clearTimeout(searchTimer)
+    searchTimer = undefined
+  }
+  committed = null
+  const token = currentRouteToken()
+  if (metaLoadedRouteKey !== token) {
+    void loadPage()
+    return
+  }
+  const gen = ++requestGen
+  abortController(itemsCtrl)
+  abortController(appendCtrl)
+  itemsCtrl = null
+  appendCtrl = null
+  loadingMore.value = false
+  loadMoreError.value = ''
+  const identity = captureApiIdentity()
+  void fetchFirstPage(gen, token, identity)
 }
 
 async function loadMore() {
   const uid = auth.user?.Id
-  if (!uid || loading.value || loadingMore.value || !hasMore.value) return
-  const seq = loadSeq
+  if (disposed || !uid || loading.value || loadingMore.value || !hasMore.value) return
+  const snapshot = committed
+  if (!snapshot || snapshot.routeToken !== currentRouteToken() || snapshot.uid !== uid) return
+  const identity = captureApiIdentity()
+  const gen = requestGen
+  abortController(appendCtrl)
+  const ctrl = new AbortController()
+  appendCtrl = ctrl
   loadingMore.value = true
+  loadMoreError.value = ''
   try {
-    const params = buildQueryParams(items.value.length)
-    const res = await apiFetch(`/emby/Users/${uid}/Items?${params.toString()}`)
-    if (seq !== loadSeq) return
+    const params = new URLSearchParams(snapshot.params.toString())
+    params.set('StartIndex', String(items.value.length))
+    const res = await apiFetch(`/emby/Users/${uid}/Items?${params.toString()}`, { signal: ctrl.signal })
+    if (!isAlive(gen) || snapshot.routeToken !== currentRouteToken() || !isIdentityCurrent(identity) || committed !== snapshot) return
     const next = res?.Items || []
     items.value = [...items.value, ...next]
     total.value = res?.TotalRecordCount ?? items.value.length
     hasMore.value = next.length > 0 && (Boolean(res?.HasMore) || items.value.length < total.value)
+  } catch (e) {
+    if (isAbortError(e) || !isAlive(gen) || !isIdentityCurrent(identity)) return
+    if (isForbiddenError(e)) {
+      // Resource-level 403 on the continuation: stop offering further
+      // pagination for this now-rejected scope and purge the cache so a
+      // later retry can't silently serve the forbidden page back.
+      hasMore.value = false
+      evictApiCache(`/emby/Users/${uid}/Items`)
+      loadMoreError.value = '无权查看该媒体库内容'
+    } else {
+      loadMoreError.value = `加载更多失败：${(e as any)?.message || '请重试'}`
+    }
   } finally {
-    loadingMore.value = false
+    if (appendCtrl === ctrl) appendCtrl = null
+    if (isAlive(gen)) loadingMore.value = false
   }
 }
 
 function goParent() {
-  // A library root folder has no parent item, so "up" means its library.
   const target = parentBackId.value || parentLibraryId.value
   if (!target) return
   router.push({ name: 'library', params: { id: target } })
@@ -508,6 +910,11 @@ function selectLetter(ch: string) {
 }
 
 function resetFilters() {
+  if (searchTimer) {
+    window.clearTimeout(searchTimer)
+    searchTimer = undefined
+  }
+  suppressSearchWatch = true
   search.value = ''
   favOnly.value = false
   unplayedOnly.value = false
@@ -517,52 +924,190 @@ function resetFilters() {
   letter.value = ''
   sortBy.value = 'DateCreated'
   sortOrder.value = 'Descending'
+  void nextTick(() => {
+    suppressSearchWatch = false
+  })
   reload()
 }
 
 watch(search, () => {
-  if (searchTimer) window.clearTimeout(searchTimer)
-  searchTimer = window.setTimeout(() => {
-    reload()
-  }, 260)
+  if (suppressSearchWatch) return
+  // Input change immediately freezes append using the immutable committed snapshot.
+  scheduleSearchReload()
 })
 
 watch(
   () => [route.params.id, route.query.q, route.query.fav],
-  async () => {
-    search.value = typeof route.query.q === 'string' ? route.query.q : ''
-    favOnly.value = route.query.fav === '1'
-    typeFilter.value = 'all'
-    selectedGenre.value = null
-    selectedYear.value = null
-    letter.value = ''
-    await loadPage()
+  () => {
+    if (disposed) return
+    if (searchTimer) {
+      window.clearTimeout(searchTimer)
+      searchTimer = undefined
+    }
+    resetRouteStateFromQuery()
+    void loadPage()
   },
 )
 
-onMounted(async () => {
-  await loadPage()
-  observer = new IntersectionObserver(
-    (entries) => {
-      if (entries.some((e) => e.isIntersecting)) {
-        loadMore()
-      }
-    },
-    { rootMargin: '320px' },
-  )
-  if (sentinelRef.value) {
-    observer.observe(sentinelRef.value)
+watch(
+  () => auth.user?.Id,
+  () => {
+    if (disposed) return
+    requestGen += 1
+    abortController(metaCtrl)
+    abortController(filtersCtrl)
+    abortController(itemsCtrl)
+    abortController(appendCtrl)
+    items.value = []
+    total.value = 0
+    hasMore.value = false
+    metaLoadedRouteKey = ''
+    filtersRouteKey = ''
+    committed = null
+    void loadPage()
+  },
+)
+
+function onForbiddenResourceEvent(e: Event) {
+  const detail = (e as CustomEvent<{ path?: string }>)?.detail
+  const path = detail?.path || ''
+  if (!path) return
+  const libId = String(route.params.id || '')
+  const uid = auth.user?.Id || ''
+  let pathname: string
+  let parentId = ''
+  let isFiltersPath: boolean
+  try {
+    const url = new URL(path, 'http://internal')
+    pathname = url.pathname
+    parentId = url.searchParams.get('ParentId') || ''
+    isFiltersPath =
+      pathname === '/emby/Items/Filters' ||
+      (Boolean(uid) && pathname === `/emby/Users/${uid}/Items/Filters`)
+  } catch {
+    pathname = path
+    isFiltersPath = path.includes('/Filters')
   }
+  const isCurrentUserItemsPath = Boolean(uid) && pathname === `/emby/Users/${uid}/Items`
+  const matchesCurrentLibrary = !libId || libId === 'all' ? !parentId : parentId === libId
+  const isCurrentDetailPath =
+    Boolean(libId && libId !== 'all') &&
+    (pathname === `/emby/Items/${libId}` ||
+      (Boolean(uid) && pathname === `/emby/Users/${uid}/Items/${libId}`))
+  // Only the currently viewed list or its directory detail may be cancelled
+  // by a 403. Sidebar Views and Filters rejections only affect their own keys.
+  const affectsCurrentList = !isFiltersPath && isCurrentUserItemsPath && matchesCurrentLibrary
+  const affectsCurrentDetail = !isFiltersPath && isCurrentDetailPath
+  const affectsCurrentFilters =
+    isFiltersPath && (!parentId || !libId || libId === 'all' || parentId === libId)
+
+  if (affectsCurrentList) {
+    items.value = []
+    total.value = 0
+    hasMore.value = false
+    loading.value = false
+    loadingMore.value = false
+    loadMoreError.value = ''
+    loadError.value = '无权查看该媒体库内容'
+    abortController(itemsCtrl)
+    abortController(appendCtrl)
+    itemsCtrl = null
+    appendCtrl = null
+  }
+  if (affectsCurrentDetail) {
+    metaLoadedRouteKey = ''
+    metaError.value = '无权查看该目录'
+    loading.value = false
+    abortController(metaCtrl)
+    metaCtrl = null
+  }
+  if (affectsCurrentFilters) {
+    filtersRouteKey = ''
+    filtersError.value = '无权加载筛选条件'
+    abortController(filtersCtrl)
+    filtersCtrl = null
+  }
+  // Exact-key eviction only; a sidebar/other-scope 403 must not abort an
+  // unrelated in-flight directory detail or list request.
+  evictApiCacheExact(path)
+}
+
+onMounted(() => {
+  resetRouteStateFromQuery()
+  if (typeof IntersectionObserver !== 'undefined') {
+    observer = new IntersectionObserver(
+      (entries) => {
+        if (disposed) return
+        if (entries.some((e) => e.isIntersecting)) {
+          void loadMore()
+        }
+      },
+      { rootMargin: '320px' },
+    )
+    if (sentinelRef.value) observer.observe(sentinelRef.value)
+  }
+  unsubscribeInvalidation = onResourceInvalidated((detail) => {
+    const prefixes = detail?.prefixes || []
+    const libId = String(route.params.id || '')
+    const affectsItems = prefixes.some(
+      (p) =>
+        !p ||
+        prefixOverlaps(p, '/emby/Users/') ||
+        prefixOverlaps(p, '/emby/Items'),
+    )
+    const affectsFilters = prefixes.some((p) => !p || prefixOverlaps(p, '/emby/Items/Filters'))
+    if (!affectsItems && !affectsFilters) return
+    if (affectsFilters) filtersRouteKey = ''
+    if (affectsItems) viewsStore.invalidateMetadata()
+    if (metaLoadedRouteKey === currentRouteToken() && libId && libId !== 'all') {
+      // Re-fetch metadata + first page + filters for the current scope.
+      metaLoadedRouteKey = ''
+      void loadPage()
+    } else {
+      void reload()
+    }
+  })
+  void loadPage()
+  window.addEventListener('emby-lite:resource-forbidden', onForbiddenResourceEvent)
 })
 
 watch(sentinelRef, (el, prev) => {
+  if (disposed) return
   if (prev && observer) observer.unobserve(prev)
   if (el && observer) observer.observe(el)
 })
 
+watch(
+  () => auth.identityGen,
+  () => {
+    if (disposed) return
+    metaLoadedRouteKey = ''
+    filtersRouteKey = ''
+    committed = null
+    void loadPage()
+  },
+)
+
 onBeforeUnmount(() => {
-  if (searchTimer) window.clearTimeout(searchTimer)
+  disposed = true
+  requestGen += 1
+  if (searchTimer) {
+    window.clearTimeout(searchTimer)
+    searchTimer = undefined
+  }
+  abortController(metaCtrl)
+  abortController(filtersCtrl)
+  abortController(itemsCtrl)
+  abortController(appendCtrl)
+  metaCtrl = null
+  filtersCtrl = null
+  itemsCtrl = null
+  appendCtrl = null
+  unsubscribeInvalidation?.()
+  window.removeEventListener('emby-lite:resource-forbidden', onForbiddenResourceEvent)
+  unsubscribeInvalidation = null
   observer?.disconnect()
+  observer = null
 })
 </script>
 

@@ -102,6 +102,20 @@
               </li>
             </ul>
           </div>
+          <div v-else-if="sidebarError" class="space-y-1">
+            <p v-if="!railMode" class="px-2 text-[11px] text-ink-secondary" role="status">{{ sidebarError }}</p>
+            <button type="button" class="px-2 text-[11px] underline text-ink-secondary hover:text-ink" @click="loadLibraries(true)">
+              重试
+            </button>
+          </div>
+          <p
+            v-if="libraries.length > 0 && sidebarError && !railMode"
+            class="px-2 text-[11px] text-ink-secondary flex items-center gap-1"
+            role="status"
+          >
+            <span class="truncate">{{ sidebarError }}</span>
+            <button type="button" class="underline hover:text-ink shrink-0" @click="loadLibraries(true)">重试</button>
+          </p>
 
           <!-- Admin -->
           <div v-if="auth.isAdmin">
@@ -318,8 +332,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, h, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { NDropdown, NDrawer, NDrawerContent } from 'naive-ui'
 import { useMediaQuery } from '@vueuse/core'
 import IconLibrary from '~icons/lucide/library'
@@ -334,24 +347,41 @@ import IconMonitor from '~icons/lucide/monitor'
 import IconMoon from '~icons/lucide/moon'
 import IconSettings from '~icons/lucide/settings'
 import IconSun from '~icons/lucide/sun'
-import { apiFetchCached, getToken, invalidateApiCache } from '../api/client'
+import {
+  apiFetchCached,
+  captureApiIdentity,
+  getApiSessionEpoch,
+  getToken,
+  invalidateApiCache,
+  isAbortError,
+  isForbiddenError,
+  evictApiCache,
+  evictApiCacheExact,
+  onResourceInvalidated,
+} from '../api/client'
 import { useAuthStore } from '../stores/auth'
+import { useLibraryViewsStore } from '../stores/libraryViews'
 import { useThemeStore } from '../stores/theme'
 import CommandSearchModal from '../components/CommandSearchModal.vue'
 import AdminSidebarNav from '../components/admin/AdminSidebarNav.vue'
 
 const auth = useAuthStore()
 const themeStore = useThemeStore()
+const viewsStore = useLibraryViewsStore()
 const route = useRoute()
 const router = useRouter()
-
 const libraries = ref<any[]>([])
 const searchModalOpen = ref(false)
 const mobileDrawerOpen = ref(false)
+const activeTasks = ref<Record<string, any>>({})
 const activeTask = ref<any>(null)
 let sse: EventSource | null = null
-
-// Tablets get an icon rail; only lg+ gets the full sidebar (fixes the 768-1023
+let sseToken = ''
+let sseUid = ''
+let sseAdmin = false
+let unsubscribeInvalidation: (() => void) | null = null
+let sidebarRequestGen = 0
+const sidebarError = ref('')
 // dead zone where a 240px sidebar squeezed the poster grid to ~118px).
 const isDesktop = useMediaQuery('(min-width: 1024px)')
 const railMode = computed(() => themeStore.sidebarCollapsed || !isDesktop.value)
@@ -420,20 +450,82 @@ function formatActiveTaskLabel(t: any): string {
   return msg
 }
 
+function closeOldSSE() {
+  if (sse) {
+    try {
+      sse.close()
+    } catch {
+      // ignore close errors
+    }
+    sse = null
+  }
+  sseToken = ''
+  sseUid = ''
+  sseAdmin = false
+  activeTasks.value = {}
+  activeTask.value = null
+}
+
+function clearLayoutState() {
+  closeOldSSE()
+  libraries.value = []
+  searchModalOpen.value = false
+  mobileDrawerOpen.value = false
+  sidebarRequestGen += 1
+  viewsStore.reset()
+}
+
 async function loadLibraries(force = false) {
   const uid = auth.user?.Id
   if (!uid) return
+  const reqGen = ++sidebarRequestGen
+  const identity = captureApiIdentity()
+  const stillCurrent = () =>
+    reqGen === sidebarRequestGen &&
+    identity.epoch === getApiSessionEpoch() &&
+    auth.user?.Id === identity.userId
+  viewsStore.ensureSession()
+  if (!force && viewsStore.sidebarLoaded) {
+    libraries.value = viewsStore.getSidebarViews()
+  }
   try {
     const res = await apiFetchCached(`/emby/Users/${uid}/Views?IncludeHidden=true`, {
       ttlMs: 30000,
       force,
       onUpdate: (fresh: any) => {
-        libraries.value = fresh?.Items || []
+        if (!stillCurrent()) return
+        viewsStore.applySidebarViews(fresh?.Items || [], identity)
+        libraries.value = viewsStore.getSidebarViews()
+      },
+      onError: (err) => {
+        if (!stillCurrent() || isAbortError(err)) return
+        if (isForbiddenError(err)) {
+          // Background 403 on a refresh must not leave the old (possibly
+          // now-forbidden) list silently displayed with just an error text
+          // the exclusive v-if/v-else-if template branch never shows.
+          evictApiCache(`/emby/Users/${uid}/Views`)
+          libraries.value = []
+          viewsStore.reset()
+          sidebarError.value = '无权查看媒体库列表'
+        } else {
+          sidebarError.value = `媒体库列表刷新失败：${(err as any)?.message || '请稍后重试'}`
+        }
       },
     })
-    libraries.value = (res as any)?.Items || []
-  } catch {
-    // sidebar library list is non-critical
+    if (!stillCurrent()) return
+    sidebarError.value = ''
+    viewsStore.applySidebarViews((res as any)?.Items || [], identity)
+    libraries.value = viewsStore.getSidebarViews()
+  } catch (e) {
+    if (isAbortError(e) || !stillCurrent()) return
+    if (isForbiddenError(e)) {
+      evictApiCache(`/emby/Users/${uid}/Views`)
+      libraries.value = []
+      viewsStore.reset()
+      sidebarError.value = '无权查看媒体库列表'
+    } else {
+      sidebarError.value = `媒体库列表加载失败：${(e as any)?.message || '请检查网络后重试'}`
+    }
   }
 }
 
@@ -441,22 +533,64 @@ function onHomeSettingsUpdated() {
   loadLibraries(true)
 }
 
-function connectGlobalSSE() {
-  if (!auth.isAdmin) return
+function onForbiddenResourceEvent(e: Event) {
+  const detail = (e as CustomEvent<{ path?: string }>)?.detail
+  const path = detail?.path || ''
+  const uid = auth.user?.Id || ''
+  if (!path) return
+  let pathname = path
+  try {
+    pathname = new URL(path, 'http://internal').pathname
+  } catch {
+    // keep raw path
+  }
+  // Only this sidebar's OWN Views request counts as a rejection of the
+  // sidebar itself. Evict that exact request key so a 403 on the sidebar
+  // never sweeps up or aborts an unrelated directory/list request under
+  // /emby/Users/{uid}/Items.
+  const isOwnViewsPath = Boolean(uid) && pathname === `/emby/Users/${uid}/Views`
+  if (!isOwnViewsPath) return
+  evictApiCacheExact(path)
+  libraries.value = []
+  viewsStore.reset()
+  sidebarError.value = '无权查看媒体库列表'
+}
+
+function connectGlobalSSE(forceReconnect = false) {
+  const uid = auth.user?.Id || ''
   const token = getToken()
-  if (!token) return
-  sse = new EventSource(`/api/admin/tasks/events?api_key=${encodeURIComponent(token)}`)
-  sse.addEventListener('task', (e: MessageEvent) => {
+  const isAdmin = Boolean(auth.isAdmin && uid && token)
+  if (!forceReconnect && sse && sseUid === uid && sseToken === token && sseAdmin === isAdmin) {
+    return
+  }
+  closeOldSSE()
+  if (!isAdmin) return
+  sseToken = token
+  sseUid = uid
+  sseAdmin = isAdmin
+  const source = new EventSource(`/api/admin/tasks/events?api_key=${encodeURIComponent(token)}`)
+  sse = source
+  source.addEventListener('task', (e: MessageEvent) => {
+    if (sse !== source) return
+    if (!auth.isAdmin || auth.user?.Id !== uid || getToken() !== token) {
+      closeOldSSE()
+      return
+    }
     try {
       const ev = JSON.parse(e.data)
-      if (!ev?.task) return
+      if (!ev?.task?.id) return
+      const taskId = String(ev.task.id)
       if (ev.task.status === 'running' || ev.task.status === 'pending') {
+        activeTasks.value = { ...activeTasks.value, [taskId]: ev.task }
         activeTask.value = ev.task
-      } else if (activeTask.value?.id === ev.task.id) {
-        activeTask.value = null
-        invalidateApiCache('/api/web/home')
-        invalidateApiCache('/emby/')
-        loadLibraries()
+      } else {
+        const next = { ...activeTasks.value }
+        delete next[taskId]
+        activeTasks.value = next
+        activeTask.value = Object.values(next)[0] || null
+        invalidateApiCache()
+        // Notify both sidebar and home to refresh with the new generation.
+        window.dispatchEvent(new CustomEvent('emby-lite:home-settings-updated'))
       }
     } catch {
       // ignore malformed event
@@ -472,22 +606,56 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 async function handleLogout() {
-  invalidateApiCache()
+  clearLayoutState()
   await auth.logout()
-  router.push({ name: 'login' })
+  await router.push({ name: 'login' })
 }
 
+watch(
+  () => [auth.user?.Id, auth.identityGen, auth.isAdmin, auth.token],
+  ([rawUid, , rawAdmin], prev) => {
+    const uid = String(rawUid || '')
+    const prevUid = prev ? String(prev[0] || '') : ''
+    const prevAdmin = Boolean(prev?.[2])
+    if (uid !== prevUid || Boolean(prevAdmin) !== Boolean(rawAdmin)) {
+      clearLayoutState()
+      if (uid) {
+        loadLibraries(true)
+      }
+      connectGlobalSSE(true)
+      return
+    }
+    if (uid) connectGlobalSSE(false)
+  },
+)
+
 onMounted(() => {
+  viewsStore.ensureSession()
+  if (viewsStore.sidebarLoaded) {
+    libraries.value = viewsStore.getSidebarViews()
+  }
   loadLibraries()
-  connectGlobalSSE()
+  connectGlobalSSE(true)
   window.addEventListener('keydown', onKeyDown)
   window.addEventListener('emby-lite:home-settings-updated', onHomeSettingsUpdated)
+  unsubscribeInvalidation = onResourceInvalidated((detail) => {
+    const prefixes = detail?.prefixes || []
+    const affectsViews = prefixes.some((p) => !p || p.startsWith('/emby/') || p.startsWith('/api/web/'))
+    if (affectsViews && auth.user?.Id) {
+      viewsStore.invalidateMetadata()
+      loadLibraries(true)
+    }
+  })
+  window.addEventListener('emby-lite:resource-forbidden', onForbiddenResourceEvent)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('emby-lite:home-settings-updated', onHomeSettingsUpdated)
-  sse?.close()
+  unsubscribeInvalidation?.()
+  window.removeEventListener('emby-lite:resource-forbidden', onForbiddenResourceEvent)
+  unsubscribeInvalidation = null
+  closeOldSSE()
 })
 </script>
 

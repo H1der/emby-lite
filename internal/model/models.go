@@ -1,6 +1,13 @@
 package model
 
-import "time"
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
 
 // PermissionGroup defines reusable user access policies.
 type PermissionGroup struct {
@@ -32,6 +39,7 @@ type User struct {
 	Disabled          bool       `gorm:"default:false;not null" json:"disabled"`
 	ExpiresAt         *time.Time `json:"expires_at"`
 	LastLoginAt       *time.Time `json:"last_login_at"`
+	DataRevision      string     `gorm:"size:64;default:''" json:"-"`
 	CreatedAt         time.Time  `json:"created_at"`
 	UpdatedAt         time.Time  `json:"updated_at"`
 }
@@ -292,8 +300,238 @@ type UserData struct {
 	IsFavorite     bool       `gorm:"default:false;not null" json:"is_favorite"`
 	HideFromResume bool       `gorm:"default:false;not null" json:"hide_from_resume"`
 	LastPlayedAt   *time.Time `gorm:"index" json:"last_played_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	LastActivityAt *time.Time `json:"last_activity_at,omitempty"`
+	UpdatedAt      time.Time  `gorm:"autoUpdateTime:false" json:"updated_at"`
 }
+
+// Save must persist the exact UpdatedAt used here. GORM's automatic update
+// timestamp would replace it after this hook. Map updates set both columns.
+func (u *UserData) BeforeSave(_ *gorm.DB) error {
+	now := time.Now().UTC()
+	if u.UpdatedAt.IsZero() {
+		u.UpdatedAt = now
+	}
+	act := u.UpdatedAt
+	if u.LastPlayedAt != nil && !u.LastPlayedAt.IsZero() {
+		act = *u.LastPlayedAt
+	}
+	a := act
+	u.LastActivityAt = &a
+	return nil
+}
+
+// AfterSave/AfterDelete advance the authoritative per-user data generation and
+// mark materialized progress dirty in the same transaction as the write.
+func (u *UserData) AfterSave(tx *gorm.DB) error {
+	return BumpUserGenerationDirtyItem(tx, u.UserID, u.ItemID)
+}
+
+func (u *UserData) AfterDelete(tx *gorm.DB) error {
+	return BumpUserGenerationDirtyItem(tx, u.UserID, u.ItemID)
+}
+
+// BumpUserGenerationDirty upserts the user's resume state row, increments its
+// generation and marks the whole user's materialized progress dirty atomically.
+func BumpUserGenerationDirty(tx *gorm.DB, userID string) error {
+	return bumpUserGeneration(tx, userID, "", true)
+}
+
+// BumpUserGenerationDirtyItem marks the affected series row/key dirty in the
+// same transaction as the write. Lock order is always user_resume_state first,
+// then dependent progress/dirty rows. Non-episode writes (e.g. movie playback
+// heartbeats) only advance generation and the data revision; they never mark
+// the user's episode materialization dirty.
+// lockProgressBarrier acquires the single global barrier shared by every
+// progress-table writer (bumps, rebuilds, resets). On PostgreSQL it locks the
+// persisted progress_epoch settings row FOR UPDATE; SQLite serializes writers
+// through its single-writer connection already.
+func lockProgressBarrier(tx *gorm.DB) error {
+	if tx == nil || tx.Dialector.Name() != "postgres" {
+		return nil
+	}
+	// Shared lock only: ordinary per-user progress writers must never
+	// serialize against each other, only against ResetAll's explicit
+	// FOR UPDATE on this same row.
+	var s Setting
+	err := tx.Clauses(clause.Locking{Strength: "KEY SHARE"}).Where("key = ?", "progress_epoch").First(&s).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	return err
+}
+
+func BumpUserGenerationDirtyItem(tx *gorm.DB, userID, itemID string) error {
+	if tx == nil || userID == "" {
+		return nil
+	}
+	key, err := resolveUserDataSeriesKey(tx, itemID)
+	if err != nil {
+		return err
+	}
+	if key == "" {
+		// Non-episode / non-series writes (e.g. movie playback heartbeats) only
+		// advance DataRevision; they never touch progress_epoch or the episode
+		// materialization tables, so concurrent movie heartbeats across
+		// different users never serialize on the shared progress barrier.
+		rev := fmt.Sprintf("%d", time.Now().UTC().UnixNano())
+		return tx.Exec(`UPDATE users SET data_revision = ? WHERE id = ?`, rev, userID).Error
+	}
+	return bumpUserGeneration(tx, userID, key, false)
+}
+
+// BumpUserGenerationDirtySeries marks one explicit series key dirty for a user.
+func BumpUserGenerationDirtySeries(tx *gorm.DB, userID, seriesKey string) error {
+	if tx == nil || userID == "" {
+		return nil
+	}
+	return bumpUserGeneration(tx, userID, seriesKey, false)
+}
+
+func resolveUserDataSeriesKey(tx *gorm.DB, itemID string) (string, error) {
+	if tx == nil || itemID == "" {
+		return "", nil
+	}
+	var it struct {
+		Type     string
+		SeriesID string
+		SeasonID string
+	}
+	err := tx.Table("items").Select("type, series_id, season_id").Where("id = ?", itemID).Take(&it).Error
+	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return "", nil
+		}
+		return "", err
+	}
+	switch it.Type {
+	case "Episode":
+		if it.SeriesID != "" {
+			return it.SeriesID, nil
+		}
+		if it.SeasonID != "" {
+			var season struct{ SeriesID string }
+			if err := tx.Table("items").Select("series_id").Where("id = ?", it.SeasonID).Take(&season).Error; err == nil && season.SeriesID != "" {
+				return season.SeriesID, nil
+			}
+			return "season:" + it.SeasonID, nil
+		}
+	case "Season":
+		if it.SeriesID != "" {
+			return it.SeriesID, nil
+		}
+		return "season:" + itemID, nil
+	case "Series":
+		return itemID, nil
+	}
+	return "", nil
+}
+
+func bumpUserGeneration(tx *gorm.DB, userID, seriesKey string, fullDirty bool) error {
+	if tx == nil || userID == "" {
+		return nil
+	}
+	if err := lockProgressBarrier(tx); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	// Always lock/upsert the per-user state row first (stable lock order).
+	if err := tx.Exec(`INSERT INTO user_resume_state (user_id, rule_version, dirty, full_dirty, generation, built_at, updated_at)
+		VALUES (?, '', ?, ?, 1, ?, ?)
+		ON CONFLICT (user_id) DO UPDATE SET
+			dirty = CASE WHEN ? THEN ? ELSE user_resume_state.dirty END,
+			full_dirty = CASE WHEN ? THEN ? ELSE user_resume_state.full_dirty END,
+			generation = user_resume_state.generation + 1,
+			updated_at = ?`,
+		userID, fullDirty, fullDirty, now, now,
+		fullDirty, true,
+		fullDirty, true,
+		now).Error; err != nil {
+		return err
+	}
+	if seriesKey != "" {
+		if err := tx.Exec(`INSERT INTO user_progress_dirty (user_id, series_id, created_at)
+			VALUES (?, ?, ?)
+			ON CONFLICT (user_id, series_id) DO NOTHING`, userID, seriesKey, now).Error; err != nil {
+			return err
+		}
+		if err := tx.Table("user_series_progress").
+			Where("user_id = ? AND series_id = ?", userID, seriesKey).
+			Update("rule_version", "dirty").Error; err != nil {
+			return err
+		}
+	}
+	rev := fmt.Sprintf("%d", now.UnixNano())
+	return tx.Exec(`UPDATE users SET data_revision = ? WHERE id = ?`, rev, userID).Error
+}
+
+// BumpUserGenerationOnly increments the generation of an existing state row
+// without marking the whole user dirty (used by targeted series invalidation).
+func BumpUserGenerationOnly(tx *gorm.DB, userID string) error {
+	if tx == nil || userID == "" {
+		return nil
+	}
+	if err := lockProgressBarrier(tx); err != nil {
+		return err
+	}
+	return tx.Model(&UserResumeState{}).
+		Where("user_id = ?", userID).
+		Updates(map[string]any{"generation": gorm.Expr("generation + 1"), "updated_at": time.Now().UTC()}).Error
+}
+
+// UserSeriesProgress materializes the heavy Continue Watching / Next Up state
+// per (user, series key). SeriesID stores the same key shape as
+// buildResumeDTOsMerged: real series id or "season:<seasonId>" for episodes
+// whose series cannot be resolved.
+type UserSeriesProgress struct {
+	UserID                string     `gorm:"primaryKey;size:64" json:"user_id"`
+	SeriesID              string     `gorm:"primaryKey;size:96" json:"series_id"`
+	LibraryID             string     `gorm:"size:64" json:"library_id"`
+	NextUpLibraryID       string     `gorm:"size:64" json:"next_up_library_id"`
+	SeriesLibrariesJSON   string     `gorm:"type:text" json:"-"`
+	ResumeItemID          string     `gorm:"size:64" json:"resume_item_id"`
+	ResumeKind            string     `gorm:"size:16" json:"resume_kind"` // in_progress | next_up
+	ResumeActivityAt      *time.Time `json:"resume_activity_at"`
+	ResumeOrderActivityAt *time.Time `json:"resume_order_activity_at"`
+	ResumeUpdatedAt       *time.Time `json:"resume_updated_at"`
+	ResumeSeasonNum       int        `json:"resume_season_num"`
+	ResumeEpisodeNum      int        `json:"resume_episode_num"`
+	ResumeOrderItemID     string     `gorm:"size:64" json:"resume_order_item_id"`
+	NextUpItemID          string     `gorm:"size:64" json:"next_up_item_id"`
+	NextUpActivityAt      *time.Time `json:"next_up_activity_at"`
+	NextUpUpdatedAt       *time.Time `json:"next_up_updated_at"`
+	HideFromResume        bool       `gorm:"default:false;not null" json:"hide_from_resume"`
+	RuleVersion           string     `gorm:"size:64;not null" json:"rule_version"`
+	UpdatedAt             time.Time  `json:"updated_at"`
+}
+
+func (UserSeriesProgress) TableName() string { return "user_series_progress" }
+
+// UserResumeState tracks whether a user's materialized series progress is
+// current for the active resume rule version.
+type UserResumeState struct {
+	UserID        string    `gorm:"primaryKey;size:64" json:"user_id"`
+	RuleVersion   string    `gorm:"size:64;not null" json:"rule_version"`
+	Dirty         bool      `gorm:"default:false;not null" json:"dirty"`
+	FullDirty     bool      `gorm:"default:false;not null" json:"full_dirty"`
+	Generation    int64     `gorm:"default:0;not null" json:"generation"`
+	ProgressEpoch int64     `gorm:"column:progress_epoch;default:0;not null" json:"progress_epoch"`
+	BuiltAt       time.Time `json:"built_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+func (UserResumeState) TableName() string { return "user_resume_state" }
+
+// UserProgressDirty records the exact set of series keys invalidated for a user
+// so newly created series (never previously materialized) are not lost when key
+// writes find no existing progress row. Rows are always locked after the owning
+// user_resume_state row to keep the global lock order stable.
+type UserProgressDirty struct {
+	UserID    string    `gorm:"primaryKey;size:64"`
+	SeriesID  string    `gorm:"primaryKey;size:96"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func (UserProgressDirty) TableName() string { return "user_progress_dirty" }
 
 type PlaybackLease struct {
 	PlaySessionID string    `gorm:"primaryKey;size:64" json:"play_session_id"`
@@ -445,6 +683,19 @@ type DanmakuBinding struct {
 	UpdatedAt    time.Time `json:"updated_at"`
 }
 
+// ProgressPendingInvalidation durably records an item whose runtime duration
+// changed, written in the same transaction as the runtime_ticks update, so a
+// crash or a later batch's failure can never silently drop the invalidation
+// for an already-committed duration change. Multiple concurrent writers
+// append without colliding; a consumer only needs to track the max id it has
+// already processed.
+type ProgressPendingInvalidation struct {
+	ID        int64     `gorm:"primaryKey;autoIncrement" json:"id"`
+	ItemID    string    `gorm:"size:64;not null;index" json:"item_id"`
+	Kind      string    `gorm:"size:32;not null" json:"kind"`
+	CreatedAt time.Time `gorm:"index" json:"created_at"`
+}
+
 // AllModels returns all GORM entity models in migration order.
 func AllModels() []any {
 	return []any{
@@ -470,6 +721,10 @@ func AllModels() []any {
 		&ItemMetadataLock{},
 		&ScrapeMatchQueue{},
 		&UserData{},
+		&UserSeriesProgress{},
+		&UserResumeState{},
+		&UserProgressDirty{},
+		&ProgressPendingInvalidation{},
 		&PlaybackLease{},
 		&IntroMarker{},
 		&ItemChapter{},

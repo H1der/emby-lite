@@ -17,6 +17,7 @@ import (
 	"emby-lite/internal/auth"
 	"emby-lite/internal/database"
 	"emby-lite/internal/model"
+	"emby-lite/internal/progress"
 	"emby-lite/internal/scanner"
 
 	"github.com/glebarez/sqlite"
@@ -397,7 +398,7 @@ func (s *Service) Import(req EmbyMigrationRequest) (*ImportReport, error) {
 // API runs it as a background task: the browser only enqueues and then polls. Cancelling
 // ctx stops the run at the current phase and returns ctx.Err() so the task queue can mark
 // the task cancelled instead of failed.
-func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationRequest, onProgress ImportProgress) (*ImportReport, error) {
+func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationRequest, onProgress ImportProgress) (rep *ImportReport, retErr error) {
 	resolved := resolveSources(req)
 	if resolved.UsersDBPath == "" && resolved.LibraryDBPath == "" && resolved.RootDefaultDir == "" {
 		return nil, errors.New("请指定 Emby 配置目录，或至少填写 root/default、users.db、library.db 中的一项")
@@ -420,6 +421,25 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 	wantWatch := boolOrDefault(req.ImportWatch, true)
 
 	report := &ImportReport{Warnings: warnings}
+	finalized := false
+	defer func() {
+		if !finalized {
+			if resetErr := progress.ResetAll(s.db); resetErr != nil {
+				if retErr != nil {
+					retErr = errors.Join(retErr, fmt.Errorf("reset progress state: %w", resetErr))
+				} else {
+					retErr = fmt.Errorf("reset progress state: %w", resetErr)
+				}
+			}
+			if bumpErr := progress.BumpLibraryRevision(s.db); bumpErr != nil {
+				if retErr != nil {
+					retErr = errors.Join(retErr, fmt.Errorf("bump library revision: %w", bumpErr))
+				} else {
+					retErr = fmt.Errorf("bump library revision: %w", bumpErr)
+				}
+			}
+		}
+	}()
 
 	// Keep a complete raw copy before anything touches the target database. The
 	// normalized import below is intentionally lossy for fields emby-lite does
@@ -1253,7 +1273,11 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 	if onProgress != nil {
 		onProgress(totalWork, totalWork, "迁移完成，正在刷新媒体库…")
 	}
+	if err := progress.ResetAll(s.db); err != nil {
+		return report, err
+	}
 	s.db.BumpLibraryRevision()
+	finalized = true
 	return report, nil
 }
 

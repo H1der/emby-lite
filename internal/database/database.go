@@ -35,6 +35,12 @@ type DB struct {
 
 	settingsMu    sync.RWMutex
 	settingsCache map[string]string
+	settingsExp   map[string]time.Time
+
+	libRevMu  sync.RWMutex
+	libRevVal string
+	libRevExp time.Time
+	libRevSeq uint64
 }
 
 // Read returns the read-optimized GORM handle (concurrent reader pool in SQLite WAL mode).
@@ -166,6 +172,12 @@ func (d *DB) Migrate() error {
 	if err := d.migratePeopleColumns(); err != nil {
 		return fmt.Errorf("migrate people columns: %w", err)
 	}
+	if err := d.migrateUserDataActivity(); err != nil {
+		return fmt.Errorf("migrate user_data activity: %w", err)
+	}
+	if err := d.migrateProgressSchema(); err != nil {
+		return fmt.Errorf("migrate progress schema: %w", err)
+	}
 
 	// Composite indexes for hot Emby browsing, sorting, resume, and batch DTO preloading.
 	compositeIndexes := []string{
@@ -180,6 +192,19 @@ func (d *DB) Migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_user_data_resume ON user_data (user_id, played, hide_from_resume, position_ticks, updated_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_user_data_user_played_item ON user_data (user_id, played, item_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_user_data_fav ON user_data (user_id, is_favorite, item_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_data_last_activity ON user_data (user_id, hide_from_resume, last_activity_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_data_played_activity ON user_data (user_id, played, last_activity_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_data_activity_effective ON user_data (user_id, hide_from_resume, (COALESCE(last_played_at, updated_at)) DESC, updated_at DESC, item_id ASC)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_data_played_activity_effective ON user_data (user_id, played, (COALESCE(last_played_at, updated_at)) DESC, updated_at DESC, item_id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_items_lib_added_pick ON items (library_id, soft_deleted_at, added_at DESC, id ASC)`,
+		`CREATE INDEX IF NOT EXISTS idx_items_validate_cover ON items (id, type, library_id, soft_deleted_at, series_id, season_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_items_lib_year ON items (library_id, soft_deleted_at, year)`,
+		`CREATE INDEX IF NOT EXISTS idx_items_lib_rating ON items (library_id, soft_deleted_at, official_rating)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_series_progress_resume ON user_series_progress (user_id, hide_from_resume, resume_activity_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_series_progress_topk_v2 ON user_series_progress (user_id, hide_from_resume, resume_activity_at DESC, (COALESCE(resume_order_activity_at, resume_activity_at)) DESC, (CASE WHEN resume_updated_at IS NULL THEN 1 ELSE 0 END) ASC, resume_updated_at DESC, resume_season_num DESC, resume_episode_num DESC, (COALESCE(NULLIF(resume_order_item_id, ''), resume_item_id)) ASC, series_id ASC, resume_item_id, resume_kind, library_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_series_progress_dirty_rule ON user_series_progress (user_id, rule_version, series_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_series_progress_nextup ON user_series_progress (user_id, next_up_activity_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_series_progress_anomaly ON user_series_progress (user_id, resume_kind, resume_activity_at, resume_item_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_item_images_item_kind_idx ON item_images (item_id, kind, index_num)`,
 		`CREATE INDEX IF NOT EXISTS idx_item_people_item_sort ON item_people (item_id, sort_idx ASC)`,
 		`CREATE INDEX IF NOT EXISTS idx_item_people_person_role_item ON item_people (person_id, role_type, item_id)`,
@@ -187,8 +212,22 @@ func (d *DB) Migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_item_genres_genre_item ON item_genres (genre, item_id)`,
 	}
 	for _, stmt := range compositeIndexes {
-		if err := d.Gorm.Exec(stmt).Error; err != nil {
-			slog.Warn("create composite index warning", "sql", stmt, "err", err)
+		if err := d.ensureIndexStmt(stmt); err != nil {
+			return fmt.Errorf("create index: %w (sql=%s)", err, stmt)
+		}
+	}
+	// Retire indexes superseded by the effective-expression and complete-order
+	// indexes; older builds may still carry them after an in-place upgrade.
+	for _, dropStmt := range []string{
+		`DROP INDEX IF EXISTS idx_items_lib_active`,
+		`DROP INDEX IF EXISTS idx_items_updated_at`,
+		`DROP INDEX IF EXISTS idx_user_data_played_activity_order`,
+		`DROP INDEX IF EXISTS idx_user_data_activity_expr`,
+		`DROP INDEX IF EXISTS idx_user_data_played_activity_expr`,
+		`DROP INDEX IF EXISTS idx_user_series_progress_topk`,
+	} {
+		if err := d.Gorm.Exec(dropStmt).Error; err != nil {
+			slog.Warn("drop redundant index warning", "sql", dropStmt, "err", err)
 		}
 	}
 
@@ -196,10 +235,17 @@ func (d *DB) Migrate() error {
 	if d.Dialect == "postgres" {
 		if err := d.Gorm.Exec("CREATE EXTENSION IF NOT EXISTS pg_trgm").Error; err == nil {
 			d.HasTrgm = true
-			_ = d.Gorm.Exec("CREATE INDEX IF NOT EXISTS idx_items_name_trgm ON items USING gin (name gin_trgm_ops)").Error
-			_ = d.Gorm.Exec("CREATE INDEX IF NOT EXISTS idx_items_orig_name_trgm ON items USING gin (original_name gin_trgm_ops)").Error
+			if err := d.ensureIndexStmt("CREATE INDEX IF NOT EXISTS idx_items_name_trgm ON items USING gin (name gin_trgm_ops)"); err != nil {
+				slog.Warn("create name trgm index warning", "err", err)
+			}
+			if err := d.ensureIndexStmt("CREATE INDEX IF NOT EXISTS idx_items_orig_name_trgm ON items USING gin (original_name gin_trgm_ops)"); err != nil {
+				slog.Warn("create original_name trgm index warning", "err", err)
+			}
 		} else {
 			slog.Warn("pg_trgm extension unavailable, falling back to ILIKE search", "err", err)
+		}
+		if err := d.ensureIndexStmt(`CREATE INDEX IF NOT EXISTS idx_items_browse_sort_lower_c ON items (library_id, soft_deleted_at, type, (LOWER(sort_name) COLLATE "C"), id)`); err != nil {
+			return fmt.Errorf("create sort_lower_c index: %w", err)
 		}
 	} else if d.Dialect == "sqlite" {
 		if err := d.Gorm.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(item_id UNINDEXED, name, original_name, pinyin_initials)`).Error; err == nil {
@@ -240,6 +286,166 @@ func (d *DB) migratePeopleColumns() error {
 	return nil
 }
 
+// migrateUserDataActivity repairs the activity column before the indexes are built.
+func (d *DB) migrateUserDataActivity() error {
+	_, err := d.migrateUserDataActivityRows()
+	return err
+}
+
+func (d *DB) migrateUserDataActivityRows() (int64, error) {
+	if !d.Gorm.Migrator().HasColumn(&model.UserData{}, "last_activity_at") {
+		return 0, nil
+	}
+	// Give all source-less rows one stable timestamp, including rows in later
+	// batches. Each phase removes its own matches before the next statement.
+	fixedNow := time.Now().UTC()
+	rowID := "rowid"
+	if d.Dialect == "postgres" {
+		rowID = "ctid"
+	}
+	var written int64
+	repair := func(set, predicate string, args ...any) error {
+		// The row locator is only used within the statement that selected it.
+		stmt := `UPDATE user_data SET ` + set + ` WHERE ` + rowID + ` IN (
+			SELECT ` + rowID + ` FROM user_data WHERE ` + predicate + ` LIMIT 5000
+		)`
+		for {
+			res := d.Gorm.Exec(stmt, args...)
+			if res.Error != nil {
+				return res.Error
+			}
+			written += res.RowsAffected
+			if res.RowsAffected == 0 {
+				return nil
+			}
+		}
+	}
+	if err := repair("updated_at = ?, last_activity_at = ?",
+		"last_played_at IS NULL AND updated_at IS NULL", fixedNow, fixedNow); err != nil {
+		return written, err
+	}
+	err := repair("last_activity_at = COALESCE(last_played_at, updated_at)",
+		"last_activity_at IS NULL OR last_activity_at <> COALESCE(last_played_at, updated_at)")
+	return written, err
+}
+
+// ensureIndexStmt creates indexes with CONCURRENTLY on PostgreSQL (outside any
+// transaction) and validates that an existing index is valid on retry; SQLite
+// uses the normal CREATE INDEX path.
+func (d *DB) ensureIndexStmt(stmt string) error {
+	if d.Dialect != "postgres" {
+		return d.Gorm.Exec(stmt).Error
+	}
+	name := ""
+	if i := strings.Index(stmt, "EXISTS "); i >= 0 {
+		rest := stmt[i+7:]
+		if j := strings.Index(rest, " ON "); j > 0 {
+			name = strings.TrimSpace(rest[:j])
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	indexState := func() (exists, valid bool, err error) {
+		if name == "" {
+			return false, false, nil
+		}
+		var ex, val sql.NullBool
+		qerr := d.SQL.QueryRowContext(ctx, `SELECT
+			EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+				JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = current_schema() AND c.relname = $1),
+			COALESCE((SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+				JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = current_schema() AND c.relname = $1), false)`, name).Scan(&ex, &val)
+		if qerr != nil {
+			return false, false, qerr
+		}
+		return ex.Bool, val.Bool, nil
+	}
+	create := func() error {
+		cstmt := strings.Replace(stmt, "CREATE INDEX IF NOT EXISTS", "CREATE INDEX CONCURRENTLY IF NOT EXISTS", 1)
+		_, err := d.SQL.ExecContext(ctx, cstmt)
+		return err
+	}
+	dropInvalid := func() error {
+		if name == "" {
+			return fmt.Errorf("postgres index statement missing index name: %s", stmt)
+		}
+		if _, err := d.SQL.ExecContext(ctx, `DROP INDEX CONCURRENTLY IF EXISTS "`+strings.ReplaceAll(name, `"`, `""`)+`"`); err != nil {
+			return fmt.Errorf("drop invalid index %s: %w", name, err)
+		}
+		return nil
+	}
+	verify := func() error {
+		exists, valid, qerr := indexState()
+		if qerr != nil {
+			return fmt.Errorf("query index state %s: %w", name, qerr)
+		}
+		if !exists {
+			return fmt.Errorf("index %s does not exist", name)
+		}
+		if !valid {
+			return fmt.Errorf("index %s exists but is not valid", name)
+		}
+		return nil
+	}
+
+	err := create()
+	if err == nil {
+		if verr := verify(); verr == nil {
+			return nil
+		} else {
+			err = verr
+		}
+	}
+	if name != "" {
+		exists, valid, qerr := indexState()
+		if qerr != nil {
+			return fmt.Errorf("query index state %s after create failure (%v): %w", name, err, qerr)
+		}
+		if exists && valid {
+			return nil
+		}
+		if exists && !valid {
+			if derr := dropInvalid(); derr != nil {
+				return fmt.Errorf("index %s invalid after create (%v): %w", name, err, derr)
+			}
+			retryErr := create()
+			if retryErr != nil {
+				return fmt.Errorf("recreate index %s failed (initial=%v): %w", name, err, retryErr)
+			}
+			if verr := verify(); verr != nil {
+				return fmt.Errorf("index %s still invalid after recreate: %w", name, verr)
+			}
+			return nil
+		}
+		return fmt.Errorf("index %s create failed: %w", name, err)
+	}
+	return fmt.Errorf("create index failed (missing name): %w", err)
+}
+
+func (d *DB) migrateProgressSchema() error {
+	if d.Dialect != "postgres" {
+		return nil
+	}
+	if !d.Gorm.Migrator().HasTable(&model.UserSeriesProgress{}) {
+		return nil
+	}
+	var maxLen sql.NullInt64
+	err := d.SQL.QueryRowContext(context.Background(), `SELECT character_maximum_length
+		FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'user_series_progress' AND column_name = 'series_id'`).Scan(&maxLen)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if !maxLen.Valid || maxLen.Int64 < 96 {
+		if _, err := d.SQL.ExecContext(context.Background(), `ALTER TABLE user_series_progress ALTER COLUMN series_id TYPE varchar(96)`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (d *DB) SeedDefaults(cfg *config.Config) error {
 	if err := d.ensureSetting("server_id", randomHex(16)); err != nil {
 		return err
@@ -255,6 +461,9 @@ func (d *DB) SeedDefaults(cfg *config.Config) error {
 		return err
 	}
 	if err := d.ensureSetting("library_revision", "1"); err != nil {
+		return err
+	}
+	if err := d.ensureSetting("progress_epoch", "1"); err != nil {
 		return err
 	}
 
@@ -326,26 +535,45 @@ func (d *DB) CacheSetting(key, value string) {
 	if d.settingsCache == nil {
 		d.settingsCache = make(map[string]string, 16)
 	}
+	if d.settingsExp == nil {
+		d.settingsExp = make(map[string]time.Time, 16)
+	}
 	d.settingsCache[key] = value
+	d.settingsExp[key] = time.Now().Add(settingsCacheTTL)
 	d.settingsMu.Unlock()
 }
 
 func (d *DB) InvalidateSettingsCache() {
 	d.settingsMu.Lock()
 	d.settingsCache = make(map[string]string, 16)
+	d.settingsExp = make(map[string]time.Time, 16)
 	d.settingsMu.Unlock()
 }
 
+// settingsCacheTTL bounds cross-process visibility of settings reads (e.g.
+// resume-rule thresholds read via GetSetting/LoadRule): within one process a
+// write refreshes the cache immediately via cacheSetting; another instance's
+// write becomes visible here after at most this TTL via a re-read from the
+// database.
+const settingsCacheTTL = 2 * time.Second
+
 func (d *DB) GetSetting(key, fallback string) string {
 	d.settingsMu.RLock()
-	if v, ok := d.settingsCache[key]; ok {
-		d.settingsMu.RUnlock()
+	v, ok := d.settingsCache[key]
+	exp, hasExp := d.settingsExp[key]
+	fresh := ok && (!hasExp || time.Now().Before(exp))
+	d.settingsMu.RUnlock()
+	if fresh {
 		return v
 	}
-	d.settingsMu.RUnlock()
 
 	var s model.Setting
 	if err := d.Read().Where("key = ?", key).First(&s).Error; err != nil {
+		if ok {
+			// Stale-but-present cache entry beats a fallback on a transient
+			// read failure.
+			return v
+		}
 		return fallback
 	}
 	d.cacheSetting(key, s.Value)
@@ -365,13 +593,179 @@ func (d *DB) SetSetting(key, value string, encrypted bool) error {
 	return nil
 }
 
+// libraryRevisionTTL bounds cross-process visibility of library_revision updates.
+// Within one process BumpLibraryRevision refreshes the cache immediately; other
+// instances observe changes after at most this TTL by re-reading the settings row.
+const libraryRevisionTTL = 500 * time.Millisecond
+
+// GetLibraryRevision returns the current library revision with a short-lived
+// cache so changes made by another process (or DB writer) become visible quickly.
 func (d *DB) GetLibraryRevision() string {
-	return d.GetSetting("library_revision", "1")
+	rev, err := d.GetLibraryRevisionErr()
+	if err != nil {
+		return ""
+	}
+	return rev
+}
+
+// GetLibraryRevisionErr is the error-aware revision reader used by cache key
+// resolution. A failed database read must never be papered over with a fixed
+// "1" revision: callers bypass shared caches instead of serving stale entries.
+func (d *DB) GetLibraryRevisionErr() (string, error) {
+	const maxAttempts = 3
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		now := time.Now()
+		d.libRevMu.RLock()
+		if d.libRevVal != "" && now.Before(d.libRevExp) {
+			v := d.libRevVal
+			d.libRevMu.RUnlock()
+			return v, nil
+		}
+		seq := d.libRevSeq
+		d.libRevMu.RUnlock()
+		rev, err := readLibraryRevisionFn(d)
+		if err != nil {
+			return "", err
+		}
+		d.libRevMu.Lock()
+		if d.libRevSeq == seq {
+			d.libRevVal = rev
+			d.libRevExp = now.Add(libraryRevisionTTL)
+			d.libRevMu.Unlock()
+			return rev, nil
+		}
+		// A publish (or another bump) committed while this read was in
+		// flight and invalidated the cache (libRevSeq moved past seq). The
+		// value we just read was captured before that change and must never
+		// be written back into the cache or returned as authoritative --
+		// doing so is exactly how a slow reader could resurrect a revision
+		// that was already superseded before this read even started.
+		if d.libRevVal != "" {
+			// Another goroutine already refilled the cache with a newer value
+			// by the time we re-acquired the lock; that is authoritative.
+			v := d.libRevVal
+			d.libRevMu.Unlock()
+			return v, nil
+		}
+		d.libRevMu.Unlock()
+		// Cache is still empty and our read is stale: loop and re-read the
+		// authoritative value from the database instead of serving or
+		// caching this one.
+	}
+	return "", fmt.Errorf("library revision read conflicted with a concurrent publish %d times", maxAttempts)
+}
+
+var readLibraryRevisionFn = func(d *DB) (string, error) { return d.readLibraryRevisionFromDB() }
+
+func (d *DB) readLibraryRevisionFromDB() (string, error) {
+	if d.Gorm == nil {
+		return "", fmt.Errorf("database unavailable")
+	}
+	var s model.Setting
+	if err := d.Read().Where("key = ?", "library_revision").First(&s).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return "1", nil
+		}
+		return "", err
+	}
+	if strings.TrimSpace(s.Value) == "" {
+		return "1", nil
+	}
+	return s.Value, nil
 }
 
 func (d *DB) BumpLibraryRevision() {
+	if err := d.BumpLibraryRevisionErr(); err != nil {
+		slog.Warn("bump library revision failed", "err", err)
+	}
+}
+
+func (d *DB) BumpLibraryRevisionErr() error {
+	// The DB write and the local cache publish must be one atomic unit:
+	// otherwise a slower bump that committed first in the DB can resume
+	// after a faster concurrent bump already published its newer value
+	// locally, overwriting the cache with the older revision and bumping
+	// the sequence past it so the stale value looks authoritative.
+	d.libRevMu.Lock()
+	defer d.libRevMu.Unlock()
 	now := fmt.Sprintf("%d", time.Now().UnixNano())
-	_ = d.SetSetting("library_revision", now, false)
+	if err := d.SetSetting("library_revision", now, false); err != nil {
+		return err
+	}
+	d.libRevVal = now
+	d.libRevExp = time.Now().Add(libraryRevisionTTL)
+	d.libRevSeq++
+	return nil
+}
+
+// PublishLibraryRevision invalidates the in-process library revision cache
+// after a caller has durably committed a new value to the library_revision
+// setting as part of its own transaction (see progress.InvalidateSeries). It
+// must only be called after that transaction has committed successfully.
+//
+// It deliberately never writes the caller's value directly into the cache:
+// two InvalidateSeries calls (or one racing with BumpLibraryRevisionErr) can
+// commit out of order, so a caller that learned "I committed RA" after the
+// fact could still overwrite an already-newer value a concurrent publisher
+// wrote first (A commits RA, pauses, B commits RB and publishes it, A
+// resumes and would unconditionally overwrite with RA -- a regression).
+// Instead this clears the cache and bumps the sequence so the next read
+// re-fetches the authoritative value from the database.
+func (d *DB) PublishLibraryRevision() {
+	d.libRevMu.Lock()
+	d.libRevVal = ""
+	d.libRevExp = time.Time{}
+	d.libRevSeq++
+	d.libRevMu.Unlock()
+	d.settingsMu.Lock()
+	delete(d.settingsCache, "library_revision")
+	delete(d.settingsExp, "library_revision")
+	d.settingsMu.Unlock()
+}
+
+// GetProgressEpoch returns the global progress epoch. Unlike per-user resume
+// rows, this key lives in the settings table and is never deleted by ResetAll,
+// so any build started before a reset can detect it became stale.
+func (d *DB) GetProgressEpoch() int64 {
+	var s model.Setting
+	if err := d.Read().Where("key = ?", "progress_epoch").First(&s).Error; err != nil {
+		return 0
+	}
+	var v int64
+	if _, err := fmt.Sscanf(strings.TrimSpace(s.Value), "%d", &v); err != nil {
+		return 0
+	}
+	return v
+}
+
+// BumpProgressEpoch atomically increments the persisted progress epoch.
+func (d *DB) BumpProgressEpoch() (int64, error) {
+	if d.Gorm == nil {
+		return 0, nil
+	}
+	now := time.Now().UTC()
+	var epoch int64
+	err := d.Gorm.Transaction(func(tx *gorm.DB) error {
+		res := tx.Exec(`UPDATE settings SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = ? WHERE key = ?`, now, "progress_epoch")
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			if err := tx.Exec(`INSERT INTO settings (key, value, encrypted, updated_at) VALUES (?, ?, ?, ?)`,
+				"progress_epoch", "1", false, now).Error; err != nil {
+				return err
+			}
+		}
+		var s model.Setting
+		if err := tx.Where("key = ?", "progress_epoch").First(&s).Error; err != nil {
+			return err
+		}
+		if _, err := fmt.Sscanf(strings.TrimSpace(s.Value), "%d", &epoch); err != nil {
+			return nil
+		}
+		return nil
+	})
+	return epoch, err
 }
 
 func (d *DB) Ping(ctx context.Context) error {

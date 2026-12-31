@@ -15,7 +15,7 @@ import (
 	"emby-lite/internal/database"
 	"emby-lite/internal/model"
 	"emby-lite/internal/nativeprobe"
-
+	"emby-lite/internal/progress"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -653,7 +653,9 @@ func (s *Service) EnsurePlaybackMediaInfo(item *model.Item, source string) bool 
 	if item.RuntimeTicks <= 0 && maxDurSecs > 0 {
 		ticks := int64(maxDurSecs * 1e7)
 		item.RuntimeTicks = ticks
-		_ = s.db.Gorm.Model(&model.Item{}).Where("id = ? AND runtime_ticks = 0", item.ID).Update("runtime_ticks", ticks).Error
+		if berr := s.backfillRuntimeTicks(item.ID, ticks); berr != nil {
+			slog.Warn("playback runtime backfill invalidation failed", "item", item.ID, "err", berr)
+		}
 	}
 	missingRuntime := item.RuntimeTicks <= 0
 	if !missingStreams && !missingRuntime {
@@ -675,6 +677,38 @@ func (s *Service) EnsurePlaybackMediaInfo(item *model.Item, source string) bool 
 	return s.EnqueueExtractItem(item.ID, source, false)
 }
 
+// backfillRuntimeTicks persists a probed duration and invalidates dependent
+// caches/progress state, bumping library revision for movie/list eviction.
+func (s *Service) backfillRuntimeTicks(itemID string, ticks int64) error {
+	if s == nil || s.db == nil || itemID == "" || ticks <= 0 {
+		return nil
+	}
+	affected := false
+	txErr := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&model.Item{}).Where("id = ? AND runtime_ticks = 0", itemID).Update("runtime_ticks", ticks)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil
+		}
+		affected = true
+		// Record the pending invalidation in the SAME transaction as the
+		// runtime_ticks write: if the immediate invalidation attempt below
+		// fails, this durable row survives for a later flush to retry --
+		// unlike relying on runtime_ticks still being 0, which it no longer is.
+		return progress.RecordPendingInvalidation(tx, itemID, "runtime")
+	})
+	if txErr != nil {
+		return txErr
+	}
+	if !affected {
+		return nil
+	}
+	return progress.FlushPendingInvalidations(s.db)
+}
+
+// OnPlaybackStarted ensures the currently playing item has MediaInfo/runtime probed (like
 // OnPlaybackStarted ensures the currently playing item has MediaInfo/runtime probed (like
 // Jellyfin's playback-time remote probe for .strm) and schedules a 5-second debounced
 // prefetch of the next episode's MediaInfo.
@@ -1194,6 +1228,7 @@ func (s *Service) applyProbeResultToDB(item *model.Item, src *model.MediaSource,
 	src.ProbedAt = &now
 	src.UpdatedAt = now
 
+	runtimeChanged := false
 	err = s.db.Gorm.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Save(src).Error; err != nil {
 			return err
@@ -1202,6 +1237,7 @@ func (s *Service) applyProbeResultToDB(item *model.Item, src *model.MediaSource,
 			ticks := int64(res.DurationSecs * 1e7)
 			if item.RuntimeTicks == 0 || item.RuntimeTicks != ticks {
 				item.RuntimeTicks = ticks
+				runtimeChanged = true
 				if err := tx.Model(&model.Item{}).Where("id = ?", item.ID).Update("runtime_ticks", ticks).Error; err != nil {
 					return err
 				}
@@ -1231,6 +1267,9 @@ func (s *Service) applyProbeResultToDB(item *model.Item, src *model.MediaSource,
 		}
 		return nil
 	})
+	if err == nil && runtimeChanged {
+		err = progress.InvalidateForItemIDs(s.db, item.ID)
+	}
 	if err == nil && len(res.Chapters) > 0 {
 		s.mu.RLock()
 		hook := s.onChaptersApplied

@@ -25,16 +25,31 @@
 
     <!-- Hard failure: never disguise a failed request as an empty library -->
     <StateBlock
-      v-else-if="loadError"
+      v-else-if="hardError"
       kind="error"
       title="首页数据加载失败"
-      :description="loadError"
+      :description="primaryError"
       class="my-16"
     >
       <n-button type="primary" :loading="retrying" @click="retryLoad">重试</n-button>
     </StateBlock>
-
     <template v-else>
+      <div
+        v-if="primaryError"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-xs text-ink-secondary"
+        role="status"
+      >
+        <span>首页部分内容刷新失败：{{ primaryError }}</span>
+        <n-button size="small" secondary :loading="primaryRetrying" @click="retryLoad">重试</n-button>
+      </div>
+      <div
+        v-if="secondaryError"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-xs text-ink-secondary"
+        role="status"
+      >
+        <span>继续观看与统计加载失败：{{ secondaryError }}</span>
+        <n-button size="small" secondary :loading="secondaryRetrying" @click="retrySecondary">重试</n-button>
+      </div>
       <!-- Hero -->
       <section
         v-if="currentHero"
@@ -49,7 +64,6 @@
           :alt="currentHero.Name"
           class="absolute inset-0 w-full h-full object-cover object-center transition-transform duration-700 group-hover:scale-[1.02]"
         />
-        <!-- Fallback is dark on purpose: the text over it is always white. -->
         <div v-else class="absolute inset-0" style="background: linear-gradient(135deg, #0c4a6e 0%, #1e1b4b 50%, #134e4a 100%)" aria-hidden="true"></div>
 
         <div class="absolute inset-0 bg-gradient-to-r from-black/85 via-black/55 to-black/15" aria-hidden="true"></div>
@@ -156,7 +170,19 @@
         </div>
       </section>
 
-      <!-- Continue watching -->
+      <!-- Continue watching (secondary section; does not block library cards) -->
+      <section v-if="secondaryLoading && mergedResumeItems.length === 0" class="space-y-3" aria-hidden="true">
+        <div class="h-5 w-28 rounded skeleton-shimmer"></div>
+        <div class="flex gap-4 overflow-hidden">
+          <div v-for="i in 4" :key="i" class="w-64 sm:w-72 shrink-0 rounded-xl border border-[var(--border)] p-1.5">
+            <div class="aspect-video rounded-lg skeleton-shimmer"></div>
+            <div class="px-1.5 pt-2 pb-1 space-y-1.5">
+              <div class="h-3 w-4/5 rounded skeleton-shimmer"></div>
+              <div class="h-2.5 w-1/2 rounded skeleton-shimmer"></div>
+            </div>
+          </div>
+        </div>
+      </section>
       <section v-if="mergedResumeItems.length > 0" class="space-y-3">
         <SectionHeader title="继续观看">
           <n-button circle size="small" quaternary aria-label="向左滚动" @click="scrollRail(resumeRailRef, -420)">
@@ -192,7 +218,7 @@
       </section>
     </template>
 
-    <HomeScreenSettingsModal v-model:show="showHomeSettings" @saved="refreshHome" />
+    <HomeScreenSettingsModal v-model:show="showHomeSettings" />
   </div>
 </template>
 
@@ -204,8 +230,19 @@ import IconChevronLeft from '~icons/lucide/chevron-left'
 import IconChevronRight from '~icons/lucide/chevron-right'
 import IconPlay from '~icons/lucide/play'
 import IconSettings from '~icons/lucide/settings'
-import { apiFetchCached, getCachedData, itemImageUrl } from '../api/client'
+import {
+  apiFetchCached,
+  captureApiIdentity,
+  getCachedData,
+  isAbortError,
+  isForbiddenError,
+  itemImageUrl,
+  onResourceInvalidated,
+  evictApiCacheExact,
+  type ApiIdentity,
+} from '../api/client'
 import { useAuthStore } from '../stores/auth'
+import { useLibraryViewsStore } from '../stores/libraryViews'
 import PosterCard from '../components/PosterCard.vue'
 import WideCard from '../components/WideCard.vue'
 import LibraryCard from '../components/LibraryCard.vue'
@@ -214,15 +251,19 @@ import StateBlock from '../components/StateBlock.vue'
 import HomeScreenSettingsModal from '../components/HomeScreenSettingsModal.vue'
 
 interface WebHomePayload {
-  views: any[]
-  resume: any[]
-  next_up: any[]
-  latest: any[]
-  featured: any[]
-  counts: { MovieCount?: number; SeriesCount?: number; EpisodeCount?: number }
+  views?: any[]
+  resume?: any[]
+  next_up?: any[]
+  latest?: any[]
+  featured?: any[]
+  counts?: { MovieCount?: number; SeriesCount?: number; EpisodeCount?: number }
 }
 
+const PRIMARY_HOME_URL = '/api/web/home?sections=views,latest,featured'
+const SECONDARY_HOME_URL = '/api/web/home?sections=resume,counts,next_up'
+
 const auth = useAuthStore()
+const viewsStore = useLibraryViewsStore()
 const router = useRouter()
 
 const views = ref<any[]>([])
@@ -231,9 +272,13 @@ const nextUpItems = ref<any[]>([])
 const latestItems = ref<any[]>([])
 const featured = ref<any[]>([])
 const counts = ref<WebHomePayload['counts'] | null>(null)
-const initialLoading = ref(true)
-const loadError = ref('')
-const retrying = ref(false)
+
+const primaryLoading = ref(true)
+const primaryError = ref('')
+const primaryRetrying = ref(false)
+const secondaryLoading = ref(true)
+const secondaryError = ref('')
+const secondaryRetrying = ref(false)
 const showHomeSettings = ref(false)
 
 const heroIndex = ref(0)
@@ -241,9 +286,22 @@ const heroPaused = ref(false)
 let heroTimer: number | undefined
 const resumeRailRef = ref<HTMLElement | null>(null)
 
-const prefersReducedMotion = typeof window !== 'undefined' && window.matchMedia
-  ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  : false
+let disposed = false
+let refreshGen = 0
+let primaryGen = 0
+let secondaryGen = 0
+let primaryAbort: AbortController | null = null
+let secondaryAbort: AbortController | null = null
+let secondarySeeded = false
+let hadCachedPrimary = false
+let hadCachedSecondary = false
+let combinedMode = false
+let unsubscribeInvalidation: (() => void) | null = null
+
+const prefersReducedMotion =
+  typeof window !== 'undefined' && window.matchMedia
+    ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    : false
 
 const mergedResumeItems = computed(() =>
   resumeItems.value.length > 0 ? resumeItems.value : nextUpItems.value,
@@ -259,6 +317,86 @@ const heroBackdropUrl = computed(() => {
   if (it.ImageTags?.Primary) return itemImageUrl(it.Id, 'Primary', it.ImageTags.Primary, 900)
   return ''
 })
+
+const initialLoading = computed(
+  () =>
+    primaryLoading.value &&
+    views.value.length === 0 &&
+    latestItems.value.length === 0 &&
+    featured.value.length === 0,
+)
+
+const hardError = computed(
+  () =>
+    !primaryLoading.value &&
+    Boolean(primaryError.value) &&
+    views.value.length === 0 &&
+    latestItems.value.length === 0 &&
+    featured.value.length === 0,
+)
+
+const retrying = computed(() => primaryRetrying.value || secondaryRetrying.value)
+
+function hasOwn(obj: any, key: string): boolean {
+  return Boolean(obj && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key))
+}
+
+function applyPrimaryFields(data: WebHomePayload | null | undefined, identity: ApiIdentity) {
+  if (!data || typeof data !== 'object') return
+  if (hasOwn(data, 'views')) {
+    views.value = Array.isArray(data.views) ? data.views : []
+    viewsStore.applyHomeViews(views.value, identity)
+  }
+  if (hasOwn(data, 'latest')) {
+    latestItems.value = Array.isArray(data.latest) ? data.latest : []
+  }
+  if (hasOwn(data, 'featured')) {
+    featured.value = Array.isArray(data.featured) ? data.featured : []
+    if (heroIndex.value >= featured.value.length) heroIndex.value = 0
+  }
+}
+
+function applySecondaryFields(data: WebHomePayload | null | undefined) {
+  if (!data || typeof data !== 'object') return
+  if (hasOwn(data, 'resume')) {
+    resumeItems.value = Array.isArray(data.resume) ? data.resume : []
+  }
+  if (hasOwn(data, 'next_up')) {
+    nextUpItems.value = Array.isArray(data.next_up) ? data.next_up : []
+  }
+  if (hasOwn(data, 'counts')) {
+    counts.value = data.counts || null
+  }
+  if (
+    hasOwn(data, 'resume') ||
+    hasOwn(data, 'next_up') ||
+    hasOwn(data, 'counts')
+  ) {
+    secondarySeeded = true
+    secondaryLoading.value = false
+  }
+}
+
+function applyCombinedPayload(
+  data: WebHomePayload | null | undefined,
+  identity: ApiIdentity,
+  gen: number,
+  targetRefreshGen: number,
+) {
+  if (!data || typeof data !== 'object') return
+  if (disposed || gen !== refreshGen || targetRefreshGen !== refreshGen) return
+  if (identity.epoch !== captureApiIdentity().epoch) return
+  applyPrimaryFields(data, identity)
+  applySecondaryFields(data)
+  primaryLoading.value = false
+  secondaryLoading.value = false
+  if (hasOwn(data, 'views') || hasOwn(data, 'latest') || hasOwn(data, 'featured')) {
+    primaryError.value = ''
+  }
+  if (hasOwn(data, 'resume') || hasOwn(data, 'next_up') || hasOwn(data, 'counts')) {
+    secondaryError.value = ''
+  }
+}
 
 function stepHero(delta: number) {
   if (featured.value.length <= 1) return
@@ -279,65 +417,407 @@ function scrollRail(el: HTMLElement | null, delta: number) {
   el?.scrollBy({ left: delta, behavior: prefersReducedMotion ? 'auto' : 'smooth' })
 }
 
-function applyHomeData(data: WebHomePayload) {
-  views.value = data?.views || []
-  resumeItems.value = data?.resume || []
-  nextUpItems.value = data?.next_up || []
-  latestItems.value = data?.latest || []
-  featured.value = data?.featured || []
-  counts.value = data?.counts || null
-  if (heroIndex.value >= featured.value.length) heroIndex.value = 0
+function abortControllers() {
+  primaryAbort?.abort()
+  secondaryAbort?.abort()
+  primaryAbort = null
+  secondaryAbort = null
+}
+
+function useCombinedHome(force: boolean, gen: number, identity: ApiIdentity): Promise<void> {
+  combinedMode = true
+  primaryAbort?.abort()
+  secondaryAbort?.abort()
+  const controller = new AbortController()
+  primaryAbort = controller
+  secondaryAbort = controller
+
+  const applyFromCaller = (payload: WebHomePayload, sourceGen: number) => {
+    applyCombinedPayload(payload, identity, gen, sourceGen)
+  }
+
+  const run = async () => {
+    try {
+      const payload = await apiFetchCached<WebHomePayload>('/api/web/home', {
+        ttlMs: 15000,
+        force,
+        signal: controller.signal,
+        onUpdate: (fresh) => applyFromCaller(fresh, gen),
+        onError: (err) => {
+          if (disposed || gen !== refreshGen || isAbortError(err)) return
+          const message = isForbiddenError(err)
+            ? '无权访问首页内容'
+            : `首页刷新失败：${(err as any)?.message || '请稍后重试'}`
+          if (views.value.length === 0 && latestItems.value.length === 0 && featured.value.length === 0) {
+            primaryError.value = message
+          } else if (resumeItems.value.length === 0 && nextUpItems.value.length === 0) {
+            secondaryError.value = message
+          }
+        },
+      })
+      if (disposed || gen !== refreshGen || controller.signal.aborted) return
+      applyCombinedPayload(payload, identity, gen, gen)
+      if (force) {
+        primaryError.value = ''
+        secondaryError.value = ''
+      }
+      primaryLoading.value = false
+      secondaryLoading.value = false
+    } catch (e: any) {
+      if (disposed || gen !== refreshGen || isAbortError(e)) return
+      primaryError.value = isForbiddenError(e)
+        ? '无权访问首页内容'
+        : `首页数据加载失败：${e?.message || '网络请求失败，请检查服务器是否可访问。'}`
+      secondaryError.value = primaryError.value
+      primaryLoading.value = false
+      secondaryLoading.value = false
+    } finally {
+      if (gen === refreshGen) {
+        primaryRetrying.value = false
+        secondaryRetrying.value = false
+      }
+    }
+  }
+  return run()
+}
+
+async function loadPrimary(force = false) {
+  if (disposed) return
+  if (combinedMode) {
+    const gen = ++refreshGen
+    await useCombinedHome(force, gen, captureApiIdentity())
+    return
+  }
+  const gen = ++primaryGen
+  const refreshAtStart = refreshGen
+  const identity = captureApiIdentity()
+  primaryAbort?.abort()
+  const controller = new AbortController()
+  primaryAbort = controller
+  if (!force && !hadCachedPrimary && views.value.length === 0 && latestItems.value.length === 0 && featured.value.length === 0) {
+    primaryLoading.value = true
+  }
+  primaryError.value = ''
+  if (force) primaryRetrying.value = true
+  const isStale = () =>
+    disposed ||
+    gen !== primaryGen ||
+    refreshAtStart !== refreshGen ||
+    !identity.epoch ||
+    identity.epoch !== captureApiIdentity().epoch
+
+  try {
+    let data: WebHomePayload | null = null
+    let sectionsUnsupported = false
+    try {
+      data = await apiFetchCached<WebHomePayload>(PRIMARY_HOME_URL, {
+        ttlMs: 15000,
+        force,
+        signal: controller.signal,
+        onUpdate: (updated) => {
+          if (isStale()) return
+          applyPrimaryFields(updated, identity)
+          primaryLoading.value = false
+          primaryError.value = ''
+        },
+        onError: (err) => {
+          if (isStale() || isAbortError(err)) return
+          primaryError.value = isForbiddenError(err)
+            ? '无权访问首页内容'
+            : `首页部分内容刷新失败：${(err as any)?.message || '请稍后重试'}`
+        },
+      })
+    } catch (e: any) {
+      if (isAbortError(e) || isStale()) return
+      if ((e as any)?.status === 400 || (e as any)?.status === 404) {
+        sectionsUnsupported = true
+      } else if (isForbiddenError(e)) {
+        // 403 means genuinely forbidden, not "sections unsupported": never
+        // fall back to the unsectioned /api/web/home for this. Surface it
+        // and clear the rejected private fields so stale/forbidden data
+        // cannot linger.
+        views.value = []
+        latestItems.value = []
+        featured.value = []
+        viewsStore.reset()
+        primaryError.value = '无权访问首页内容'
+        primaryLoading.value = false
+        return
+      } else {
+        // 5xx / network: isolate views first with a bounded request.
+        primaryError.value = e?.message || '首页主段加载失败'
+        try {
+          const viewsOnly = await apiFetchCached<WebHomePayload>('/api/web/home?sections=views', {
+            ttlMs: 15000,
+            force: true,
+            signal: controller.signal,
+          })
+          if (isStale()) return
+          applyPrimaryFields(viewsOnly, identity)
+          primaryLoading.value = false
+          return
+        } catch (viewsErr: any) {
+          if (isAbortError(viewsErr) || isStale()) return
+          if (isForbiddenError(viewsErr)) {
+            views.value = []
+            latestItems.value = []
+            featured.value = []
+            viewsStore.reset()
+            primaryError.value = '无权访问首页内容'
+            primaryLoading.value = false
+            return
+          }
+          if ((viewsErr as any)?.status !== 400 && (viewsErr as any)?.status !== 404) {
+            // Still a transient failure, not an unsupported-param signal;
+            // report it and let the caller retry instead of silently
+            // escalating to a combined-home fallback.
+            primaryError.value = viewsErr?.message || '首页主段加载失败'
+            primaryLoading.value = false
+            return
+          }
+          // continue to combined fallback below only for a genuine
+          // unsupported-sections-param signal
+        }
+        sectionsUnsupported = true
+      }
+    }
+    if (sectionsUnsupported) {
+      if (isStale()) return
+      // Older server: reject/ignore sections → switch every component to ONE shared full payload.
+      await useCombinedHome(true, refreshGen, identity)
+      return
+    }
+    if (isStale() || !data) return
+    // Older servers that ignore the sections query return all fields in the
+    // primary response. Detect that and share this single full payload instead
+    // of keeping a second parallel full request alive.
+    if (hasOwn(data, 'resume') || hasOwn(data, 'next_up') || hasOwn(data, 'counts')) {
+      combinedMode = true
+      secondaryGen += 1
+      secondaryAbort?.abort()
+      applyPrimaryFields(data, identity)
+      applySecondaryFields(data)
+      primaryLoading.value = false
+      secondaryLoading.value = false
+      primaryError.value = ''
+      secondaryError.value = ''
+      return
+    }
+    applyPrimaryFields(data, identity)
+    primaryLoading.value = false
+    primaryError.value = ''
+  } catch (e: any) {
+    if (isAbortError(e) || isStale()) return
+    primaryError.value = isForbiddenError(e)
+      ? '无权访问首页内容'
+      : `首页主段加载失败：${e?.message || '网络请求失败，请检查服务器是否可访问。'}`
+    primaryLoading.value = false
+  } finally {
+    if (gen === primaryGen) primaryRetrying.value = false
+  }
+}
+
+async function loadSecondary(force = false) {
+  if (disposed) return
+  if (combinedMode) {
+    if (!force) {
+      // The shared combined payload already covers secondary fields.
+      return
+    }
+    // A user-initiated retry in combined mode must actually retry via the
+    // single shared request, not silently no-op.
+    const combinedGen = ++refreshGen
+    secondaryRetrying.value = true
+    try {
+      await useCombinedHome(true, combinedGen, captureApiIdentity())
+    } finally {
+      if (combinedGen === refreshGen) secondaryRetrying.value = false
+    }
+    return
+  }
+  const gen = ++secondaryGen
+  const refreshAtStart = refreshGen
+  const identity = captureApiIdentity()
+  secondaryAbort?.abort()
+  const controller = new AbortController()
+  secondaryAbort = controller
+  if (
+    !force &&
+    !hadCachedSecondary &&
+    !secondarySeeded &&
+    resumeItems.value.length === 0 &&
+    nextUpItems.value.length === 0 &&
+    counts.value === null
+  ) {
+    secondaryLoading.value = true
+  }
+  secondaryError.value = ''
+  if (force) secondaryRetrying.value = true
+  const isStale = () =>
+    disposed ||
+    gen !== secondaryGen ||
+    refreshAtStart !== refreshGen ||
+    identity.epoch !== captureApiIdentity().epoch
+
+  try {
+    const data = await apiFetchCached<WebHomePayload>(SECONDARY_HOME_URL, {
+      ttlMs: 15000,
+      force,
+      signal: controller.signal,
+      onUpdate: (updated) => {
+        if (isStale()) return
+        applySecondaryFields(updated)
+        secondaryError.value = ''
+      },
+      onError: (err) => {
+        if (isStale() || isAbortError(err)) return
+        secondaryError.value = isForbiddenError(err)
+          ? '无权查看继续观看与统计'
+          : `继续观看与统计刷新失败：${(err as any)?.message || '请稍后重试'}`
+      },
+    })
+    if (isStale()) return
+    applySecondaryFields(data)
+    secondaryLoading.value = false
+    secondaryError.value = ''
+  } catch (e: any) {
+    if (isAbortError(e) || isStale()) return
+    if (isForbiddenError(e)) {
+      resumeItems.value = []
+      nextUpItems.value = []
+      counts.value = null
+      secondaryError.value = '无权查看继续观看与统计'
+    } else if (!secondarySeeded) {
+      secondaryError.value = e?.message || '网络请求失败，请检查服务器是否可访问。'
+    } else {
+      secondaryError.value = `继续观看与统计刷新失败：${e?.message || '请稍后重试'}`
+    }
+    secondaryLoading.value = false
+  } finally {
+    if (gen === secondaryGen) secondaryRetrying.value = false
+  }
 }
 
 async function refreshHome() {
-  try {
-    applyHomeData(await apiFetchCached<WebHomePayload>('/api/web/home', { force: true }))
-  } catch {
-    // silent: the visible data is still valid
+  if (disposed) return
+  refreshGen += 1
+  const gen = refreshGen
+  const identity = captureApiIdentity()
+  if (combinedMode) {
+    await useCombinedHome(true, gen, identity)
+    return
   }
+  await Promise.all([loadPrimary(true), loadSecondary(true)])
 }
 
 async function retryLoad() {
-  retrying.value = true
-  loadError.value = ''
-  try {
-    applyHomeData(await apiFetchCached<WebHomePayload>('/api/web/home', { force: true }))
-  } catch (e: any) {
-    loadError.value = e?.message || '网络请求失败，请检查服务器是否可访问。'
-  } finally {
-    retrying.value = false
-    initialLoading.value = false
+  if (disposed) return
+  if (combinedMode) {
+    const gen = ++refreshGen
+    await useCombinedHome(true, gen, captureApiIdentity())
+    return
   }
+  await Promise.all([loadPrimary(true), loadSecondary(true)])
 }
 
-onMounted(async () => {
-  const cached = getCachedData<WebHomePayload>('/api/web/home')
-  if (cached) {
-    applyHomeData(cached)
-    initialLoading.value = false
-  }
-  try {
-    const fresh = await apiFetchCached<WebHomePayload>('/api/web/home', {
-      ttlMs: 15000,
-      onUpdate: (updated) => applyHomeData(updated),
-    })
-    applyHomeData(fresh)
-  } catch (e: any) {
-    if (!cached) loadError.value = e?.message || '网络请求失败，请检查服务器是否可访问。'
-  } finally {
-    initialLoading.value = false
-  }
+async function retrySecondary() {
+  await loadSecondary(true)
+}
 
-  window.addEventListener('emby-lite:home-settings-updated', refreshHome)
+
+onMounted(() => {
+  // Install listeners/timers synchronously before any await so unmount can always clean them.
   if (!prefersReducedMotion) {
     heroTimer = window.setInterval(() => {
       if (!heroPaused.value && featured.value.length > 1) stepHero(1)
     }, 7000)
   }
+
+  const cachedPrimary = getCachedData<WebHomePayload>(PRIMARY_HOME_URL)
+  const identity = captureApiIdentity()
+  if (cachedPrimary) {
+    hadCachedPrimary = true
+    applyPrimaryFields(cachedPrimary, identity)
+    primaryLoading.value = false
+  }
+  const cachedSecondary = getCachedData<WebHomePayload>(SECONDARY_HOME_URL)
+  if (cachedSecondary) {
+    hadCachedSecondary = true
+    applySecondaryFields(cachedSecondary)
+    secondaryLoading.value = false
+  }
+
+  void loadPrimary(false)
+  void loadSecondary(false)
+
+  unsubscribeInvalidation = onResourceInvalidated((detail) => {
+    const prefixes = detail?.prefixes || []
+    const affectsHome = prefixes.some(
+      (p) => !p || p === '/api/web/home' || p.startsWith('/api/web/home?') || p.startsWith('/api/web/home-settings'),
+    )
+    if (!affectsHome) return
+    void refreshHome()
+  })
+  window.addEventListener('emby-lite:home-settings-updated', refreshHome)
+  window.addEventListener('emby-lite:resource-forbidden', onForbiddenResource)
 })
 
+function sectionsFromPath(path: string): string[] {
+  try {
+    const q = path.includes('?') ? path.slice(path.indexOf('?') + 1) : ''
+    const params = new URLSearchParams(q)
+    const raw = params.get('sections')
+    return raw
+      ? raw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : []
+  } catch {
+    return []
+  }
+}
+
+function onForbiddenResource(e: Event) {
+  const detail = (e as CustomEvent<{ path?: string }>)?.detail
+  const path = detail?.path || ''
+  if (path && !path.startsWith('/api/web/home')) return
+  const sections = sectionsFromPath(path)
+  const affectsPrimary = sections.length === 0 || sections.some((s) => s === 'views' || s === 'latest' || s === 'featured')
+  const affectsSecondary = sections.length === 0 || sections.some((s) => s === 'resume' || s === 'next_up' || s === 'counts')
+  // Evict only the rejected section's own cache entry plus the unsectioned
+  // full-package entry (which embeds every field and so may also carry the
+  // now-rejected one) -- by EXACT path, never by prefix. A prefix eviction
+  // of "/api/web/home" would also sweep up and abort the sibling section's
+  // own, still-healthy cache entry and in-flight request.
+  if (path) evictApiCacheExact(path)
+  evictApiCacheExact('/api/web/home')
+  if (affectsPrimary) {
+    // Resource-level 403: stop fallback, clear every rejected private field
+    // (not just views), and surface the authorization error while keeping identity.
+    views.value = []
+    latestItems.value = []
+    featured.value = []
+    viewsStore.reset()
+    primaryError.value = '无权访问首页内容'
+    primaryLoading.value = false
+  }
+  if (affectsSecondary) {
+    resumeItems.value = []
+    nextUpItems.value = []
+    counts.value = null
+    secondaryError.value = '无权查看继续观看与统计'
+    secondaryLoading.value = false
+  }
+}
+
 onBeforeUnmount(() => {
+  disposed = true
+  abortControllers()
   window.removeEventListener('emby-lite:home-settings-updated', refreshHome)
+  window.removeEventListener('emby-lite:resource-forbidden', onForbiddenResource)
+  unsubscribeInvalidation?.()
+  unsubscribeInvalidation = null
   if (heroTimer) window.clearInterval(heroTimer)
 })
 </script>

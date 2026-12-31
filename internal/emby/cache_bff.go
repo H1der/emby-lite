@@ -3,24 +3,27 @@ package emby
 import (
 	"context"
 	"crypto/sha256"
+	"emby-lite/internal/auth"
+	"emby-lite/internal/model"
+	"emby-lite/internal/progress"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"net/url"
+	"runtime/debug"
 	"sort"
 	"strings"
-	"sync"
 	"time"
-
-	"emby-lite/internal/auth"
-	"emby-lite/internal/model"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 
 const (
-	hotCacheTTL = 60 * time.Second
+	hotCacheTTL = 5 * time.Minute
 	// v6: item DTOs now carry BaseItemDto.Collections and dtoFieldMask gained a bit.
 	// v7: folder browsing (Emby Folder items, ChildCount, Video type expansion).
 	// v8: IsFolder sort is Emby-faithful (containers first) and scanned Series/Season
@@ -35,36 +38,203 @@ const (
 	// v13: Phase 4 browsing/display enhancements (episode backdrop fallback, 16:9 aspect ratio,
 	// person filtering, series total episode count, enforce library order, beautified source names).
 	// v14: GetItems supports ListItemIds filtering for BoxSet/Playlist membership and blocks
+	// v15: GetItems supports ListItemIds filtering for BoxSet/Playlist membership and blocks
 	// unscoped Playlist,BoxSet queries.
-	dtoCacheVersion = "v15"
+	// v16: SWR cache envelope namespace (0x01 magic) isolated from legacy plain JSON keys.
+	dtoCacheVersion = "v17"
 )
 
+var (
+	hotCacheSoftTTL = 60 * time.Second
+	hotCacheHardTTL = hotCacheTTL
+)
+
+// uncachedJSON can be returned to this flight's callers, but its input
+// revisions no longer match the key captured before the build.
+type uncachedJSON gin.H
+
 type jsonFlightCall struct {
-	wg  sync.WaitGroup
-	raw []byte
-	err error
+	done chan struct{}
+	raw  []byte
+	err  error
 }
 
-func (h *Handler) userDataRevKey(uid string) string {
-	return "udrev:" + uid
+type userDataRevCtxKey struct{}
+type cacheSnapshotCtxKey struct{}
+
+// dtoCacheSnapshot freezes the four dimensions shared by cache keys, singleflight
+// builds and SWR background refreshes: library revision, per-user data revision,
+// policy fingerprint and resume rule version.
+type dtoCacheSnapshot struct {
+	LibraryRev string
+	UserRev    string
+	PolicyFP   string
+	RuleVer    string
 }
 
-func (h *Handler) getUserDataRev(ctx context.Context, uid string) string {
-	if uid == "" || h.cache == nil {
-		return "0"
+func cacheSnapshotFromCtx(ctx context.Context) (dtoCacheSnapshot, bool) {
+	if ctx == nil {
+		return dtoCacheSnapshot{}, false
 	}
-	if b, ok := h.cache.Get(ctx, h.userDataRevKey(uid)); ok && len(b) > 0 {
-		return string(b)
+	snap, ok := ctx.Value(cacheSnapshotCtxKey{}).(dtoCacheSnapshot)
+	return snap, ok
+}
+
+// captureCacheSnapshot resolves and freezes all key dimensions once per request.
+func (h *Handler) captureCacheSnapshot(ctx context.Context, p *auth.Principal, uid string) (context.Context, dtoCacheSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return "0"
+	if snap, ok := cacheSnapshotFromCtx(ctx); ok {
+		return ctx, snap, nil
+	}
+	libRev, err := h.db.GetLibraryRevisionErr()
+	if err != nil {
+		return ctx, dtoCacheSnapshot{}, err
+	}
+	userRev, err := h.getUserDataRev(ctx, uid)
+	if err != nil {
+		return ctx, dtoCacheSnapshot{}, err
+	}
+	rule := progress.RuleFromContext(ctx, h.db)
+	snap := dtoCacheSnapshot{
+		LibraryRev: libRev,
+		UserRev:    userRev,
+		PolicyFP:   policyFingerprint(p),
+		RuleVer:    rule.Version,
+	}
+	ctx = progress.WithRuleSnapshot(ctx, rule)
+	ctx = context.WithValue(ctx, cacheSnapshotCtxKey{}, snap)
+	return ctx, snap, nil
+}
+
+// mustBypassSharedDTOCache reports whether a response may carry caller
+// credentials (MediaSources/DirectStreamUrl/DeliveryUrl embed p.Token). Such
+// responses must never be shared across principals or credentials through the
+// response cache or singleflight.
+func mustBypassSharedDTOCache(p *auth.Principal, mask dtoFieldMask, delegated bool) bool {
+	if !mask.MediaSources {
+		return false
+	}
+	if delegated {
+		return true
+	}
+	if p == nil {
+		return true
+	}
+	return p.Token != "" || p.TokenID != "" || p.IsAPIKey || p.APIKeyID != ""
+}
+
+// snapshotForKeys resolves the snapshot from ctx or computes it lazily.
+func (h *Handler) snapshotForKeys(ctx context.Context, p *auth.Principal, uid string) (dtoCacheSnapshot, error) {
+	if snap, ok := cacheSnapshotFromCtx(ctx); ok {
+		return snap, nil
+	}
+	libRev, err := h.db.GetLibraryRevisionErr()
+	if err != nil {
+		return dtoCacheSnapshot{}, err
+	}
+	userRev, err := h.getUserDataRev(ctx, uid)
+	if err != nil {
+		return dtoCacheSnapshot{}, err
+	}
+	rule := progress.RuleFromContext(ctx, h.db)
+	return dtoCacheSnapshot{
+		LibraryRev: libRev,
+		UserRev:    userRev,
+		PolicyFP:   policyFingerprint(p),
+		RuleVer:    rule.Version,
+	}, nil
+}
+func freezeRequest(r *http.Request) *http.Request {
+	if r == nil {
+		return &http.Request{Method: http.MethodGet, Header: make(http.Header), URL: &url.URL{Path: "/"}}
+	}
+	cp := r.Clone(context.Background())
+	cp.RequestURI = ""
+	cp.Body = nil
+	if cp.Header == nil {
+		cp.Header = make(http.Header)
+	}
+	return cp
+}
+
+func freezePrincipal(p *auth.Principal) *auth.Principal {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if p.User != nil {
+		u := *p.User
+		cp.User = &u
+	}
+	return &cp
+}
+func (h *Handler) buildSemaphore() chan struct{} {
+	h.cacheFlightMu.Lock()
+	if h.cacheBuildSem == nil {
+		h.cacheBuildSem = make(chan struct{}, 8)
+	}
+	sem := h.cacheBuildSem
+	h.cacheFlightMu.Unlock()
+	return sem
+}
+
+func policyFingerprint(p *auth.Principal) string {
+	if p == nil {
+		return "anon"
+	}
+	isAdmin := p.User != nil && p.User.IsAdmin
+	canDelete := isAdmin
+	return fmt.Sprintf("pol:%v:%v:%v:%v:%v:%v:%v:%v", p.IsAPIKey, p.Policy.AllowPlayback, p.Policy.AllowDownload, p.Policy.MaxDevices, p.Policy.MaxConcurrentStreams, p.Policy.CanViewHidden, isAdmin, canDelete)
+}
+
+func (h *Handler) resolveUserDataRev(ctx context.Context, uid string) (string, error) {
+	if uid == "" || uid == "anon" || h == nil || h.db == nil {
+		return "0", nil
+	}
+	var row struct{ DataRevision string }
+	q := h.db.Read().WithContext(ctx).Table("users").Select("data_revision").Where("id = ?", uid)
+	if err := q.Take(&row).Error; err != nil {
+		return "", err
+	}
+	if row.DataRevision == "" {
+		return "0", nil
+	}
+	return row.DataRevision, nil
+}
+func isRecordNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	return err.Error() == "record not found" || strings.Contains(err.Error(), "no rows") || strings.Contains(err.Error(), "not found")
+}
+
+func (h *Handler) withUserDataRevSnapshot(ctx context.Context, uid string) (context.Context, error) {
+	rev, err := h.resolveUserDataRev(ctx, uid)
+	if err != nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, userDataRevCtxKey{}, rev), nil
+}
+
+func (h *Handler) getUserDataRev(ctx context.Context, uid string) (string, error) {
+	if ctx != nil {
+		if v, ok := ctx.Value(userDataRevCtxKey{}).(string); ok {
+			return v, nil
+		}
+	}
+	return h.resolveUserDataRev(ctx, uid)
 }
 
 func (h *Handler) bumpUserDataRev(ctx context.Context, uid string) {
-	if uid == "" || h.cache == nil {
+	if uid == "" || h == nil || h.db == nil {
 		return
 	}
 	rev := fmt.Sprintf("%d", time.Now().UnixNano())
-	_ = h.cache.Set(ctx, h.userDataRevKey(uid), []byte(rev), 24*time.Hour)
+	if err := h.db.Gorm.WithContext(ctx).Exec(`UPDATE users SET data_revision = ? WHERE id = ?`, rev, uid).Error; err != nil {
+		slog.Warn("bump user data revision failed", "user", uid, "err", err)
+	}
 }
 
 func visibleIDsHash(ids []string) string {
@@ -78,66 +248,258 @@ func visibleIDsHash(ids []string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-func (h *Handler) writeCachedJSON(c *gin.Context, key string, ttl time.Duration, build func() (any, error)) {
-	h.writeCachedJSONWithHook(c, key, ttl, nil, build)
+const cacheEnvelopeMagic byte = 0x01
+
+func encodeCacheEnvelope(raw []byte, softExpires time.Time) []byte {
+	b := make([]byte, 9+len(raw))
+	b[0] = cacheEnvelopeMagic
+	binary.BigEndian.PutUint64(b[1:9], uint64(softExpires.UnixNano()))
+	copy(b[9:], raw)
+	return b
 }
 
-func (h *Handler) writeCachedJSONWithHook(c *gin.Context, key string, ttl time.Duration, beforeWrite func(raw []byte), build func() (any, error)) {
-	ctx := c.Request.Context()
-	if h.cache != nil {
-		if raw, ok := h.cache.Get(ctx, key); ok {
-			if beforeWrite != nil {
-				beforeWrite(raw)
-			}
-			c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
-			return
-		}
+func decodeCacheEnvelope(b []byte) (raw []byte, softExpires time.Time, valid bool) {
+	if len(b) >= 9 && b[0] == cacheEnvelopeMagic {
+		ns := int64(binary.BigEndian.Uint64(b[1:9]))
+		return b[9:], time.Unix(0, ns), true
 	}
+	return nil, time.Time{}, false
+}
 
+func cacheTTLs(ttl time.Duration) (soft, hard time.Duration) {
+	hard = ttl
+	if hard <= 0 {
+		return 0, 0
+	}
+	if ttl == hotCacheTTL && hotCacheHardTTL > 0 {
+		hard = hotCacheHardTTL
+	}
+	if hard > time.Minute {
+		soft = hotCacheSoftTTL
+		if soft <= 0 || soft > hard {
+			soft = hard
+		}
+	} else {
+		soft = hard
+	}
+	return soft, hard
+}
+
+func addServerTiming(c *gin.Context, name string, d time.Duration) {
+	if c == nil || name == "" {
+		return
+	}
+	entry := fmt.Sprintf("%s;dur=%.2f", name, float64(d.Microseconds())/1000.0)
+	if prev := c.Writer.Header().Get("Server-Timing"); prev != "" {
+		c.Header("Server-Timing", prev+", "+entry)
+	} else {
+		c.Header("Server-Timing", entry)
+	}
+}
+
+func (h *Handler) storeRawCache(ctx context.Context, key string, raw []byte, soft, hard time.Duration) {
+	if h.cache == nil || hard <= 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return
+	}
+	env := encodeCacheEnvelope(raw, time.Now().Add(soft))
+	_ = h.cache.Set(ctx, key, env, hard)
+}
+
+// scheduleCacheRefresh performs stale-while-revalidate in the background with
+// one in-flight refresh per key. Errors/panics are never allowed to overwrite cache.
+func (h *Handler) scheduleCacheRefresh(baseCtx context.Context, key string, soft, hard time.Duration, build func(context.Context) (any, error)) {
+	h.cacheRefreshMu.Lock()
+	if h.cacheRefresh == nil {
+		h.cacheRefresh = make(map[string]bool)
+	}
+	if h.cacheRefresh[key] {
+		h.cacheRefreshMu.Unlock()
+		return
+	}
+	h.cacheRefresh[key] = true
+	h.cacheRefreshMu.Unlock()
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("cache refresh goroutine panic", "err", r, "stack", string(debug.Stack()))
+			}
+			h.cacheRefreshMu.Lock()
+			delete(h.cacheRefresh, key)
+			h.cacheRefreshMu.Unlock()
+		}()
+		bgBase := context.Background()
+		if baseCtx != nil {
+			bgBase = context.WithoutCancel(baseCtx)
+		}
+		ctx, cancel := context.WithTimeout(bgBase, 30*time.Second)
+		defer cancel()
+		if _, err := h.buildWithFlight(ctx, key, soft, hard, build); err != nil {
+			slog.Warn("cache background refresh failed", "err", err)
+		}
+	}()
+}
+
+// buildWithFlight runs one build per key (shared by cold requests and SWR
+// refresh), bounded by a per-build timeout, with panic recovery and waiter
+// context cancellation.
+func (h *Handler) buildWithFlight(ctx context.Context, key string, soft, hard time.Duration, build func(context.Context) (any, error)) (resRaw []byte, resErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	h.cacheFlightMu.Lock()
 	if h.cacheFlights == nil {
 		h.cacheFlights = make(map[string]*jsonFlightCall)
 	}
 	if existing, ok := h.cacheFlights[key]; ok {
 		h.cacheFlightMu.Unlock()
-		existing.wg.Wait()
-		if existing.err != nil {
-			jsonErr(c, http.StatusInternalServerError, existing.err.Error())
-			return
+		select {
+		case <-existing.done:
+			if existing.err != nil {
+				return nil, existing.err
+			}
+			return existing.raw, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		if beforeWrite != nil {
-			beforeWrite(existing.raw)
-		}
-		c.Data(http.StatusOK, "application/json; charset=utf-8", existing.raw)
-		return
 	}
-	call := &jsonFlightCall{}
-	call.wg.Add(1)
+	call := &jsonFlightCall{done: make(chan struct{})}
 	h.cacheFlights[key] = call
 	h.cacheFlightMu.Unlock()
 
+	// Budget starts at queue time and covers waiting for the semaphore, the
+	// build, SQL and cache publication.
+	buildCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	// Always release the singleflight waiter and delete the map entry, even if
+	// Store.Set or another deferred step panics.
 	defer func() {
-		call.wg.Done()
+		if r := recover(); r != nil {
+			slog.Error("cache build panic", "err", r, "stack", string(debug.Stack()))
+			resErr = fmt.Errorf("cache build panic")
+			call.err = resErr
+		}
+		if call.err == nil {
+			call.err = resErr
+		}
 		h.cacheFlightMu.Lock()
 		delete(h.cacheFlights, key)
 		h.cacheFlightMu.Unlock()
+		close(call.done)
 	}()
 
-	payload, err := build()
-	if err != nil {
-		call.err = err
-		jsonErr(c, http.StatusInternalServerError, err.Error())
-		return
+	sem := h.buildSemaphore()
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-buildCtx.Done():
+		call.err = buildCtx.Err()
+		return nil, call.err
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
+	if err := buildCtx.Err(); err != nil {
 		call.err = err
-		jsonErr(c, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
+	}
+
+	raw, err := func() (out []byte, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("cache build panic", "err", r, "stack", string(debug.Stack()))
+				err = fmt.Errorf("cache build panic")
+			}
+		}()
+		payload, err := build(buildCtx)
+		if err != nil {
+			return nil, err
+		}
+		if cerr := buildCtx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		if _, skip := payload.(uncachedJSON); skip {
+			hard = 0
+		}
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		return b, nil
+	}()
+	if err == nil {
+		if cerr := buildCtx.Err(); cerr != nil {
+			err = cerr
+		}
+	}
+	if err == nil {
+		h.storeRawCache(buildCtx, key, raw, soft, hard)
 	}
 	call.raw = raw
-	if h.cache != nil {
-		_ = h.cache.Set(ctx, key, raw, ttl)
+	call.err = err
+	return raw, err
+}
+
+// getOrBuildRaw fetches a cached raw JSON payload with soft/hard TTL SWR and
+// singleflight cold builds. Cache failures/errors are never exposed as valid data.
+func (h *Handler) getOrBuildRaw(ctx context.Context, key string, ttl time.Duration, build func(context.Context) (any, error)) ([]byte, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	soft, hard := cacheTTLs(ttl)
+	if h.cache != nil && hard > 0 {
+		if b, ok := h.cache.Get(ctx, key); ok {
+			raw, softAt, valid := decodeCacheEnvelope(b)
+			if valid && len(raw) > 0 && json.Valid(raw) {
+				if !softAt.IsZero() && time.Now().After(softAt) {
+					h.scheduleCacheRefresh(ctx, key, soft, hard, build)
+				}
+				return raw, true, nil
+			}
+			// Corrupt/legacy envelope is a miss.
+		}
+	}
+	raw, err := h.buildWithFlight(ctx, key, soft, hard, build)
+	if err != nil {
+		return nil, false, err
+	}
+	return raw, false, nil
+}
+
+func (h *Handler) writeCachedJSON(c *gin.Context, key string, ttl time.Duration, build func(context.Context) (any, error)) {
+	h.writeCachedJSONWithHook(c, key, ttl, nil, build)
+}
+
+func (h *Handler) writeCachedJSONCtx(c *gin.Context, ctx context.Context, key string, ttl time.Duration, build func(context.Context) (any, error)) {
+	h.writeCachedJSONWithHookCtx(c, ctx, key, ttl, nil, build)
+}
+
+func (h *Handler) writeCachedJSONWithHook(c *gin.Context, key string, ttl time.Duration, beforeWrite func(raw []byte), build func(context.Context) (any, error)) {
+	if c == nil || c.Request == nil {
+		return
+	}
+	h.writeCachedJSONWithHookCtx(c, c.Request.Context(), key, ttl, beforeWrite, build)
+}
+
+func (h *Handler) writeCachedJSONWithHookCtx(c *gin.Context, ctx context.Context, key string, ttl time.Duration, beforeWrite func(raw []byte), build func(context.Context) (any, error)) {
+	if c == nil || c.Request == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = c.Request.Context()
+	}
+	raw, _, err := h.getOrBuildRaw(ctx, key, ttl, func(bctx context.Context) (any, error) {
+		return build(bctx)
+	})
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
 	}
 	if beforeWrite != nil {
 		beforeWrite(raw)
@@ -145,62 +507,113 @@ func (h *Handler) writeCachedJSONWithHook(c *gin.Context, key string, ttl time.D
 	c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
 }
 
+// writeDirectJSON runs a cache-bypassing build with the request context.
+func (h *Handler) writeDirectJSON(c *gin.Context, ctx context.Context, beforeWrite func(raw []byte), build func(context.Context) (any, error)) {
+	if c == nil || c.Request == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = c.Request.Context()
+	}
+	payload, err := build(ctx)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		jsonErr(c, http.StatusInternalServerError, cerr.Error())
+		return
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if beforeWrite != nil {
+		beforeWrite(raw)
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
+}
+
+// handleCachedJSON resolves key errors by bypassing the shared cache so a failed
+// revision read never silently collapses to a fixed revision.
+func (h *Handler) handleCachedJSON(c *gin.Context, ctx context.Context, key string, kerr error, ttl time.Duration, beforeWrite func(raw []byte), build func(context.Context) (any, error)) {
+	if kerr != nil {
+		h.writeDirectJSON(c, ctx, beforeWrite, build)
+		return
+	}
+	h.writeCachedJSONWithHookCtx(c, ctx, key, ttl, beforeWrite, build)
+}
+
 // buildUserViewsItems lists the user's libraries. filterSidebar applies the
 // per-user "sidebar" section toggles, used by the IncludeHidden views call the
 // web sidebar makes; /library/mediafolders keeps every visible library.
-func (h *Handler) buildUserViewsItems(p *auth.Principal, visibleIDs []string, includeHidden bool, filterSidebar bool) ([]map[string]any, error) {
+func (h *Handler) buildUserViewsItems(ctx context.Context, p *auth.Principal, visibleIDs []string, includeHidden bool, filterSidebar bool) ([]map[string]any, error) {
+	uid := ""
+	if p != nil && p.User != nil {
+		uid = p.User.ID
+	}
+	snap, err := h.buildViewsConfigSnapshot(ctx, p, uid, visibleIDs)
+	if err != nil {
+		return nil, err
+	}
+	return h.buildUserViewsItemsWithSnapshot(ctx, p, visibleIDs, includeHidden, filterSidebar, snap)
+}
+
+func (h *Handler) buildUserViewsItemsWithSnapshot(ctx context.Context, p *auth.Principal, visibleIDs []string, includeHidden bool, filterSidebar bool, snap *viewsConfigSnapshot) ([]map[string]any, error) {
 	if len(visibleIDs) == 0 {
 		return []map[string]any{}, nil
 	}
-	var cfg UserConfiguration
-	if p != nil && p.User != nil {
-		cfg = h.loadUserConfig(p.User.ID)
+	if snap == nil {
+		return nil, fmt.Errorf("views config snapshot missing")
 	}
-	myMediaExc := idSliceToSet(cfg.MyMediaExcludes)
-	sidebarExc := idSliceToSet(cfg.SidebarExcludes)
+	myMediaExc := idSliceToSet(snap.MyMediaExcludes)
+	sidebarExc := idSliceToSet(snap.SidebarExcludes)
 
 	filteredIDs := visibleIDs
 	switch {
 	case filterSidebar:
-		filteredIDs = h.filterLibraryIDsForSection(p, visibleIDs, "sidebar")
+		filteredIDs = snap.filterLibraryIDs(visibleIDs, "sidebar")
 	case !includeHidden:
-		filteredIDs = h.filterLibraryIDsForSection(p, visibleIDs, "mymedia")
+		filteredIDs = snap.filterLibraryIDs(visibleIDs, "mymedia")
 	}
 
 	var items []map[string]any
 	if len(filteredIDs) > 0 {
 		var libs []model.Library
-		if err := h.db.Read().Where("id IN ?", filteredIDs).Order("sort_order ASC, name ASC").Find(&libs).Error; err != nil {
+		if err := h.db.Read().WithContext(ctx).Where("id IN ?", filteredIDs).Order("sort_order ASC, name ASC").Find(&libs).Error; err != nil {
 			return nil, err
 		}
-		items = h.libraryViewsDTOs(libs, p)
+		var verr error
+		items, verr = h.libraryViewsDTOs(ctx, libs, p)
+		if verr != nil {
+			return nil, verr
+		}
 	} else {
 		items = []map[string]any{}
 	}
 
 	var vlibs []model.VirtualLibrary
-	if err := h.db.Read().Where("enabled = ?", true).Order("sort_order ASC, name ASC").Find(&vlibs).Error; err == nil {
-		for i := range vlibs {
-			if filterSidebar && sidebarExc[vlibs[i].ID] {
-				continue
-			}
-			if !includeHidden && myMediaExc[vlibs[i].ID] {
-				continue
-			}
-			items = append(items, h.virtualLibraryViewDTO(&vlibs[i], p))
+	if err := h.db.Read().WithContext(ctx).Where("enabled = ?", true).Order("sort_order ASC, name ASC").Find(&vlibs).Error; err != nil {
+		return nil, err
+	}
+	for i := range vlibs {
+		if filterSidebar && sidebarExc[vlibs[i].ID] {
+			continue
 		}
+		if !includeHidden && myMediaExc[vlibs[i].ID] {
+			continue
+		}
+		items = append(items, h.virtualLibraryViewDTO(&vlibs[i], p))
 	}
 
-	uid := ""
-	if p != nil && p.User != nil {
-		uid = p.User.ID
-	}
-	sortViewsByOrderedViews(items, h.effectiveOrderedViews(uid, cfg))
+	sortViewsByOrderedViews(items, snap.OrderedViews)
 	return items, nil
 }
 
 func (h *Handler) buildLatestDTOs(r *http.Request, p *auth.Principal, visibleIDs []string, parentID string, limit int) []map[string]any {
-	return h.buildLatestDTOsWithMask(r, p, visibleIDs, parentID, limit, nil, "", dtoFieldsBasic())
+	out, _ := h.buildLatestDTOsWithMaskE(r, p, visibleIDs, parentID, limit, nil, "", dtoFieldsBasic())
+	return out
 }
 
 func (h *Handler) buildLatestDTOsWithOpts(r *http.Request, p *auth.Principal, visibleIDs []string, parentID string, limit int, includeTypes []string, isPlayed string, detail bool) []map[string]any {
@@ -208,40 +621,92 @@ func (h *Handler) buildLatestDTOsWithOpts(r *http.Request, p *auth.Principal, vi
 	if detail {
 		mask = dtoFieldsFull()
 	}
-	return h.buildLatestDTOsWithMask(r, p, visibleIDs, parentID, limit, includeTypes, isPlayed, mask)
+	out, _ := h.buildLatestDTOsWithMaskE(r, p, visibleIDs, parentID, limit, includeTypes, isPlayed, mask)
+	return out
 }
 
 func (h *Handler) buildLatestDTOsWithMask(r *http.Request, p *auth.Principal, visibleIDs []string, parentID string, limit int, includeTypes []string, isPlayed string, mask dtoFieldMask) []map[string]any {
+	out, _ := h.buildLatestDTOsWithMaskE(r, p, visibleIDs, parentID, limit, includeTypes, isPlayed, mask)
+	return out
+}
+
+func (h *Handler) buildLatestDTOsWithMaskE(r *http.Request, p *auth.Principal, visibleIDs []string, parentID string, limit int, includeTypes []string, isPlayed string, mask dtoFieldMask) ([]map[string]any, error) {
 	if len(visibleIDs) == 0 {
-		return []map[string]any{}
+		return []map[string]any{}, nil
 	}
 	effectiveIDs := visibleIDs
 	if parentID == "" || parentID == "root" {
-		effectiveIDs = h.filterLibraryIDsForSection(p, visibleIDs, "latest")
+		var err error
+		effectiveIDs, err = h.filterLibraryIDsForSectionCtx(r.Context(), p, visibleIDs, "latest")
+		if err != nil {
+			return nil, err
+		}
 		if len(effectiveIDs) == 0 {
-			return []map[string]any{}
+			return []map[string]any{}, nil
 		}
 	}
 	types := normalizeItemTypes(includeTypes)
 	if len(types) == 0 {
 		types = []string{"Movie", "Series"}
 	}
-	q := h.db.Read().Model(&model.Item{}).
-		Where("items.soft_deleted_at IS NULL AND items.library_id IN ? AND items.type IN ?", effectiveIDs, types)
-	if parentID != "" && parentID != "root" && !strings.HasPrefix(parentID, "vlib-") {
-		q = q.Where("items.library_id = ?", parentID)
-	}
+	hidePlayed := false
 	if p != nil && p.User != nil {
-		hidePlayed := isPlayed == "" && h.loadUserConfig(p.User.ID).HidePlayedInLatest
-		if strings.EqualFold(isPlayed, "false") || hidePlayed {
-			q = q.Where("NOT EXISTS (SELECT 1 FROM user_data ud WHERE ud.user_id = ? AND ud.item_id = items.id AND ud.played = ?)", p.User.ID, true)
-		} else if strings.EqualFold(isPlayed, "true") {
-			q = q.Where("EXISTS (SELECT 1 FROM user_data ud WHERE ud.user_id = ? AND ud.item_id = items.id AND ud.played = ?)", p.User.ID, true)
+		if isPlayed == "" {
+			cfg, err := h.loadUserConfigCtx(r.Context(), p.User.ID)
+			if err != nil {
+				return nil, err
+			}
+			hidePlayed = cfg.HidePlayedInLatest
 		}
 	}
+	buildQuery := func(libIDs []string, singleLib string) *gorm.DB {
+		q := h.db.Read().WithContext(r.Context()).Model(&model.Item{}).
+			Where("items.soft_deleted_at IS NULL")
+		if singleLib != "" {
+			q = q.Where("items.library_id = ?", singleLib)
+		} else {
+			q = q.Where("items.library_id IN ?", libIDs)
+		}
+		q = q.Where("items.type IN ?", types)
+		if parentID != "" && parentID != "root" && !strings.HasPrefix(parentID, "vlib-") {
+			q = q.Where("items.library_id = ?", parentID)
+		}
+		if p != nil && p.User != nil {
+			if strings.EqualFold(isPlayed, "false") || hidePlayed {
+				q = q.Where("NOT EXISTS (SELECT 1 FROM user_data ud WHERE ud.user_id = ? AND ud.item_id = items.id AND ud.played = ?)", p.User.ID, true)
+			} else if strings.EqualFold(isPlayed, "true") {
+				q = q.Where("EXISTS (SELECT 1 FROM user_data ud WHERE ud.user_id = ? AND ud.item_id = items.id AND ud.played = ?)", p.User.ID, true)
+			}
+		}
+		return q
+	}
 	var rows []model.Item
-	_ = q.Order("items.added_at DESC, items.id ASC").Limit(limit).Find(&rows).Error
-	return h.itemsToDTOsWithMask(r, p, rows, mask)
+	if (parentID == "" || parentID == "root") && len(effectiveIDs) > 1 {
+		// A multi-library IN (?) lets SQLite pick idx_items_lib_active and fall
+		// back to a TEMP B-TREE sort. Query each library through the ordered
+		// idx_items_lib_added_pick index with LIMIT, then merge in memory.
+		for _, libID := range effectiveIDs {
+			var part []model.Item
+			if err := buildQuery(nil, libID).Order("items.added_at DESC, items.id ASC").Limit(limit).Find(&part).Error; err != nil {
+				return nil, err
+			}
+			rows = append(rows, part...)
+		}
+		sort.SliceStable(rows, func(i, j int) bool {
+			if !rows[i].AddedAt.Equal(rows[j].AddedAt) {
+				return rows[i].AddedAt.After(rows[j].AddedAt)
+			}
+			return rows[i].ID < rows[j].ID
+		})
+		if len(rows) > limit {
+			rows = rows[:limit]
+		}
+	} else {
+		if err := buildQuery(effectiveIDs, "").Order("items.added_at DESC, items.id ASC").Limit(limit).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+	}
+	return h.itemsToDTOsWithMaskErr(r, p, rows, mask)
 }
 
 type resumeQueryOpts struct {
@@ -261,38 +726,49 @@ type resumeQueryOpts struct {
 }
 
 func (h *Handler) buildResumeDTOs(r *http.Request, p *auth.Principal, visibleIDs []string, limit int) []map[string]any {
-	out, _ := h.buildResumeDTOsWithOpts(r, p, visibleIDs, resumeQueryOpts{Limit: limit})
+	out, _, _ := h.buildResumeDTOsWithOptsE(r, p, visibleIDs, resumeQueryOpts{Limit: limit})
 	return out
 }
 
 func (h *Handler) buildResumeDTOsPaged(r *http.Request, p *auth.Principal, visibleIDs []string, parentID string, startIndex, limit int, detail bool) ([]map[string]any, int64) {
-	return h.buildResumeDTOsWithOpts(r, p, visibleIDs, resumeQueryOpts{
+	out, total, _ := h.buildResumeDTOsWithOptsE(r, p, visibleIDs, resumeQueryOpts{
 		ParentID:   parentID,
 		StartIndex: startIndex,
 		Limit:      limit,
 		Detail:     detail,
 	})
+	return out, total
 }
 
 func (h *Handler) buildResumeDTOsWithOpts(r *http.Request, p *auth.Principal, visibleIDs []string, opts resumeQueryOpts) ([]map[string]any, int64) {
+	out, total, _ := h.buildResumeDTOsWithOptsE(r, p, visibleIDs, opts)
+	return out, total
+}
+
+func (h *Handler) buildResumeDTOsWithOptsE(r *http.Request, p *auth.Principal, visibleIDs []string, opts resumeQueryOpts) ([]map[string]any, int64, error) {
 	if p == nil || p.User == nil || len(visibleIDs) == 0 {
-		return []map[string]any{}, 0
+		return []map[string]any{}, 0, nil
 	}
 	if len(opts.MediaTypes) > 0 && !containsCI(opts.MediaTypes, "Video") {
-		return []map[string]any{}, 0
+		return []map[string]any{}, 0, nil
 	}
 	effectiveIDs := visibleIDs
 	if opts.ParentID == "" || opts.ParentID == "root" {
-		effectiveIDs = h.filterLibraryIDsForSection(p, visibleIDs, "resume")
+		var err error
+		effectiveIDs, err = h.filterLibraryIDsForSectionCtx(r.Context(), p, visibleIDs, "resume")
+		if err != nil {
+			return nil, 0, err
+		}
 		if len(effectiveIDs) == 0 {
-			return []map[string]any{}, 0
+			return []map[string]any{}, 0, nil
 		}
 	}
 	if !opts.SkipNextUp {
-		return h.buildResumeDTOsMerged(r, p, effectiveIDs, opts)
+		return h.buildResumeDTOsMergedE(r, p, effectiveIDs, opts)
 	}
-	base := h.db.Read().Table("items").
-		Joins("JOIN user_data ON user_data.item_id = items.id").
+	base := h.db.Read().WithContext(r.Context()).Table("user_data").
+		Joins("CROSS JOIN items").
+		Where("user_data.item_id = items.id").
 		Where("items.soft_deleted_at IS NULL AND items.library_id IN ?", effectiveIDs).
 		Where("user_data.user_id = ? AND user_data.position_ticks > 0 AND user_data.played = ? AND user_data.hide_from_resume = ?", p.User.ID, false, false)
 	if opts.ParentID != "" && opts.ParentID != "root" && !strings.HasPrefix(opts.ParentID, "vlib-") {
@@ -318,16 +794,14 @@ func (h *Handler) buildResumeDTOsWithOpts(r *http.Request, p *auth.Principal, vi
 		SourceDurationSecs float64
 	}
 	var candidates []resumeCandidate
-	_ = base.Session(&gorm.Session{}).
+	if err := base.Session(&gorm.Session{}).
 		Select("items.id, items.type, items.series_id, items.season_id, COALESCE(season_parent.series_id, '') AS season_series_id, user_data.position_ticks, items.runtime_ticks, COALESCE((SELECT MAX(ms.duration_secs) FROM media_sources ms WHERE ms.item_id = items.id AND ms.duration_secs > 0), 0) AS source_duration_secs").
 		Joins("LEFT JOIN items AS season_parent ON season_parent.id = items.season_id AND items.type = 'Episode' AND items.series_id = ''").
 		Order("COALESCE(user_data.last_played_at, user_data.updated_at) DESC, user_data.updated_at DESC, items.season_num DESC, items.episode_num DESC, items.id ASC").
-		Scan(&candidates).Error
-
-	thresholds := h.resumeThresholds()
-
-	// Filter out entries outside Resume thresholds (e.g. 1s/2s opens, <5% progress, short clips, >=90%)
-	// and keep at most one resumable episode per series (most recently watched, breaking ties by latest season/episode).
+		Scan(&candidates).Error; err != nil {
+		return nil, 0, err
+	}
+	thresholds := h.resumeThresholdsCtx(dtoCtx(r))
 	seenSeries := make(map[string]bool, len(candidates))
 	winnerIDs := make([]string, 0, len(candidates))
 	for _, cand := range candidates {
@@ -358,35 +832,47 @@ func (h *Handler) buildResumeDTOsWithOpts(r *http.Request, p *auth.Principal, vi
 
 	total := int64(len(winnerIDs))
 	if opts.StartIndex >= len(winnerIDs) || opts.Limit <= 0 {
-		return []map[string]any{}, total
+		return []map[string]any{}, total, nil
 	}
 	end := opts.StartIndex + opts.Limit
 	if end > len(winnerIDs) {
 		end = len(winnerIDs)
 	}
 	pageIDs := winnerIDs[opts.StartIndex:end]
-
+	effAllowed := make(map[string]bool, len(effectiveIDs))
+	for _, id := range effectiveIDs {
+		effAllowed[id] = true
+	}
 	var fetched []model.Item
-	_ = h.db.Read().Where("id IN ?", pageIDs).Find(&fetched).Error
+	if err := h.db.Read().WithContext(r.Context()).Where("id IN ?", pageIDs).Find(&fetched).Error; err != nil {
+		return nil, 0, err
+	}
 	byID := make(map[string]model.Item, len(fetched))
 	for _, it := range fetched {
 		byID[it.ID] = it
 	}
 	rows := make([]model.Item, 0, len(pageIDs))
 	for _, id := range pageIDs {
-		if it, ok := byID[id]; ok {
+		if it, ok := byID[id]; ok && it.SoftDeletedAt == nil && effAllowed[it.LibraryID] {
 			rows = append(rows, it)
 		}
 	}
+	if len(rows) != len(pageIDs) {
+		return nil, 0, fmt.Errorf("resume page snapshot changed")
+	}
 
 	var dtos []map[string]any
+	var derr error
 	if opts.HasMask {
-		dtos = h.itemsToDTOsWithMask(r, p, rows, opts.Mask)
+		dtos, derr = h.itemsToDTOsWithMaskErr(r, p, rows, opts.Mask)
 	} else {
-		dtos = h.itemsToDTOs(r, p, rows, opts.Detail)
+		dtos, derr = h.itemsToDTOsErr(r, p, rows, opts.Detail)
+	}
+	if derr != nil {
+		return nil, 0, derr
 	}
 	attachResumeSeriesArtwork(dtos)
-	return dtos, total
+	return dtos, total, nil
 }
 
 func (h *Handler) buildNextUpDTOs(r *http.Request, p *auth.Principal, visibleIDs []string, limit int) []map[string]any {
@@ -402,15 +888,28 @@ func (h *Handler) buildNextUpDTOsPaged(r *http.Request, p *auth.Principal, visib
 	return h.buildNextUpDTOsPagedMask(r, p, visibleIDs, parentID, seriesID, startIndex, limit, mask)
 }
 
-func (h *Handler) buildNextUpDTOsPagedMask(r *http.Request, p *auth.Principal, visibleIDs []string, parentID, seriesID string, startIndex, limit int, mask dtoFieldMask) ([]map[string]any, int) {
+func (h *Handler) buildNextUpDTOsPagedMaskLegacy(r *http.Request, p *auth.Principal, visibleIDs []string, parentID, seriesID string, startIndex, limit int, mask dtoFieldMask) ([]map[string]any, int) {
+	out, total, _ := h.buildNextUpDTOsPagedMaskLegacyE(r, p, visibleIDs, parentID, seriesID, startIndex, limit, mask)
+	return out, total
+}
+
+func (h *Handler) buildNextUpDTOsPagedMaskLegacyE(r *http.Request, p *auth.Principal, visibleIDs []string, parentID, seriesID string, startIndex, limit int, mask dtoFieldMask) ([]map[string]any, int, error) {
 	if p == nil || p.User == nil || len(visibleIDs) == 0 {
-		return []map[string]any{}, 0
+		return []map[string]any{}, 0, nil
+	}
+	ctx := context.Background()
+	if r != nil {
+		ctx = r.Context()
 	}
 	effectiveIDs := visibleIDs
 	if (parentID == "" || parentID == "root") && seriesID == "" {
-		effectiveIDs = h.filterLibraryIDsForSection(p, visibleIDs, "nextup")
+		var err error
+		effectiveIDs, err = h.filterLibraryIDsForSectionCtx(r.Context(), p, visibleIDs, "nextup")
+		if err != nil {
+			return nil, 0, err
+		}
 		if len(effectiveIDs) == 0 {
-			return []map[string]any{}, 0
+			return []map[string]any{}, 0, nil
 		}
 	}
 	type playedEpRow struct {
@@ -418,9 +917,10 @@ func (h *Handler) buildNextUpDTOsPagedMask(r *http.Request, p *auth.Principal, v
 		SeasonNum  int
 		EpisodeNum int
 	}
-	q := h.db.Read().Table("items").
+	q := h.db.Read().WithContext(ctx).Table("user_data").
+		Joins("CROSS JOIN items").
+		Where("user_data.item_id = items.id").
 		Select("items.series_id, items.season_num, items.episode_num").
-		Joins("JOIN user_data ON user_data.item_id = items.id").
 		Where("items.soft_deleted_at IS NULL AND items.type = ? AND items.library_id IN ?", "Episode", effectiveIDs).
 		Where("user_data.user_id = ? AND user_data.played = ?", p.User.ID, true)
 	if parentID != "" && parentID != "root" && !strings.HasPrefix(parentID, "vlib-") {
@@ -430,9 +930,10 @@ func (h *Handler) buildNextUpDTOsPagedMask(r *http.Request, p *auth.Principal, v
 		q = q.Where("items.series_id = ?", seriesID)
 	}
 	var playedEps []playedEpRow
-	_ = q.Order("COALESCE(user_data.last_played_at, user_data.updated_at) DESC, user_data.updated_at DESC").Limit(200).Scan(&playedEps).Error
+	if err := q.Order("COALESCE(user_data.last_played_at, user_data.updated_at) DESC, user_data.updated_at DESC, user_data.item_id DESC").Limit(200).Scan(&playedEps).Error; err != nil {
+		return nil, 0, err
+	}
 
-	// Deduplicate to the most recently played episode per series, preserving watch recency order.
 	type seriesCursor struct {
 		seriesID   string
 		seasonNum  int
@@ -454,16 +955,17 @@ func (h *Handler) buildNextUpDTOsPagedMask(r *http.Request, p *auth.Principal, v
 		seriesIDs = append(seriesIDs, ep.SeriesID)
 	}
 	if len(seriesIDs) == 0 {
-		return []map[string]any{}, 0
+		return []map[string]any{}, 0, nil
 	}
 
-	// Single batched query for all candidate unplayed episodes across those series (eliminates N+1 loop).
 	var candidates []model.Item
-	_ = h.db.Read().Model(&model.Item{}).
-		Where("items.series_id IN ? AND items.type = ? AND items.soft_deleted_at IS NULL", seriesIDs, "Episode").
+	if err := h.db.Read().WithContext(ctx).Model(&model.Item{}).
+		Where("items.series_id IN ? AND items.type = ? AND items.soft_deleted_at IS NULL AND items.library_id IN ?", seriesIDs, "Episode", effectiveIDs).
 		Where("NOT EXISTS (SELECT 1 FROM user_data ud WHERE ud.user_id = ? AND ud.item_id = items.id AND ud.played = ?)", p.User.ID, true).
 		Order("items.series_id ASC, items.season_num ASC, items.episode_num ASC, items.id ASC").
-		Find(&candidates).Error
+		Find(&candidates).Error; err != nil {
+		return nil, 0, err
+	}
 
 	candsBySeries := make(map[string][]model.Item, len(seriesIDs))
 	for _, c := range candidates {
@@ -480,17 +982,21 @@ func (h *Handler) buildNextUpDTOsPagedMask(r *http.Request, p *auth.Principal, v
 		}
 	}
 	total := len(allNext)
-	if startIndex >= total {
-		return []map[string]any{}, total
+	if startIndex >= total || limit <= 0 {
+		return []map[string]any{}, total, nil
 	}
 	end := startIndex + limit
 	if end > total {
 		end = total
 	}
-	return h.itemsToDTOsWithMask(r, p, allNext[startIndex:end], mask), total
+	dtos, derr := h.itemsToDTOsWithMaskErr(r, p, allNext[startIndex:end], mask)
+	if derr != nil {
+		return nil, 0, derr
+	}
+	return dtos, total, nil
 }
 
-func (h *Handler) buildCounts(visibleIDs []string) map[string]int64 {
+func (h *Handler) buildCounts(ctx context.Context, visibleIDs []string) (map[string]int64, error) {
 	counts := map[string]int64{
 		"MovieCount":      0,
 		"SeriesCount":     0,
@@ -508,18 +1014,20 @@ func (h *Handler) buildCounts(visibleIDs []string) map[string]int64 {
 		"ItemCount":       0,
 	}
 	if len(visibleIDs) == 0 {
-		return counts
+		return counts, nil
 	}
 	type cntRow struct {
 		Type string
 		Cnt  int64
 	}
 	var rows []cntRow
-	_ = h.db.Read().Table("items").
+	if err := h.db.Read().WithContext(ctx).Table("items").
 		Select("type, COUNT(*) AS cnt").
 		Where("library_id IN ? AND soft_deleted_at IS NULL AND type IN ?", visibleIDs, []string{"Movie", "Series", "Episode", "BoxSet"}).
 		Group("type").
-		Scan(&rows).Error
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
 	var total int64
 	for _, r := range rows {
 		switch r.Type {
@@ -538,66 +1046,11 @@ func (h *Handler) buildCounts(visibleIDs []string) map[string]int64 {
 		}
 	}
 	counts["ItemCount"] = total
-	return counts
+	return counts, nil
 }
 
-// WebHome is a single-round-trip aggregate endpoint for the Web SPA homepage.
-// It reuses the exact same Emby DTO schemas and CacheStore invalidation keys.
+// WebHome is the backwards-compatible aggregate endpoint for the Web SPA
+// homepage. Components are cached independently and built concurrently.
 func (h *Handler) WebHome(c *gin.Context) {
-	p := getPrincipal(c)
-	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
-	if err != nil {
-		jsonErr(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	uid := "anon"
-	if p != nil && p.User != nil {
-		uid = p.User.ID
-	}
-	libRev := h.db.GetLibraryRevision()
-	userRev := h.getUserDataRev(c.Request.Context(), uid)
-	visHash := visibleIDsHash(visibleIDs)
-	cacheKey := fmt.Sprintf("%s:webhome:%s:%s:%s:%s", dtoCacheVersion, libRev, userRev, uid, visHash)
-
-	h.writeCachedJSON(c, cacheKey, hotCacheTTL, func() (any, error) {
-		views, err := h.buildUserViewsItems(p, visibleIDs, false, false)
-		if err != nil {
-			return nil, err
-		}
-		// Continue Watching mirrors Emby: a single rail that folds NextUp episodes
-		// in after the last played episode of each series. The separate next_up
-		// list is kept for clients that still render two rails (Yamby et al).
-		resume, _ := h.buildResumeDTOsWithOpts(c.Request, p, visibleIDs, resumeQueryOpts{Limit: 16})
-		nextUp := h.buildNextUpDTOs(c.Request, p, visibleIDs, 12)
-		latest := h.buildLatestDTOs(c.Request, p, visibleIDs, "", 24)
-		counts := h.buildCounts(visibleIDs)
-
-		// Pick up to 6 featured items (preferring items with Backdrop + Overview/Rating) for Hero banner.
-		featured := make([]map[string]any, 0, 6)
-		for _, it := range latest {
-			bgs, _ := it["BackdropImageTags"].([]string)
-			if len(bgs) > 0 {
-				featured = append(featured, it)
-				if len(featured) >= 6 {
-					break
-				}
-			}
-		}
-		if len(featured) == 0 && len(latest) > 0 {
-			maxN := 5
-			if len(latest) < maxN {
-				maxN = len(latest)
-			}
-			featured = append(featured, latest[:maxN]...)
-		}
-
-		return gin.H{
-			"views":    views,
-			"resume":   resume,
-			"next_up":  nextUp,
-			"latest":   latest,
-			"featured": featured,
-			"counts":   counts,
-		}, nil
-	})
+	h.serveWebHome(c)
 }

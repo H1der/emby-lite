@@ -2,6 +2,7 @@ package emby
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
@@ -18,6 +19,7 @@ import (
 
 	"emby-lite/internal/model"
 	"emby-lite/internal/playback"
+	"emby-lite/internal/progress"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -27,8 +29,8 @@ import (
 
 // GetHomeSections implements Emby 4.10 GET /Users/:userId/HomeSections.
 func (h *Handler) GetHomeSections(c *gin.Context) {
-	p := getPrincipal(c)
-	if !h.checkUserScope(c, p, c.Param("userId")) {
+	_, ok := h.resolveScopedPrincipal(c, getPrincipal(c), c.Param("userId"))
+	if !ok {
 		return
 	}
 	sections := []map[string]any{
@@ -66,8 +68,8 @@ func (h *Handler) GetHomeSections(c *gin.Context) {
 
 // GetSectionItems implements Emby 4.10 GET /Users/:userId/Sections/:sectionName/Items.
 func (h *Handler) GetSectionItems(c *gin.Context) {
-	p := getPrincipal(c)
-	if !h.checkUserScope(c, p, c.Param("userId")) {
+	p, ok := h.resolveScopedPrincipal(c, getPrincipal(c), c.Param("userId"))
+	if !ok {
 		return
 	}
 	section := strings.ToLower(strings.TrimSpace(c.Param("sectionName")))
@@ -79,7 +81,11 @@ func (h *Handler) GetSectionItems(c *gin.Context) {
 	case "myviews", "smalllibrarytiles", "librarytiles", "views":
 		h.UserViews(c)
 	case "latest", "latestmedia":
-		visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+		visibleIDs, vErr := h.auth.VisibleLibraryIDs(p)
+		if vErr != nil {
+			jsonErr(c, http.StatusInternalServerError, vErr.Error())
+			return
+		}
 		parentID := queryCI(c, "ParentId")
 		limit := queryIntCI(c, "Limit", 20)
 		if limit <= 0 || limit > 100 {
@@ -89,7 +95,11 @@ func (h *Handler) GetSectionItems(c *gin.Context) {
 		if startIndex < 0 {
 			startIndex = 0
 		}
-		all := h.buildLatestDTOsWithMask(c.Request, p, visibleIDs, parentID, limit+startIndex, splitCSV(queryCI(c, "IncludeItemTypes")), queryCI(c, "IsPlayed"), parseDTOFields(queryAllCI(c, "Fields")))
+		all, lerr := h.buildLatestDTOsWithMaskE(c.Request, p, visibleIDs, parentID, limit+startIndex, splitCSV(queryCI(c, "IncludeItemTypes")), queryCI(c, "IsPlayed"), parseDTOFields(queryAllCI(c, "Fields")))
+		if lerr != nil {
+			jsonErr(c, http.StatusInternalServerError, lerr.Error())
+			return
+		}
 		total := len(all)
 		if startIndex >= len(all) {
 			all = []map[string]any{}
@@ -102,8 +112,15 @@ func (h *Handler) GetSectionItems(c *gin.Context) {
 		}
 		c.JSON(http.StatusOK, gin.H{"Items": all, "TotalRecordCount": total, "StartIndex": startIndex})
 	case "favorites":
-		p = h.principalWithScopedUser(p, c.Param("userId"))
-		visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+		p, ok := h.resolveScopedPrincipal(c, getPrincipal(c), c.Param("userId"))
+		if !ok {
+			return
+		}
+		visibleIDs, vErr := h.auth.VisibleLibraryIDs(p)
+		if vErr != nil {
+			jsonErr(c, http.StatusInternalServerError, vErr.Error())
+			return
+		}
 		if p == nil || p.User == nil || len(visibleIDs) == 0 {
 			c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 			return
@@ -214,9 +231,11 @@ func (h *Handler) SearchHints(c *gin.Context) {
 	if uidScope == "" {
 		uidScope = queryCI(c, "UserId")
 	}
-	if uidScope != "" && !h.checkUserScope(c, p, uidScope) {
+	resolvedP, ok := h.resolveScopedPrincipal(c, p, uidScope)
+	if !ok {
 		return
 	}
+	p = resolvedP
 	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
 	if err != nil || len(visibleIDs) == 0 {
 		c.JSON(http.StatusOK, gin.H{"SearchHints": []any{}, "TotalRecordCount": 0})
@@ -333,7 +352,11 @@ func (h *Handler) SearchHints(c *gin.Context) {
 // GetStudios implements Emby GET /Studios.
 func (h *Handler) GetStudios(c *gin.Context) {
 	p := getPrincipal(c)
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	visibleIDs, err := h.auth.VisibleLibraryIDs(p)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	parentID := queryCI(c, "ParentId")
 	searchTerm := strings.TrimSpace(queryCI(c, "SearchTerm"))
 	nameStartsWith := strings.TrimSpace(queryCI(c, "NameStartsWith"))
@@ -343,32 +366,54 @@ func (h *Handler) GetStudios(c *gin.Context) {
 	limit := queryIntCI(c, "Limit", 0)
 
 	if searchTerm == "" && nameStartsWith == "" && sortBy == "" && sortOrder == "" && startIndex == 0 && limit == 0 {
-		cacheKey := dtoCacheVersion + ":studios:" + h.db.GetLibraryRevision() + ":" + visibleIDsHash(visibleIDs) + ":" + parentID
-		h.writeCachedJSON(c, cacheKey, hotCacheTTL, func() (any, error) {
-			names := h.collectStudioNames(visibleIDs, parentID)
+		ctx, _, snapErr := h.captureCacheSnapshot(c.Request.Context(), p, "")
+		if snapErr != nil {
+			ctx = progress.WithRuleSnapshot(c.Request.Context(), progress.LoadRule(h.db))
+		}
+		cacheKey := ""
+		kerr := snapErr
+		if kerr == nil {
+			if snap, ok := cacheSnapshotFromCtx(ctx); ok {
+				cacheKey = dtoCacheVersion + ":studios:" + snap.LibraryRev + ":" + visibleIDsHash(visibleIDs) + ":" + parentID
+			} else {
+				kerr = fmt.Errorf("cache snapshot unavailable")
+			}
+		}
+		h.handleCachedJSON(c, ctx, cacheKey, kerr, hotCacheTTL, nil, func(ctx context.Context) (any, error) {
+			names, err := h.collectStudioNames(ctx, visibleIDs, parentID)
+			if err != nil {
+				return nil, err
+			}
 			items := h.buildNameEntityDTOs("studio", "Studio", names)
 			return gin.H{"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}, nil
 		})
 		return
 	}
-	names := filterSortSlice(h.collectStudioNames(visibleIDs, parentID), searchTerm, nameStartsWith, sortBy, sortOrder)
+	allNames, serr := h.collectStudioNames(c.Request.Context(), visibleIDs, parentID)
+	if serr != nil {
+		jsonErr(c, http.StatusInternalServerError, serr.Error())
+		return
+	}
+	names := filterSortSlice(allNames, searchTerm, nameStartsWith, sortBy, sortOrder)
 	page, total, start := slicePage(names, startIndex, limit)
 	items := h.buildNameEntityDTOs("studio", "Studio", page)
 	c.JSON(http.StatusOK, gin.H{"Items": items, "TotalRecordCount": total, "StartIndex": start})
 }
 
-func (h *Handler) collectStudioNames(visibleIDs []string, parentID string) []string {
+func (h *Handler) collectStudioNames(ctx context.Context, visibleIDs []string, parentID string) ([]string, error) {
 	if len(visibleIDs) == 0 {
-		return []string{}
+		return []string{}, nil
 	}
-	q := h.db.Read().Model(&model.Item{}).
+	q := h.db.Read().WithContext(ctx).Model(&model.Item{}).
 		Select("studios_json").
 		Where("library_id IN ? AND soft_deleted_at IS NULL AND studios_json <> '' AND studios_json <> '[]'", visibleIDs)
 	if parentID != "" && parentID != "root" && !strings.HasPrefix(parentID, "vlib-") {
 		q = q.Where("library_id = ?", parentID)
 	}
 	var rawList []string
-	_ = q.Pluck("studios_json", &rawList).Error
+	if err := q.Pluck("studios_json", &rawList).Error; err != nil {
+		return nil, err
+	}
 	seen := make(map[string]string)
 	for _, raw := range rawList {
 		var studios []string
@@ -391,7 +436,7 @@ func (h *Handler) collectStudioNames(visibleIDs []string, parentID string) []str
 		names = append(names, s)
 	}
 	sort.Strings(names)
-	return names
+	return names, nil
 }
 
 // GetItemImagesList implements GET /Items/:itemId/Images returning Emby ImageInfo[].
@@ -884,7 +929,11 @@ func (h *Handler) GetMissingEpisodes(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0})
 		return
 	}
-	visibleIDs, _ := h.auth.VisibleLibraryIDs(p)
+	visibleIDs, vErr := h.auth.VisibleLibraryIDs(p)
+	if vErr != nil {
+		jsonErr(c, http.StatusInternalServerError, vErr.Error())
+		return
+	}
 	if len(visibleIDs) == 0 {
 		c.JSON(http.StatusOK, gin.H{"Items": []any{}, "TotalRecordCount": 0})
 		return

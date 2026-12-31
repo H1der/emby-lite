@@ -4,7 +4,14 @@
       <h1 class="text-2xl font-bold text-ink tracking-tight">{{ auth.serverName }}</h1>
       <p class="text-xs text-ink-muted">Emby 兼容轻量媒体服务器 · 纯直连 / 302</p>
     </template>
-
+    <div
+      v-if="auth.bootstrapError"
+      class="mb-4 flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-ink-secondary"
+      role="status"
+    >
+      <span>{{ auth.bootstrapError }}</span>
+      <n-button size="tiny" secondary :loading="retrying" @click="retryBootstrap">重试</n-button>
+    </div>
     <n-form ref="formRef" :model="model" :rules="rules" @submit.prevent="submit">
       <n-form-item label="用户名" path="username">
         <n-input
@@ -48,6 +55,7 @@ const message = useMessage()
 
 const formRef = ref<FormInst | null>(null)
 const loading = ref(false)
+const retrying = ref(false)
 const model = reactive({ username: '', password: '' })
 
 const rules: FormRules = {
@@ -70,6 +78,21 @@ async function submit() {
     message.error(e.message || '登录失败')
   } finally {
     loading.value = false
+  }
+}
+
+async function retryBootstrap() {
+  retrying.value = true
+  try {
+    await auth.bootstrap(true)
+    if (auth.isAuthenticated) {
+      const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
+      router.push(redirect)
+    }
+  } catch (e: any) {
+    message.error(e.message || '重试失败')
+  } finally {
+    retrying.value = false
   }
 }
 </script>

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"emby-lite/internal/model"
+	"emby-lite/internal/progress"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -261,6 +262,10 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 		toIngest = append(toIngest, cand)
 	}
 
+	var addedItemIDs []string
+	var changedItemIDs []string
+	var removedSnaps []RemovedItemSnapshot
+
 	// Relocate moved items within the affected scopes.
 	if len(toMove) > 0 && ctx.Err() == nil {
 		for _, mj := range toMove {
@@ -277,21 +282,28 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 				seenItems[mj.oldSF.ItemID] = true
 				markAncestorsMem(mj.oldSF.ItemID, seenItems)
 				stats.ItemsMoved++
+				changedItemIDs = append(changedItemIDs, mj.oldSF.ItemID)
 			} else {
 				toIngest = append(toIngest, mj.cand)
 			}
 		}
 	}
-
 	// plan holds the directory entries (Emby Folder items) materialized for this run.
 	// It is built for the walked scopes even when no media file changed, so that
 	// directory-only changes (a folder added or emptied) are still reflected.
 	var plan *folderPlan
+	folderChanged := false
 	if ctx.Err() == nil {
 		metaOpts := lib.EffectiveMetadataOptions()
 		readImages := metaOpts.HasImageFetcher(model.FetcherLocalImages)
 		skipDirs := tvContainerDirs(&lib, candidates)
 		plan = buildFolderPlanScoped(lib.ID, roots, scannedDirs, allSnapshots, skipDirs, videoCounts, s.loadExistingFolders(lib.ID))
+		newFolders := 0
+		for _, node := range plan.nodes {
+			if _, ok := plan.known[node.dir]; !ok {
+				newFolders++
+			}
+		}
 		if len(plan.nodes) > 0 {
 			folderErr := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
 				return s.ensureFoldersTx(tx, &lib, plan, readImages, time.Now().UTC())
@@ -309,13 +321,15 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 		if plan != nil {
 			if moved := s.reparentExistingItems(&lib, plan, seenItems); moved > 0 {
 				slog.Info("reparented items into folder entries during partial scan", "library", lib.Name, "items", moved)
+				folderChanged = true
 			}
+		}
+		if newFolders > 0 {
+			folderChanged = true
 		}
 	}
 
 	isInitialScan := lib.LastScannedAt == nil
-	var addedItemIDs []string
-	var removedSnaps []RemovedItemSnapshot
 
 	// Prepare and ingest changed/new items.
 	if len(toIngest) > 0 && ctx.Err() == nil {
@@ -463,6 +477,7 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 			if itemID == "" {
 				continue
 			}
+			changedItemIDs = append(changedItemIDs, itemID)
 			if added {
 				stats.ItemsAdded++
 				addedItemIDs = append(addedItemIDs, itemID)
@@ -493,7 +508,7 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 	}
 
 	mergedTotal := 0
-	if scanErr == nil && (lib.AutoMergeVersions || lib.AutoGroupSeries) && (stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 || stats.ItemsMoved > 0 || stats.ItemsRemoved > 0) {
+	if scanErr == nil && (lib.AutoMergeVersions || lib.AutoGroupSeries) && (stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 || stats.ItemsMoved > 0 || stats.ItemsRemoved > 0 || folderChanged) {
 		if cStats, cErr := s.consolidateLibrary(lib.ID); cErr != nil {
 			slog.Warn("partial scan consolidation warning", "library", lib.Name, "err", cErr)
 		} else if cStats != nil {
@@ -506,19 +521,60 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 	}
 
 	var totalCount int64
-	s.db.Read().Model(&model.Item{}).
+	countErr := s.db.Read().Model(&model.Item{}).
 		Where("library_id = ? AND soft_deleted_at IS NULL AND type IN ?", lib.ID, []string{"Movie", "Series"}).
-		Count(&totalCount)
-
+		Count(&totalCount).Error
+	if countErr != nil && scanErr == nil {
+		scanErr = countErr
+	}
+	countChanged := countErr == nil && totalCount != int64(lib.ItemCount)
+	changed := stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 || stats.ItemsMoved > 0 || stats.ItemsRemoved > 0 || mergedTotal > 0 || countChanged || folderChanged
 	now := time.Now().UTC()
 	stats.FinishedAt = now
 	stats.DurationMs = now.Sub(stats.StartedAt).Milliseconds()
-	_ = s.db.Gorm.Model(&lib).Updates(map[string]any{
-		"item_count": totalCount,
-	}).Error
+	if changed && countErr == nil {
+		if err := s.db.Gorm.Model(&lib).Updates(map[string]any{
+			"item_count": totalCount,
+		}).Error; err != nil && scanErr == nil {
+			scanErr = err
+		}
+	}
 
-	if stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 || stats.ItemsMoved > 0 || stats.ItemsRemoved > 0 || mergedTotal > 0 {
-		s.db.BumpLibraryRevision()
+	if stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 || stats.ItemsMoved > 0 || stats.ItemsRemoved > 0 || mergedTotal > 0 || countChanged || folderChanged {
+		invErr := error(nil)
+		invoked := false
+		if len(changedItemIDs) > 0 {
+			invoked = true
+			invErr = progress.InvalidateForItemIDs(s.db, changedItemIDs...)
+		}
+		if invErr == nil && len(removedSnaps) > 0 {
+			invoked = true
+			removedItems := make([]model.Item, 0, len(removedSnaps))
+			for _, r := range removedSnaps {
+				removedItems = append(removedItems, r.Item)
+			}
+			invErr = progress.InvalidateForItems(s.db, removedItems)
+		}
+		if invErr != nil {
+			slog.Warn("partial scan progress invalidation failed", "library", lib.Name, "err", invErr)
+			if scanErr == nil {
+				scanErr = invErr
+			}
+		} else if !invoked {
+			// No item-level invalidation ran (pure folder/count change): the
+			// invalidation path above didn't run, so it never published a new
+			// library revision either. Bump it here instead.
+			if bumpErr := progress.BumpLibraryRevision(s.db); bumpErr != nil {
+				slog.Warn("partial scan library revision bump failed", "library", lib.Name, "err", bumpErr)
+				if scanErr == nil {
+					scanErr = bumpErr
+				}
+			}
+		}
+		// When invoked is true and invErr == nil, InvalidateForItemIDs/
+		// InvalidateForItems already published the new library revision in the
+		// same transaction as the dirty-marking (see progress.InvalidateSeries),
+		// closing the window between invalidation and the revision bump.
 	}
 
 	if report != nil {
@@ -611,6 +667,7 @@ func (snap *dirSnapshot) hasSeriesSidecars() bool {
 // cleanupEmptyTVContainers soft-deletes Seasons without active Episodes and Series without active Episodes/Seasons.
 func (s *Service) cleanupEmptyTVContainers(lib *model.Library) {
 	now := time.Now().UTC()
+	var invalidatedIDs []string
 	_ = s.db.Gorm.Transaction(func(tx *gorm.DB) error {
 		var seasons []model.Item
 		if err := tx.Select("id").Where("library_id = ? AND type = ? AND soft_deleted_at IS NULL", lib.ID, "Season").Find(&seasons).Error; err == nil {
@@ -619,6 +676,7 @@ func (s *Service) cleanupEmptyTVContainers(lib *model.Library) {
 				tx.Model(&model.Item{}).Where("season_id = ? AND type = ? AND soft_deleted_at IS NULL", se.ID, "Episode").Count(&epCnt)
 				if epCnt == 0 {
 					_ = tx.Model(&model.Item{}).Where("id = ?", se.ID).Update("soft_deleted_at", now).Error
+					invalidatedIDs = append(invalidatedIDs, se.ID)
 				}
 			}
 		}
@@ -629,11 +687,15 @@ func (s *Service) cleanupEmptyTVContainers(lib *model.Library) {
 				tx.Model(&model.Item{}).Where("series_id = ? AND type = ? AND soft_deleted_at IS NULL", ser.ID, "Episode").Count(&epCnt)
 				if epCnt == 0 {
 					_ = tx.Model(&model.Item{}).Where("id = ?", ser.ID).Update("soft_deleted_at", now).Error
+					invalidatedIDs = append(invalidatedIDs, ser.ID)
 				}
 			}
 		}
 		return nil
 	})
+	if len(invalidatedIDs) > 0 {
+		_ = progress.InvalidateForItemIDs(s.db, invalidatedIDs...)
+	}
 }
 
 func scanSingleDirShallow(libRoot, dir string) ([]scanCandidate, *dirSnapshot) {

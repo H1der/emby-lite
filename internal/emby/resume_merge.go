@@ -1,6 +1,7 @@
 package emby
 
 import (
+	"context"
 	"net/http"
 	"sort"
 	"strings"
@@ -97,19 +98,32 @@ func isPlayedAfter(a, b *resumeMergeRow) bool {
 // while it is still being watched, otherwise the first unplayed episode after
 // the most recently completed one. Resumable movies are returned as-is. If a
 // no further episode, its latest partially watched episode is kept as a fallback.
-func (h *Handler) buildResumeDTOsMerged(r *http.Request, p *auth.Principal, visibleIDs []string, opts resumeQueryOpts) ([]map[string]any, int64) {
-	rows, err := h.loadResumeMergeRows(p, visibleIDs, opts)
-	if err != nil {
-		return []map[string]any{}, 0
+func (h *Handler) buildResumeDTOsMergedLegacy(r *http.Request, p *auth.Principal, visibleIDs []string, opts resumeQueryOpts) ([]map[string]any, int64) {
+	out, total, _ := h.buildResumeDTOsMergedLegacyE(r, p, visibleIDs, opts)
+	return out, total
+}
+
+func (h *Handler) buildResumeDTOsMergedLegacyE(r *http.Request, p *auth.Principal, visibleIDs []string, opts resumeQueryOpts) ([]map[string]any, int64, error) {
+	ctx := context.Background()
+	if r != nil {
+		ctx = r.Context()
 	}
-	thresholds := h.resumeThresholds()
+	rows, err := h.loadResumeMergeRows(ctx, p, visibleIDs, opts)
+	if err != nil {
+		return []map[string]any{}, 0, err
+	}
+	thresholds := h.resumeThresholdsCtx(ctx)
 	// NextUp-derived episodes only surface from libraries enabled for both the
 	// Resume and NextUp sections, mirroring Emby's per-library content flags.
 	// Scoped queries (a single series/season) keep the caller's own filtering.
 	var nextUpLibs map[string]bool
 	if scoped := strings.TrimSpace(opts.ParentID); scoped == "" || scoped == "root" {
 		nextUpLibs = make(map[string]bool)
-		for _, id := range h.filterLibraryIDsForSection(p, visibleIDs, "nextup") {
+		nextUpIDs, err := h.filterLibraryIDsForSectionCtx(ctx, p, visibleIDs, "nextup")
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, id := range nextUpIDs {
 			nextUpLibs[id] = true
 		}
 	}
@@ -192,7 +206,7 @@ func (h *Handler) buildResumeDTOsMerged(r *http.Request, p *auth.Principal, visi
 	episodesBySeries := make(map[string][]model.Item)
 	if len(seriesIDs) > 0 || len(seasonIDs) > 0 {
 		var eps []model.Item
-		q := h.db.Read().Model(&model.Item{}).
+		q := h.db.Read().WithContext(ctx).Model(&model.Item{}).
 			Where("items.type = ? AND items.soft_deleted_at IS NULL AND items.library_id IN ?", "Episode", visibleIDs)
 		switch {
 		case len(seriesIDs) > 0 && len(seasonIDs) > 0:
@@ -202,7 +216,9 @@ func (h *Handler) buildResumeDTOsMerged(r *http.Request, p *auth.Principal, visi
 		default:
 			q = q.Where("items.season_id IN ?", seasonIDs)
 		}
-		_ = q.Order("items.season_num ASC, items.episode_num ASC, items.id ASC").Find(&eps).Error
+		if err := q.Order("items.season_num ASC, items.episode_num ASC, items.id ASC").Find(&eps).Error; err != nil {
+			return nil, 0, err
+		}
 		for _, ep := range eps {
 			key := ep.SeriesID
 			if key == "" {
@@ -267,10 +283,26 @@ func (h *Handler) buildResumeDTOsMerged(r *http.Request, p *auth.Principal, visi
 		}
 		return selected[i].Order < selected[j].Order
 	})
-
+	// Validate every selected pick against live items (soft-delete, visibility)
+	// before computing the total so deleted/moved rows never inflate counts.
+	allIDs := make([]string, 0, len(selected))
+	for _, pick := range selected {
+		allIDs = append(allIDs, pick.ID)
+	}
+	liveByID, err := h.loadItemsByIDs(ctx, allIDs, visibleIDs)
+	if err != nil {
+		return nil, 0, err
+	}
+	valid := make([]resumeSelection, 0, len(selected))
+	for _, pick := range selected {
+		if _, ok := liveByID[pick.ID]; ok {
+			valid = append(valid, pick)
+		}
+	}
+	selected = valid
 	total := int64(len(selected))
 	if opts.StartIndex >= len(selected) || opts.Limit <= 0 {
-		return []map[string]any{}, total
+		return []map[string]any{}, total, nil
 	}
 	end := opts.StartIndex + opts.Limit
 	if end > len(selected) {
@@ -280,32 +312,29 @@ func (h *Handler) buildResumeDTOsMerged(r *http.Request, p *auth.Principal, visi
 	for _, pick := range selected[opts.StartIndex:end] {
 		pageIDs = append(pageIDs, pick.ID)
 	}
-
-	var fetched []model.Item
-	_ = h.db.Read().Where("id IN ?", pageIDs).Find(&fetched).Error
-	byID := make(map[string]model.Item, len(fetched))
-	for _, it := range fetched {
-		byID[it.ID] = it
-	}
 	pageRows := make([]model.Item, 0, len(pageIDs))
 	for _, id := range pageIDs {
-		if it, ok := byID[id]; ok {
+		if it, ok := liveByID[id]; ok {
 			pageRows = append(pageRows, it)
 		}
 	}
 
 	var dtos []map[string]any
+	var derr error
 	if opts.HasMask {
-		dtos = h.itemsToDTOsWithMask(r, p, pageRows, opts.Mask)
+		dtos, derr = h.itemsToDTOsWithMaskErr(r, p, pageRows, opts.Mask)
 	} else {
-		dtos = h.itemsToDTOs(r, p, pageRows, opts.Detail)
+		dtos, derr = h.itemsToDTOsErr(r, p, pageRows, opts.Detail)
+	}
+	if derr != nil {
+		return nil, 0, derr
 	}
 	attachResumeSeriesArtwork(dtos)
-	return dtos, total
+	return dtos, total, nil
 }
 
-func (h *Handler) loadResumeMergeRows(p *auth.Principal, visibleIDs []string, opts resumeQueryOpts) ([]resumeMergeRow, error) {
-	q := h.db.Read().Table("items").
+func (h *Handler) loadResumeMergeRows(ctx context.Context, p *auth.Principal, visibleIDs []string, opts resumeQueryOpts) ([]resumeMergeRow, error) {
+	q := h.db.Read().WithContext(ctx).Table("items").
 		Select("items.id, items.type, items.series_id, items.season_id, COALESCE(season_parent.series_id, '') AS season_series_id, items.season_num, items.episode_num, user_data.position_ticks, items.runtime_ticks, COALESCE((SELECT MAX(ms.duration_secs) FROM media_sources ms WHERE ms.item_id = items.id AND ms.duration_secs > 0), 0) AS source_duration_secs, user_data.played, user_data.last_played_at, user_data.updated_at").
 		Joins("JOIN user_data ON user_data.item_id = items.id").
 		Joins("LEFT JOIN items AS season_parent ON season_parent.id = items.season_id AND items.type = 'Episode' AND items.series_id = ''").

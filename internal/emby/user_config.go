@@ -1,7 +1,9 @@
 package emby
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sort"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"emby-lite/internal/model"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 const userConfigSettingKey = "user_configuration"
@@ -100,20 +103,26 @@ func (c *UserConfiguration) normalize() {
 	c.SidebarExcludes = cleanIDList(c.SidebarExcludes)
 }
 
-func (h *Handler) loadUserConfig(userID string) UserConfiguration {
+func (h *Handler) loadUserConfigCtx(ctx context.Context, userID string) (UserConfiguration, error) {
 	cfg := defaultUserConfig()
 	if strings.TrimSpace(userID) == "" {
-		return cfg
+		return cfg, nil
 	}
 	var row model.UserSetting
-	if err := h.db.Read().Where("user_id = ? AND key = ?", userID, userConfigSettingKey).First(&row).Error; err != nil {
-		return cfg
+	err := h.db.Read().WithContext(ctx).Where("user_id = ? AND key = ?", userID, userConfigSettingKey).First(&row).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return cfg, nil
+		}
+		return cfg, err
 	}
 	if strings.TrimSpace(row.Value) != "" {
-		_ = json.Unmarshal([]byte(row.Value), &cfg)
+		if err := json.Unmarshal([]byte(row.Value), &cfg); err != nil {
+			return defaultUserConfig(), err
+		}
 	}
 	cfg.normalize()
-	return cfg
+	return cfg, nil
 }
 
 func (h *Handler) saveUserConfig(userID string, cfg UserConfiguration) error {
@@ -122,12 +131,18 @@ func (h *Handler) saveUserConfig(userID string, cfg UserConfiguration) error {
 	if err != nil {
 		return err
 	}
-	return h.db.Gorm.Save(&model.UserSetting{
-		UserID:    userID,
-		Key:       userConfigSettingKey,
-		Value:     string(raw),
-		UpdatedAt: time.Now().UTC(),
-	}).Error
+	return h.db.Gorm.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(&model.UserSetting{
+			UserID:    userID,
+			Key:       userConfigSettingKey,
+			Value:     string(raw),
+			UpdatedAt: time.Now().UTC(),
+		}).Error; err != nil {
+			return err
+		}
+		rev := time.Now().UTC().Format("150405.000000000")
+		return tx.Exec(`UPDATE users SET data_revision = ? WHERE id = ?`, rev, userID).Error
+	})
 }
 
 func unionIDLists(a, b []string) []string {
@@ -159,32 +174,52 @@ func idSliceToSet(ids []string) map[string]bool {
 	return m
 }
 
-func (h *Handler) effectiveOrderedViews(userID string, cfg UserConfiguration) []string {
+func (h *Handler) effectiveOrderedViews(ctx context.Context, userID string, cfg UserConfiguration) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if h.enhanceConfig().EnforceLibraryOrder {
 		var admin model.User
-		err := h.db.Read().Where("is_primary_admin = ?", true).Order("created_at ASC").First(&admin).Error
-		if err != nil {
-			err = h.db.Read().Where("is_admin = ?", true).Order("created_at ASC").First(&admin).Error
+		err := h.db.Read().WithContext(ctx).Where("is_primary_admin = ?", true).Order("created_at ASC").First(&admin).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			err = h.db.Read().WithContext(ctx).Where("is_admin = ?", true).Order("created_at ASC").First(&admin).Error
+		}
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
 		}
 		if err == nil && admin.ID != "" {
 			if admin.ID == userID {
-				return cfg.OrderedViews
+				return cfg.OrderedViews, nil
 			}
-			return h.loadUserConfig(admin.ID).OrderedViews
+			adminCfg, cfgErr := h.loadUserConfigCtx(ctx, admin.ID)
+			if cfgErr != nil {
+				return nil, cfgErr
+			}
+			return adminCfg.OrderedViews, nil
 		}
 	}
-	return cfg.OrderedViews
+	return cfg.OrderedViews, nil
 }
 
 // effectiveUserConfigMap merges user-specific exclusions with library-level global
 // disabled flags so standard Emby clients reading User.Configuration automatically
 // respect global library visibility settings as well.
-func (h *Handler) effectiveUserConfigMap(userID string) map[string]any {
-	cfg := h.loadUserConfig(userID)
-	orderedViews := h.effectiveOrderedViews(userID, cfg)
-
+func (h *Handler) effectiveUserConfigMap(ctx context.Context, userID string) (map[string]any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg, err := h.loadUserConfigCtx(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	orderedViews, ovErr := h.effectiveOrderedViews(ctx, userID, cfg)
+	if ovErr != nil {
+		return nil, ovErr
+	}
 	var libs []model.Library
-	_ = h.db.Read().Select("id, show_in_my_media, show_in_resume, show_in_next_up, show_in_sidebar, show_in_latest").Find(&libs).Error
+	if err := h.db.Read().WithContext(ctx).Select("id, show_in_my_media, show_in_resume, show_in_next_up, show_in_sidebar, show_in_latest").Find(&libs).Error; err != nil {
+		return nil, err
+	}
 	var globalMyMediaExc, globalLatestExc, globalResumeExc, globalNextUpExc, globalSidebarExc []string
 	for _, l := range libs {
 		if !l.ShowInMyMedia {
@@ -226,18 +261,26 @@ func (h *Handler) effectiveUserConfigMap(userID string) map[string]any {
 		"SubtitleLanguagePreference": cfg.SubtitleLanguagePreference,
 		"ResumeRewindSeconds":        cfg.ResumeRewindSeconds,
 		"IntroSkipMode":              cfg.IntroSkipMode,
-	}
+	}, nil
 }
 
 // filterLibraryIDsForSection removes libraries disabled globally or in the user's
 // per-section exclude list for "mymedia", "resume", "nextup", "sidebar", or "latest".
-func (h *Handler) filterLibraryIDsForSection(p *auth.Principal, visibleIDs []string, section string) []string {
+func (h *Handler) filterLibraryIDsForSection(p *auth.Principal, visibleIDs []string, section string) ([]string, error) {
+	return h.filterLibraryIDsForSectionCtx(context.Background(), p, visibleIDs, section)
+}
+
+func (h *Handler) filterLibraryIDsForSectionCtx(ctx context.Context, p *auth.Principal, visibleIDs []string, section string) ([]string, error) {
 	if len(visibleIDs) == 0 {
-		return nil
+		return nil, nil
 	}
 	var cfg UserConfiguration
 	if p != nil && p.User != nil {
-		cfg = h.loadUserConfig(p.User.ID)
+		var err error
+		cfg, err = h.loadUserConfigCtx(ctx, p.User.ID)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var userExcludes map[string]bool
 	switch section {
@@ -254,10 +297,12 @@ func (h *Handler) filterLibraryIDsForSection(p *auth.Principal, visibleIDs []str
 	}
 
 	var libs []model.Library
-	_ = h.db.Read().
+	if err := h.db.Read().WithContext(ctx).
 		Select("id, show_in_my_media, show_in_resume, show_in_next_up, show_in_sidebar, show_in_latest").
 		Where("id IN ?", visibleIDs).
-		Find(&libs).Error
+		Find(&libs).Error; err != nil {
+		return nil, err
+	}
 	libFlags := make(map[string]model.Library, len(libs))
 	for _, l := range libs {
 		libFlags[l.ID] = l
@@ -294,7 +339,7 @@ func (h *Handler) filterLibraryIDsForSection(p *auth.Principal, visibleIDs []str
 		}
 		out = append(out, id)
 	}
-	return out
+	return out, nil
 }
 
 func sortViewsByOrderedViews(items []map[string]any, orderedViews []string) {
@@ -337,7 +382,7 @@ func (h *Handler) UpdateUserConfiguration(c *gin.Context) {
 		return
 	}
 	var targetUser model.User
-	if err := h.db.Read().Where("id = ?", targetID).First(&targetUser).Error; err != nil {
+	if err := h.db.Read().WithContext(c.Request.Context()).Where("id = ?", targetID).First(&targetUser).Error; err != nil {
 		jsonErr(c, http.StatusNotFound, "user not found")
 		return
 	}
@@ -348,7 +393,11 @@ func (h *Handler) UpdateUserConfiguration(c *gin.Context) {
 		return
 	}
 
-	cfg := h.loadUserConfig(targetID)
+	cfg, err := h.loadUserConfigCtx(c.Request.Context(), targetID)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	// Merge only fields present in payload so partial Emby client updates don't wipe other settings.
 	if b, err := json.Marshal(cfg); err == nil {
 		var merged map[string]json.RawMessage
@@ -365,27 +414,26 @@ func (h *Handler) UpdateUserConfiguration(c *gin.Context) {
 		jsonErr(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	h.bumpUserDataRev(c.Request.Context(), targetID)
 	c.Status(http.StatusNoContent)
 }
 
 // --- Web Home Screen Settings API (/api/web/home-settings) ---
 
 type webHomeLibrarySetting struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	Kind            string `json:"kind"`
-	IsVirtual       bool   `json:"is_virtual"`
-	ShowInMyMedia   bool   `json:"show_in_my_media"`
-	ShowInResume    bool   `json:"show_in_resume"`
-	ShowInNextUp    bool   `json:"show_in_next_up"`
-	ShowInSidebar   bool   `json:"show_in_sidebar"`
-	ShowInLatest    bool   `json:"show_in_latest"`
-	GlobalMyMedia   bool   `json:"global_show_in_my_media"`
-	GlobalResume    bool   `json:"global_show_in_resume"`
-	GlobalNextUp    bool   `json:"global_show_in_next_up"`
-	GlobalSidebar   bool   `json:"global_show_in_sidebar"`
-	GlobalLatest    bool   `json:"global_show_in_latest"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Kind          string `json:"kind"`
+	IsVirtual     bool   `json:"is_virtual"`
+	ShowInMyMedia bool   `json:"show_in_my_media"`
+	ShowInResume  bool   `json:"show_in_resume"`
+	ShowInNextUp  bool   `json:"show_in_next_up"`
+	ShowInSidebar bool   `json:"show_in_sidebar"`
+	ShowInLatest  bool   `json:"show_in_latest"`
+	GlobalMyMedia bool   `json:"global_show_in_my_media"`
+	GlobalResume  bool   `json:"global_show_in_resume"`
+	GlobalNextUp  bool   `json:"global_show_in_next_up"`
+	GlobalSidebar bool   `json:"global_show_in_sidebar"`
+	GlobalLatest  bool   `json:"global_show_in_latest"`
 }
 
 func (h *Handler) resolveHomeSettingsTarget(c *gin.Context) (*auth.Principal, *model.User, bool) {
@@ -403,7 +451,7 @@ func (h *Handler) resolveHomeSettingsTarget(c *gin.Context) (*auth.Principal, *m
 		return nil, nil, false
 	}
 	var target model.User
-	if err := h.db.Read().Where("id = ?", reqUID).First(&target).Error; err != nil {
+	if err := h.db.Read().WithContext(c.Request.Context()).Where("id = ?", reqUID).First(&target).Error; err != nil {
 		jsonErr(c, http.StatusNotFound, "user not found")
 		return nil, nil, false
 	}
@@ -424,7 +472,11 @@ func (h *Handler) GetWebHomeSettings(c *gin.Context) {
 		jsonErr(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	cfg := h.loadUserConfig(targetUser.ID)
+	cfg, err := h.loadUserConfigCtx(c.Request.Context(), targetUser.ID)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	myMediaExc := idSliceToSet(cfg.MyMediaExcludes)
 	resumeExc := idSliceToSet(cfg.ResumeExcludes)
 	nextUpExc := idSliceToSet(cfg.NextUpExcludes)
@@ -433,10 +485,16 @@ func (h *Handler) GetWebHomeSettings(c *gin.Context) {
 
 	var libs []model.Library
 	if len(visibleIDs) > 0 {
-		_ = h.db.Read().Where("id IN ?", visibleIDs).Order("sort_order ASC, name ASC").Find(&libs).Error
+		if err := h.db.Read().WithContext(c.Request.Context()).Where("id IN ?", visibleIDs).Order("sort_order ASC, name ASC").Find(&libs).Error; err != nil {
+			jsonErr(c, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	var vlibs []model.VirtualLibrary
-	_ = h.db.Read().Where("enabled = ?", true).Order("sort_order ASC, name ASC").Find(&vlibs).Error
+	if err := h.db.Read().WithContext(c.Request.Context()).Where("enabled = ?", true).Order("sort_order ASC, name ASC").Find(&vlibs).Error; err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 
 	entries := make([]webHomeLibrarySetting, 0, len(libs)+len(vlibs))
 	for _, l := range libs {
@@ -476,7 +534,11 @@ func (h *Handler) GetWebHomeSettings(c *gin.Context) {
 		})
 	}
 
-	orderedViews := h.effectiveOrderedViews(targetUser.ID, cfg)
+	orderedViews, ovErr := h.effectiveOrderedViews(c.Request.Context(), targetUser.ID, cfg)
+	if ovErr != nil {
+		jsonErr(c, http.StatusInternalServerError, ovErr.Error())
+		return
+	}
 	if len(orderedViews) > 0 {
 		rank := make(map[string]int, len(orderedViews))
 		for i, id := range orderedViews {
@@ -530,7 +592,11 @@ func (h *Handler) UpdateWebHomeSettings(c *gin.Context) {
 		return
 	}
 
-	cfg := h.loadUserConfig(targetUser.ID)
+	cfg, err := h.loadUserConfigCtx(c.Request.Context(), targetUser.ID)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if body.ResetOrder {
 		cfg.OrderedViews = []string{}
 	} else if body.OrderedViews != nil {
@@ -581,6 +647,5 @@ func (h *Handler) UpdateWebHomeSettings(c *gin.Context) {
 		jsonErr(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	h.bumpUserDataRev(c.Request.Context(), targetUser.ID)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }

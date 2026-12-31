@@ -12,6 +12,7 @@ import (
 
 	"emby-lite/internal/database"
 	"emby-lite/internal/model"
+	"emby-lite/internal/progress"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -90,6 +91,9 @@ func ConsolidateLibraryWithEnhance(db *database.DB, libraryID string, enhanceEna
 	}
 
 	if stats.TotalMerged() > 0 {
+		if err := progress.ResetAll(db); err != nil {
+			return stats, err
+		}
 		db.BumpLibraryRevision()
 		slog.Info("library consolidation finished",
 			"library", lib.Name,
@@ -167,6 +171,9 @@ func MergeItemsManual(db *database.DB, itemIDs []string) (string, error) {
 		return nil
 	})
 	if err != nil {
+		return "", err
+	}
+	if err := progress.ResetAll(db); err != nil {
 		return "", err
 	}
 	db.BumpLibraryRevision()
@@ -283,6 +290,9 @@ func SplitItemVersions(db *database.DB, itemID string) ([]string, error) {
 		return nil
 	})
 	if err != nil {
+		return nil, err
+	}
+	if err := progress.ResetAll(db); err != nil {
 		return nil, err
 	}
 	db.BumpLibraryRevision()

@@ -67,6 +67,7 @@ type StorageConfig struct {
 	BackupDir             string `yaml:"backup_dir"`
 	EmbyMetadataDir       string `yaml:"emby_metadata_dir"`
 	EmbyMetadataWriteback bool   `yaml:"emby_metadata_writeback"`
+	MemoryCacheMaxMB      int    `yaml:"memory_cache_max_mb"`
 }
 
 type AuthConfig struct {
@@ -106,6 +107,7 @@ func Default() *Config {
 			BackupDir:             "./backups",
 			EmbyMetadataDir:       "",
 			EmbyMetadataWriteback: true,
+			MemoryCacheMaxMB:      64,
 		},
 		Scanner: ScannerConfig{
 			LibraryMonitorDelay: 60,
@@ -238,6 +240,9 @@ func applyEnv(cfg *Config) {
 	if v := envFirst("EMBY_METADATA_WRITEBACK", "EMBY_LITE_EMBY_METADATA_WRITEBACK"); v != "" {
 		cfg.Storage.EmbyMetadataWriteback = strings.EqualFold(v, "true") || v == "1"
 	}
+	if v, ok := envIntFirst("MEMORY_CACHE_MAX_MB", "CACHE_MAX_MB", "EMBY_LITE_MEMORY_CACHE_MAX_MB"); ok && v > 0 {
+		cfg.Storage.MemoryCacheMaxMB = v
+	}
 	if v, ok := envIntFirst("SCAN_CONCURRENCY", "EMBY_LITE_SCAN_CONCURRENCY"); ok && v > 0 {
 		cfg.Scanner.Concurrency = v
 	}
@@ -304,6 +309,9 @@ func finalize(cfg *Config) {
 	}
 	if cfg.Scanner.LibraryMonitorDelay <= 0 {
 		cfg.Scanner.LibraryMonitorDelay = 60
+	}
+	if cfg.Storage.MemoryCacheMaxMB <= 0 {
+		cfg.Storage.MemoryCacheMaxMB = 64
 	}
 }
 
