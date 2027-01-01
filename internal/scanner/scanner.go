@@ -973,6 +973,7 @@ type preparedSeries struct {
 	hasNFO       bool
 	images       map[string]fileMeta
 	snap         *dirSnapshot
+	addedAt      time.Time
 }
 
 type preparedSeason struct {
@@ -982,6 +983,19 @@ type preparedSeason struct {
 	name      string
 	overview  string
 	poster    *fileMeta
+	addedAt   time.Time
+}
+
+func earliestMtimeTime(mtime int64, fallbackDir string) time.Time {
+	if mtime > 0 {
+		return time.Unix(mtime, 0).UTC()
+	}
+	if fallbackDir != "" {
+		if fi, err := os.Stat(fallbackDir); err == nil && !fi.ModTime().IsZero() {
+			return fi.ModTime().UTC()
+		}
+	}
+	return time.Time{}
 }
 
 func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, report ProgressFunc) (*ScanStats, error) {
@@ -1254,12 +1268,14 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 	if len(toIngest) > 0 && ctx.Err() == nil {
 		prepared := make([]*preparedIngest, len(toIngest))
 		seriesDirs := make(map[string]bool)
+		seriesMinMtime := make(map[string]int64)
 		type seasonKey struct {
 			seriesDir string
 			seasonDir string
 			seasonNum int
 		}
 		seasonKeys := make(map[seasonKey]bool)
+		seasonMinMtime := make(map[seasonKey]int64)
 		var metaMu sync.Mutex
 
 		var prepDone atomic.Int64
@@ -1287,9 +1303,18 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 					p := s.prepareCandidate(ctx, &lib, cand, snap)
 					prepared[idx] = p
 					if p.isTV {
+						sk := seasonKey{seriesDir: p.seriesDir, seasonDir: p.seasonDir, seasonNum: p.seasonNum}
 						metaMu.Lock()
 						seriesDirs[p.seriesDir] = true
-						seasonKeys[seasonKey{seriesDir: p.seriesDir, seasonDir: p.seasonDir, seasonNum: p.seasonNum}] = true
+						seasonKeys[sk] = true
+						if cand.mtime > 0 {
+							if cur, ok := seriesMinMtime[p.seriesDir]; !ok || cand.mtime < cur {
+								seriesMinMtime[p.seriesDir] = cand.mtime
+							}
+							if cur, ok := seasonMinMtime[sk]; !ok || cand.mtime < cur {
+								seasonMinMtime[sk] = cand.mtime
+							}
+						}
 						metaMu.Unlock()
 					}
 					done := int(prepDone.Add(1))
@@ -1306,26 +1331,48 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 		metaOpts := lib.EffectiveMetadataOptions()
 		readNFO := metaOpts.HasMetadataFetcher(model.FetcherLocalNFO)
 		readImages := metaOpts.HasImageFetcher(model.FetcherLocalImages)
-		preparedSeriesMap := make(map[string]*preparedSeries, len(seriesDirs))
+		sortedSeriesDirs := make([]string, 0, len(seriesDirs))
 		for sdir := range seriesDirs {
+			sortedSeriesDirs = append(sortedSeriesDirs, sdir)
+		}
+		sort.Strings(sortedSeriesDirs)
+		preparedSeriesMap := make(map[string]*preparedSeries, len(sortedSeriesDirs))
+		for _, sdir := range sortedSeriesDirs {
 			snap := allSnapshots[sdir]
 			if snap == nil {
 				// Series dir might have had no direct videos; build a quick snapshot if needed.
 				snap = snapshotSingleDir(sdir)
 				allSnapshots[sdir] = snap
 			}
-			preparedSeriesMap[sdir] = prepareSeriesData(sdir, snap, readNFO, readImages)
+			ps := prepareSeriesData(sdir, snap, readNFO, readImages)
+			ps.addedAt = earliestMtimeTime(seriesMinMtime[sdir], sdir)
+			preparedSeriesMap[sdir] = ps
 		}
-		preparedSeasonMap := make(map[seasonKey]*preparedSeason, len(seasonKeys))
+		sortedSeasonKeys := make([]seasonKey, 0, len(seasonKeys))
 		for sk := range seasonKeys {
+			sortedSeasonKeys = append(sortedSeasonKeys, sk)
+		}
+		sort.Slice(sortedSeasonKeys, func(i, j int) bool {
+			if sortedSeasonKeys[i].seriesDir != sortedSeasonKeys[j].seriesDir {
+				return sortedSeasonKeys[i].seriesDir < sortedSeasonKeys[j].seriesDir
+			}
+			if sortedSeasonKeys[i].seasonNum != sortedSeasonKeys[j].seasonNum {
+				return sortedSeasonKeys[i].seasonNum < sortedSeasonKeys[j].seasonNum
+			}
+			return sortedSeasonKeys[i].seasonDir < sortedSeasonKeys[j].seasonDir
+		})
+		preparedSeasonMap := make(map[seasonKey]*preparedSeason, len(sortedSeasonKeys))
+		for _, sk := range sortedSeasonKeys {
 			seasonSnap := allSnapshots[sk.seasonDir]
 			seriesSnap := allSnapshots[sk.seriesDir]
-			preparedSeasonMap[sk] = prepareSeasonData(sk.seriesDir, sk.seasonDir, sk.seasonNum, seasonSnap, seriesSnap, readNFO, readImages)
+			pSeas := prepareSeasonData(sk.seriesDir, sk.seasonDir, sk.seasonNum, seasonSnap, seriesSnap, readNFO, readImages)
+			pSeas.addedAt = earliestMtimeTime(seasonMinMtime[sk], sk.seasonDir)
+			preparedSeasonMap[sk] = pSeas
 		}
 
 		// Stage 6: Batched transactional DB writer!
-		ensuredSeries := make(map[string]*model.Item, len(seriesDirs))
-		ensuredSeasons := make(map[seasonKey]*model.Item, len(seasonKeys))
+		ensuredSeries := make(map[string]*model.Item, len(sortedSeriesDirs))
+		ensuredSeasons := make(map[seasonKey]*model.Item, len(sortedSeasonKeys))
 		personCache := make(map[string]string, 128)
 
 		// Pre-commit all unique Series & Seasons in a single transaction first; fall back to
@@ -1335,7 +1382,8 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 			batchSeasons := make(map[seasonKey]*model.Item, len(preparedSeasonMap))
 			batchPeople := cloneStringMap(personCache)
 			batchErr := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
-				for sdir, ps := range preparedSeriesMap {
+				for _, sdir := range sortedSeriesDirs {
+					ps := preparedSeriesMap[sdir]
 					seriesItem, err := s.ensureSeriesTx(tx, &lib, ps, batchPeople, plan)
 					if err != nil {
 						return err
@@ -1344,7 +1392,8 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 						batchSeries[sdir] = seriesItem
 					}
 				}
-				for sk, pSeas := range preparedSeasonMap {
+				for _, sk := range sortedSeasonKeys {
+					pSeas := preparedSeasonMap[sk]
 					seriesItem := batchSeries[sk.seriesDir]
 					if seriesItem == nil {
 						continue
@@ -1371,7 +1420,8 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 				personCache = batchPeople
 			} else {
 				slog.Warn("batch series/season pre-commit failed, falling back to per-item transactions", "library", lib.Name, "err", batchErr)
-				for sdir, ps := range preparedSeriesMap {
+				for _, sdir := range sortedSeriesDirs {
+					ps := preparedSeriesMap[sdir]
 					itemPeople := cloneStringMap(personCache)
 					var seriesItem *model.Item
 					err := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
@@ -1389,7 +1439,8 @@ func (s *Service) scanLibraryLocked(ctx context.Context, libraryID string, repor
 						personCache = itemPeople
 					}
 				}
-				for sk, pSeas := range preparedSeasonMap {
+				for _, sk := range sortedSeasonKeys {
+					pSeas := preparedSeasonMap[sk]
 					seriesItem := ensuredSeries[sk.seriesDir]
 					if seriesItem == nil {
 						continue
@@ -2112,6 +2163,13 @@ func (s *Service) ensureSeriesTx(tx *gorm.DB, lib *model.Library, ps *preparedSe
 	scanKey := fmt.Sprintf("series:%s:%s", lib.ID, filepath.Clean(ps.dir))
 	id := StableID("item", scanKey)
 	now := time.Now().UTC()
+	addedAt := ps.addedAt
+	if addedAt.IsZero() {
+		addedAt = earliestMtimeTime(0, ps.dir)
+	}
+	if addedAt.IsZero() {
+		addedAt = now
+	}
 
 	var existing model.Item
 	err := tx.Where("scan_key = ?", scanKey).First(&existing).Error
@@ -2136,12 +2194,14 @@ func (s *Service) ensureSeriesTx(tx *gorm.DB, lib *model.Library, ps *preparedSe
 		DirPath:         ps.dir,
 		ScanKey:         scanKey,
 		RandomKey:       StableID("rnd", scanKey)[:12],
-		AddedAt:         now,
+		AddedAt:         addedAt,
 		SoftDeletedAt:   nil,
 	}
 	if err == nil {
 		series.ID = existing.ID
-		series.AddedAt = existing.AddedAt
+		if existing.SoftDeletedAt == nil && !existing.AddedAt.IsZero() {
+			series.AddedAt = existing.AddedAt
+		}
 		series.CreatedAt = existing.CreatedAt
 		series.RandomKey = existing.RandomKey
 		s.applyLockedFieldsTx(tx, &series, &existing)
@@ -2174,6 +2234,16 @@ func (s *Service) ensureSeasonTx(tx *gorm.DB, lib *model.Library, series *model.
 	scanKey := fmt.Sprintf("season:%s:%s:%d", lib.ID, series.ID, pSeas.seasonNum)
 	id := StableID("item", scanKey)
 	now := time.Now().UTC()
+	addedAt := pSeas.addedAt
+	if addedAt.IsZero() {
+		addedAt = earliestMtimeTime(0, pSeas.seasonDir)
+	}
+	if addedAt.IsZero() && series != nil && !series.AddedAt.IsZero() {
+		addedAt = series.AddedAt
+	}
+	if addedAt.IsZero() {
+		addedAt = now
+	}
 
 	var existing model.Item
 	err := tx.Where("scan_key = ?", scanKey).First(&existing).Error
@@ -2192,12 +2262,14 @@ func (s *Service) ensureSeasonTx(tx *gorm.DB, lib *model.Library, series *model.
 		DirPath:       pSeas.seasonDir,
 		ScanKey:       scanKey,
 		RandomKey:     StableID("rnd", scanKey)[:12],
-		AddedAt:       now,
+		AddedAt:       addedAt,
 		SoftDeletedAt: nil,
 	}
 	if err == nil {
 		season.ID = existing.ID
-		season.AddedAt = existing.AddedAt
+		if existing.SoftDeletedAt == nil && !existing.AddedAt.IsZero() {
+			season.AddedAt = existing.AddedAt
+		}
 		season.CreatedAt = existing.CreatedAt
 		season.RandomKey = existing.RandomKey
 	} else {
@@ -2237,7 +2309,8 @@ func (s *Service) writeMovieTx(tx *gorm.DB, lib *model.Library, p *preparedInges
 
 	var existing model.Item
 	err := tx.Where("scan_key = ?", scanKey).First(&existing).Error
-	added := errors.Is(err, gorm.ErrRecordNotFound)
+	found := err == nil
+	added := !found || existing.SoftDeletedAt != nil
 
 	item := model.Item{
 		ID:              itemID,
@@ -2264,9 +2337,11 @@ func (s *Service) writeMovieTx(tx *gorm.DB, lib *model.Library, p *preparedInges
 		AddedAt:         time.Unix(p.cand.mtime, 0).UTC(),
 		SoftDeletedAt:   nil,
 	}
-	if !added {
+	if found {
 		item.ID = existing.ID
-		item.AddedAt = rescanAddedAt(tx, existing.ID, p.cand, existing.AddedAt)
+		if existing.SoftDeletedAt == nil {
+			item.AddedAt = rescanAddedAt(tx, existing.ID, p.cand, existing.AddedAt)
+		}
 		item.CreatedAt = existing.CreatedAt
 		item.RandomKey = existing.RandomKey
 		if item.CollectionName == "" {
@@ -2319,7 +2394,8 @@ func (s *Service) writeEpisodeTx(tx *gorm.DB, lib *model.Library, seriesItem, se
 
 	var existing model.Item
 	err := tx.Where("scan_key = ?", scanKey).First(&existing).Error
-	added := errors.Is(err, gorm.ErrRecordNotFound)
+	found := err == nil
+	added := !found || existing.SoftDeletedAt != nil
 
 	epItem := model.Item{
 		ID:              itemID,
@@ -2345,9 +2421,11 @@ func (s *Service) writeEpisodeTx(tx *gorm.DB, lib *model.Library, seriesItem, se
 		AddedAt:         time.Unix(p.cand.mtime, 0).UTC(),
 		SoftDeletedAt:   nil,
 	}
-	if !added {
+	if found {
 		epItem.ID = existing.ID
-		epItem.AddedAt = rescanAddedAt(tx, existing.ID, p.cand, existing.AddedAt)
+		if existing.SoftDeletedAt == nil {
+			epItem.AddedAt = rescanAddedAt(tx, existing.ID, p.cand, existing.AddedAt)
+		}
 		epItem.CreatedAt = existing.CreatedAt
 		epItem.RandomKey = existing.RandomKey
 	} else {

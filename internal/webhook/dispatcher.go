@@ -25,7 +25,7 @@ import (
 const (
 	protocolVersion  = "4.10.2.0"
 	defaultTimeout   = 10 * time.Second
-	defaultQueueSize = 256
+	defaultQueueSize = 1024
 	defaultWorkers   = 2
 )
 
@@ -289,9 +289,16 @@ func (d *Dispatcher) worker() {
 			slog.Warn("webhook delivery failed",
 				"rule", job.ruleName,
 				"event", job.event,
-				"url", redactURL(job.url),
+				"host", redactURLHost(job.url),
 				"status", statusCode,
 				"err", err,
+			)
+		} else {
+			slog.Info("webhook delivered",
+				"rule", job.ruleName,
+				"event", job.event,
+				"host", redactURLHost(job.url),
+				"status", statusCode,
 			)
 		}
 	}
@@ -452,6 +459,7 @@ func (d *Dispatcher) EmitBackupFailed(format, errMsg string) {
 // EmitLibraryAdded dispatches library.new notifications for newly added Movie/Episode item IDs.
 func (d *Dispatcher) EmitLibraryAdded(libraryID string, itemIDs []string) {
 	if d.shouldTakeOverLibraryNew() {
+		slog.Info("library.new suppressed by take_over_system_library_new policy", "library_id", libraryID, "items", len(itemIDs))
 		return
 	}
 	if !d.hasSubscribers(EventLibraryNew) || len(itemIDs) == 0 {
@@ -572,6 +580,13 @@ func (d *Dispatcher) dispatchLibraryBatch(rules []compiledRule, eventKey string,
 		}
 	}
 
+	genreLookupIDs := make([]string, 0, len(itemIDs)+len(parentIDSet))
+	genreLookupIDs = append(genreLookupIDs, itemIDs...)
+	for pid := range parentIDSet {
+		genreLookupIDs = append(genreLookupIDs, pid)
+	}
+	genreMap := d.loadGenresMap(genreLookupIDs)
+
 	// Sort deterministically: movies by name, episodes by series + season + episode.
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].SeriesID != items[j].SeriesID {
@@ -592,7 +607,7 @@ func (d *Dispatcher) dispatchLibraryBatch(rules []compiledRule, eventKey string,
 	}
 
 	buildSinglePayload := func(it model.Item) Payload {
-		info := d.buildItemInfo(&it, parentMap, pathMap, nil)
+		info := d.buildItemInfo(&it, parentMap, pathMap, genreMap, nil)
 		title := formatLibrarySingleTitle(info, actionWord)
 		return Payload{
 			Title:       title,
@@ -665,7 +680,7 @@ func (d *Dispatcher) dispatchLibraryBatch(rules []compiledRule, eventKey string,
 				}
 				continue
 			}
-			info := d.buildItemInfo(&seriesItem, parentMap, pathMap, nil)
+			info := d.buildItemInfo(&seriesItem, parentMap, pathMap, genreMap, nil)
 			// Populate SeriesId on Series payloads as well so MoviePilot can fetch Series backdrop via SeriesId.
 			if info.SeriesId == "" {
 				info.SeriesId = seriesItem.ID
@@ -1265,6 +1280,25 @@ func (d *Dispatcher) serverInfo() ServerInfo {
 	}
 }
 
+func (d *Dispatcher) loadGenresMap(ids []string) map[string][]string {
+	out := make(map[string][]string)
+	if d == nil || d.db == nil || len(ids) == 0 {
+		return out
+	}
+	var rows []model.ItemGenre
+	if err := d.db.Read().Where("item_id IN ?", ids).Order("item_id ASC, genre ASC").Find(&rows).Error; err != nil {
+		return out
+	}
+	for _, row := range rows {
+		g := strings.TrimSpace(row.Genre)
+		if g == "" {
+			continue
+		}
+		out[row.ItemID] = append(out[row.ItemID], g)
+	}
+	return out
+}
+
 func (d *Dispatcher) buildSingleItemInfo(item *model.Item, ud *UserDataInfo) *ItemInfo {
 	parentMap := make(map[string]model.Item)
 	pids := make([]string, 0, 2)
@@ -1286,26 +1320,41 @@ func (d *Dispatcher) buildSingleItemInfo(item *model.Item, ud *UserDataInfo) *It
 	if d.db.Read().Where("item_id = ?", item.ID).Order("height DESC, file_size DESC, id ASC").First(&src).Error == nil {
 		pathMap[item.ID] = mediaPathMeta{path: src.Path, container: src.Container}
 	}
-	return d.buildItemInfo(item, parentMap, pathMap, ud)
+	genreIDs := make([]string, 0, 1+len(pids))
+	genreIDs = append(genreIDs, item.ID)
+	genreIDs = append(genreIDs, pids...)
+	genreMap := d.loadGenresMap(genreIDs)
+	return d.buildItemInfo(item, parentMap, pathMap, genreMap, ud)
 }
 
-func (d *Dispatcher) buildItemInfo(item *model.Item, parentMap map[string]model.Item, pathMap map[string]mediaPathMeta, ud *UserDataInfo) *ItemInfo {
+func (d *Dispatcher) buildItemInfo(item *model.Item, parentMap map[string]model.Item, pathMap map[string]mediaPathMeta, genreMap map[string][]string, ud *UserDataInfo) *ItemInfo {
 	srv := d.serverInfo()
 	info := &ItemInfo{
-		Name:           item.Name,
-		OriginalTitle:  item.OriginalName,
-		ServerId:       srv.Id,
-		Id:             item.ID,
-		PremiereDate:   item.PremiereDate,
-		Overview:       item.Overview,
-		ProductionYear: item.Year,
-		IsFolder:       item.IsFolder,
-		Type:           item.Type,
-		RunTimeTicks:   item.RuntimeTicks,
-		UserData:       ud,
+		Name:            item.Name,
+		OriginalTitle:   item.OriginalName,
+		SortName:        item.SortName,
+		ServerId:        srv.Id,
+		Id:              item.ID,
+		ParentId:        item.ParentID,
+		PremiereDate:    item.PremiereDate,
+		Overview:        item.Overview,
+		ProductionYear:  item.Year,
+		CommunityRating: item.CommunityRating,
+		OfficialRating:  item.OfficialRating,
+		IsFolder:        item.IsFolder,
+		Type:            item.Type,
+		RunTimeTicks:    item.RuntimeTicks,
+		UserData:        ud,
 	}
 	if !item.AddedAt.IsZero() {
-		info.DateCreated = item.AddedAt.UTC().Format(time.RFC3339)
+		info.DateCreated = item.AddedAt.UTC().Format("2006-01-02T15:04:05.0000000Z")
+	}
+	if gs := genreMap[item.ID]; len(gs) > 0 {
+		info.Genres = gs
+	} else if item.SeriesID != "" {
+		if gs := genreMap[item.SeriesID]; len(gs) > 0 {
+			info.Genres = gs
+		}
 	}
 	if item.Type == "Movie" || item.Type == "Episode" {
 		info.MediaType = "Video"
@@ -1524,13 +1573,10 @@ func fallbackStr(s, def string) string {
 	return strings.TrimSpace(s)
 }
 
-func redactURL(raw string) string {
+func redactURLHost(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil {
-		return raw
+	if err != nil || strings.TrimSpace(u.Host) == "" {
+		return "redacted"
 	}
-	if u.RawQuery != "" {
-		u.RawQuery = "redacted"
-	}
-	return u.String()
+	return u.Host
 }

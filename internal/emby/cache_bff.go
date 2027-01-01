@@ -41,7 +41,9 @@ const (
 	// v15: GetItems supports ListItemIds filtering for BoxSet/Playlist membership and blocks
 	// unscoped Playlist,BoxSet queries.
 	// v16: SWR cache envelope namespace (0x01 magic) isolated from legacy plain JSON keys.
-	dtoCacheVersion = "v17"
+	// v17: Folder browsing preserves nested Folders across client query variants.
+	// v18: Latest TV series ranks by latest episode AddedAt (COALESCE(MAX(ep.added_at), series.added_at)).
+	dtoCacheVersion = "v18"
 )
 
 var (
@@ -659,6 +661,7 @@ func (h *Handler) buildLatestDTOsWithMaskE(r *http.Request, p *auth.Principal, v
 			hidePlayed = cfg.HidePlayedInLatest
 		}
 	}
+	wantSeries := containsCI(types, "Series")
 	buildQuery := func(libIDs []string, singleLib string) *gorm.DB {
 		q := h.db.Read().WithContext(r.Context()).Model(&model.Item{}).
 			Where("items.soft_deleted_at IS NULL")
@@ -678,7 +681,21 @@ func (h *Handler) buildLatestDTOsWithMaskE(r *http.Request, p *auth.Principal, v
 				q = q.Where("EXISTS (SELECT 1 FROM user_data ud WHERE ud.user_id = ? AND ud.item_id = items.id AND ud.played = ?)", p.User.ID, true)
 			}
 		}
+		if wantSeries {
+			q = q.Select("items.*")
+			if singleLib != "" {
+				q = q.Joins("LEFT JOIN (SELECT series_id, MAX(added_at) AS max_added_at FROM items WHERE library_id = ? AND type = 'Episode' AND soft_deleted_at IS NULL GROUP BY series_id) AS ep_latest ON ep_latest.series_id = items.id", singleLib)
+			} else if parentID != "" && parentID != "root" && !strings.HasPrefix(parentID, "vlib-") {
+				q = q.Joins("LEFT JOIN (SELECT series_id, MAX(added_at) AS max_added_at FROM items WHERE library_id = ? AND type = 'Episode' AND soft_deleted_at IS NULL GROUP BY series_id) AS ep_latest ON ep_latest.series_id = items.id", parentID)
+			} else {
+				q = q.Joins("LEFT JOIN (SELECT series_id, MAX(added_at) AS max_added_at FROM items WHERE library_id IN ? AND type = 'Episode' AND soft_deleted_at IS NULL GROUP BY series_id) AS ep_latest ON ep_latest.series_id = items.id", libIDs)
+			}
+		}
 		return q
+	}
+	orderClause := "items.added_at DESC, items.id ASC"
+	if wantSeries {
+		orderClause = "COALESCE(ep_latest.max_added_at, items.added_at) DESC, items.id ASC"
 	}
 	var rows []model.Item
 	if (parentID == "" || parentID == "root") && len(effectiveIDs) > 1 {
@@ -687,14 +704,55 @@ func (h *Handler) buildLatestDTOsWithMaskE(r *http.Request, p *auth.Principal, v
 		// idx_items_lib_added_pick index with LIMIT, then merge in memory.
 		for _, libID := range effectiveIDs {
 			var part []model.Item
-			if err := buildQuery(nil, libID).Order("items.added_at DESC, items.id ASC").Limit(limit).Find(&part).Error; err != nil {
+			if err := buildQuery(nil, libID).Order(orderClause).Limit(limit).Find(&part).Error; err != nil {
 				return nil, err
 			}
 			rows = append(rows, part...)
 		}
+		seriesMaxAdded := make(map[string]time.Time)
+		if wantSeries {
+			var seriesIDs []string
+			for _, row := range rows {
+				if row.Type == "Series" {
+					seriesIDs = append(seriesIDs, row.ID)
+				}
+			}
+			if len(seriesIDs) > 0 {
+				type epLatestRow struct {
+					SeriesID string
+					AddedAt  time.Time
+				}
+				var epRows []epLatestRow
+				if err := h.db.Read().WithContext(r.Context()).
+					Table("items").
+					Select("series_id, added_at").
+					Where("series_id IN ? AND type = 'Episode' AND soft_deleted_at IS NULL", seriesIDs).
+					Find(&epRows).Error; err != nil {
+					return nil, err
+				}
+				for _, er := range epRows {
+					if er.AddedAt.IsZero() {
+						continue
+					}
+					if cur, ok := seriesMaxAdded[er.SeriesID]; !ok || er.AddedAt.After(cur) {
+						seriesMaxAdded[er.SeriesID] = er.AddedAt
+					}
+				}
+			}
+		}
+		effectiveAddedAt := func(it model.Item) time.Time {
+			if it.Type == "Series" {
+				if t, ok := seriesMaxAdded[it.ID]; ok && !t.IsZero() {
+					return t
+				}
+			}
+			return it.AddedAt
+		}
 		sort.SliceStable(rows, func(i, j int) bool {
-			if !rows[i].AddedAt.Equal(rows[j].AddedAt) {
-				return rows[i].AddedAt.After(rows[j].AddedAt)
+			ti := effectiveAddedAt(rows[i])
+			tj := effectiveAddedAt(rows[j])
+			if !ti.Equal(tj) {
+				return ti.After(tj)
 			}
 			return rows[i].ID < rows[j].ID
 		})
@@ -702,7 +760,7 @@ func (h *Handler) buildLatestDTOsWithMaskE(r *http.Request, p *auth.Principal, v
 			rows = rows[:limit]
 		}
 	} else {
-		if err := buildQuery(effectiveIDs, "").Order("items.added_at DESC, items.id ASC").Limit(limit).Find(&rows).Error; err != nil {
+		if err := buildQuery(effectiveIDs, "").Order(orderClause).Limit(limit).Find(&rows).Error; err != nil {
 			return nil, err
 		}
 	}

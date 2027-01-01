@@ -329,18 +329,18 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 		}
 	}
 
-	isInitialScan := lib.LastScannedAt == nil
-
 	// Prepare and ingest changed/new items.
 	if len(toIngest) > 0 && ctx.Err() == nil {
 		prepared := make([]*preparedIngest, len(toIngest))
 		seriesDirs := make(map[string]bool)
+		seriesMinMtime := make(map[string]int64)
 		type seasonKey struct {
 			seriesDir string
 			seasonDir string
 			seasonNum int
 		}
 		seasonKeys := make(map[seasonKey]bool)
+		seasonMinMtime := make(map[seasonKey]int64)
 		var metaMu sync.Mutex
 
 		var prepDone atomic.Int64
@@ -368,9 +368,18 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 					p := s.prepareCandidate(ctx, &lib, cand, snap)
 					prepared[idx] = p
 					if p.isTV {
+						sk := seasonKey{seriesDir: p.seriesDir, seasonDir: p.seasonDir, seasonNum: p.seasonNum}
 						metaMu.Lock()
 						seriesDirs[p.seriesDir] = true
-						seasonKeys[seasonKey{seriesDir: p.seriesDir, seasonDir: p.seasonDir, seasonNum: p.seasonNum}] = true
+						seasonKeys[sk] = true
+						if cand.mtime > 0 {
+							if cur, ok := seriesMinMtime[p.seriesDir]; !ok || cand.mtime < cur {
+								seriesMinMtime[p.seriesDir] = cand.mtime
+							}
+							if cur, ok := seasonMinMtime[sk]; !ok || cand.mtime < cur {
+								seasonMinMtime[sk] = cand.mtime
+							}
+						}
 						metaMu.Unlock()
 					}
 					done := int(prepDone.Add(1))
@@ -386,27 +395,50 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 		metaOpts := lib.EffectiveMetadataOptions()
 		readNFO := metaOpts.HasMetadataFetcher(model.FetcherLocalNFO)
 		readImages := metaOpts.HasImageFetcher(model.FetcherLocalImages)
-		preparedSeriesMap := make(map[string]*preparedSeries, len(seriesDirs))
+		sortedSeriesDirs := make([]string, 0, len(seriesDirs))
 		for sdir := range seriesDirs {
+			sortedSeriesDirs = append(sortedSeriesDirs, sdir)
+		}
+		sort.Strings(sortedSeriesDirs)
+		preparedSeriesMap := make(map[string]*preparedSeries, len(sortedSeriesDirs))
+		for _, sdir := range sortedSeriesDirs {
 			snap := allSnapshots[sdir]
 			if snap == nil {
 				snap = snapshotSingleDir(sdir)
 				allSnapshots[sdir] = snap
 			}
-			preparedSeriesMap[sdir] = prepareSeriesData(sdir, snap, readNFO, readImages)
+			ps := prepareSeriesData(sdir, snap, readNFO, readImages)
+			ps.addedAt = earliestMtimeTime(seriesMinMtime[sdir], sdir)
+			preparedSeriesMap[sdir] = ps
 		}
-		preparedSeasonMap := make(map[seasonKey]*preparedSeason, len(seasonKeys))
+		sortedSeasonKeys := make([]seasonKey, 0, len(seasonKeys))
 		for sk := range seasonKeys {
+			sortedSeasonKeys = append(sortedSeasonKeys, sk)
+		}
+		sort.Slice(sortedSeasonKeys, func(i, j int) bool {
+			if sortedSeasonKeys[i].seriesDir != sortedSeasonKeys[j].seriesDir {
+				return sortedSeasonKeys[i].seriesDir < sortedSeasonKeys[j].seriesDir
+			}
+			if sortedSeasonKeys[i].seasonNum != sortedSeasonKeys[j].seasonNum {
+				return sortedSeasonKeys[i].seasonNum < sortedSeasonKeys[j].seasonNum
+			}
+			return sortedSeasonKeys[i].seasonDir < sortedSeasonKeys[j].seasonDir
+		})
+		preparedSeasonMap := make(map[seasonKey]*preparedSeason, len(sortedSeasonKeys))
+		for _, sk := range sortedSeasonKeys {
 			seasonSnap := allSnapshots[sk.seasonDir]
 			seriesSnap := allSnapshots[sk.seriesDir]
-			preparedSeasonMap[sk] = prepareSeasonData(sk.seriesDir, sk.seasonDir, sk.seasonNum, seasonSnap, seriesSnap, readNFO, readImages)
+			pSeas := prepareSeasonData(sk.seriesDir, sk.seasonDir, sk.seasonNum, seasonSnap, seriesSnap, readNFO, readImages)
+			pSeas.addedAt = earliestMtimeTime(seasonMinMtime[sk], sk.seasonDir)
+			preparedSeasonMap[sk] = pSeas
 		}
 
-		ensuredSeries := make(map[string]*model.Item, len(seriesDirs))
-		ensuredSeasons := make(map[seasonKey]*model.Item, len(seasonKeys))
+		ensuredSeries := make(map[string]*model.Item, len(sortedSeriesDirs))
+		ensuredSeasons := make(map[seasonKey]*model.Item, len(sortedSeasonKeys))
 		personCache := make(map[string]string, 64)
 
-		for sdir, ps := range preparedSeriesMap {
+		for _, sdir := range sortedSeriesDirs {
+			ps := preparedSeriesMap[sdir]
 			itemPeople := cloneStringMap(personCache)
 			var seriesItem *model.Item
 			err := s.db.Gorm.Transaction(func(tx *gorm.DB) error {
@@ -424,7 +456,8 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 				personCache = itemPeople
 			}
 		}
-		for sk, pSeas := range preparedSeasonMap {
+		for _, sk := range sortedSeasonKeys {
+			pSeas := preparedSeasonMap[sk]
 			seriesItem := ensuredSeries[sk.seriesDir]
 			if seriesItem == nil {
 				continue
@@ -588,11 +621,11 @@ func (s *Service) scanPathsLocked(ctx context.Context, libraryID string, rawPath
 	}
 
 	if scanErr == nil {
-		var addedToEmit []string
-		if !isInitialScan {
-			addedToEmit = addedItemIDs
-		}
-		s.emitLibraryChange(lib.ID, addedToEmit, removedSnaps)
+		// Targeted partial scans (realtime monitor or external /Library/Media/Updated)
+		// represent incremental media arrivals and must emit library.new even if a full
+		// initial scan has not yet stamped last_scanned_at (e.g. migrated libraries or
+		// realtime drops). Full-root scans delegate to scanLibraryLocked above.
+		s.emitLibraryChange(lib.ID, addedItemIDs, removedSnaps)
 	}
 
 	slog.Info("partial library scan finished",

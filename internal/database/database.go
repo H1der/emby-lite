@@ -178,6 +178,9 @@ func (d *DB) Migrate() error {
 	if err := d.migrateProgressSchema(); err != nil {
 		return fmt.Errorf("migrate progress schema: %w", err)
 	}
+	if err := d.migrateSeriesAddedAt(); err != nil {
+		return fmt.Errorf("migrate series added_at: %w", err)
+	}
 
 	// Composite indexes for hot Emby browsing, sorting, resume, and batch DTO preloading.
 	compositeIndexes := []string{
@@ -284,6 +287,126 @@ func (d *DB) migratePeopleColumns() error {
 		}
 	}
 	return nil
+}
+
+// migrateSeriesAddedAt performs a one-time startup repair for legacy databases
+// where Series and Season items received scan-time time.Now() as AddedAt instead
+// of their earliest episode timestamp. Any Series/Season whose AddedAt is zero or
+// strictly after its earliest active Episode's AddedAt is repaired to that earliest
+// episode timestamp while preserving earlier Emby-migrated DateCreated values.
+func (d *DB) migrateSeriesAddedAt() error {
+	return d.migrateSeriesAddedAtWithBatchSize(5000)
+}
+
+func (d *DB) migrateSeriesAddedAtWithBatchSize(batchSize int) error {
+	const flagKey = "migration.series_added_at_v1"
+	if d.GetSetting(flagKey, "") == "1" {
+		return nil
+	}
+	if !d.Gorm.Migrator().HasTable(&model.Item{}) {
+		return nil
+	}
+	if batchSize <= 0 {
+		batchSize = 5000
+	}
+
+	type containerRow struct {
+		ID      string
+		Type    string
+		AddedAt time.Time
+	}
+	var containers []containerRow
+	if err := d.Gorm.Table("items").
+		Select("id, type, added_at").
+		Where("soft_deleted_at IS NULL AND type IN ?", []string{"Series", "Season"}).
+		Find(&containers).Error; err != nil {
+		return err
+	}
+	if len(containers) == 0 {
+		return d.SetSetting(flagKey, "1", false)
+	}
+
+	type epRow struct {
+		ID       string `gorm:"column:id;primaryKey"`
+		SeriesID string `gorm:"column:series_id"`
+		SeasonID string `gorm:"column:season_id"`
+		AddedAt  time.Time
+	}
+	minSeries := make(map[string]time.Time)
+	minSeason := make(map[string]time.Time)
+	var batch []epRow
+	if err := d.Gorm.Table("items").
+		Select("id, series_id, season_id, added_at").
+		Where("soft_deleted_at IS NULL AND type = ?", "Episode").
+		FindInBatches(&batch, batchSize, func(_ *gorm.DB, _ int) error {
+			for _, ep := range batch {
+				if ep.AddedAt.IsZero() {
+					continue
+				}
+				t := ep.AddedAt.UTC()
+				if ep.SeriesID != "" {
+					if cur, ok := minSeries[ep.SeriesID]; !ok || t.Before(cur) {
+						minSeries[ep.SeriesID] = t
+					}
+				}
+				if ep.SeasonID != "" {
+					if cur, ok := minSeason[ep.SeasonID]; !ok || t.Before(cur) {
+						minSeason[ep.SeasonID] = t
+					}
+				}
+			}
+			return nil
+		}).Error; err != nil {
+		return err
+	}
+
+	type fixItem struct {
+		id      string
+		addedAt time.Time
+	}
+	var toFix []fixItem
+	for _, c := range containers {
+		var earliest time.Time
+		var ok bool
+		if c.Type == "Series" {
+			earliest, ok = minSeries[c.ID]
+		} else {
+			earliest, ok = minSeason[c.ID]
+		}
+		if !ok || earliest.IsZero() {
+			continue
+		}
+		if c.AddedAt.IsZero() || c.AddedAt.UTC().After(earliest) {
+			toFix = append(toFix, fixItem{id: c.ID, addedAt: earliest})
+		}
+	}
+
+	if len(toFix) > 0 {
+		const chunkSize = 500
+		for i := 0; i < len(toFix); i += chunkSize {
+			end := i + chunkSize
+			if end > len(toFix) {
+				end = len(toFix)
+			}
+			chunk := toFix[i:end]
+			if err := d.Gorm.Transaction(func(tx *gorm.DB) error {
+				for _, f := range chunk {
+					if err := tx.Model(&model.Item{}).
+						Where("id = ?", f.id).
+						UpdateColumn("added_at", f.addedAt).Error; err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		slog.Info("repaired legacy Series/Season AddedAt from earliest episode timestamps", "updated", len(toFix))
+		d.BumpLibraryRevision()
+	}
+
+	return d.SetSetting(flagKey, "1", false)
 }
 
 // migrateUserDataActivity repairs the activity column before the indexes are built.
