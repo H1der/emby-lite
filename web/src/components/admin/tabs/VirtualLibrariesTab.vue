@@ -117,6 +117,7 @@ const typeOptions = [
 ]
 const sortOptions = [
   { label: '最近添加', value: 'DateCreated' },
+  { label: '最近更新', value: 'DateLastContentAdded' },
   { label: '评分最高', value: 'CommunityRating' },
   { label: '按年份', value: 'ProductionYear' },
   { label: '按名称', value: 'SortName' },

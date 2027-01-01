@@ -297,8 +297,8 @@ func TestCacheFrozenContextPanicAndBadEnvelope(t *testing.T) {
 	if err != nil || !strings.Contains(string(raw), `"ok":true`) {
 		t.Fatalf("retry after error failed raw=%s err=%v", raw, err)
 	}
-	if dtoCacheVersion != "v17" {
-		t.Fatalf("dtoCacheVersion=%s want v17", dtoCacheVersion)
+	if dtoCacheVersion != "v18" {
+		t.Fatalf("dtoCacheVersion=%s want v18", dtoCacheVersion)
 	}
 	_ = h.cache.Set(ctx, "bad:env", []byte{0x01, 0, 0}, time.Minute)
 	raw, fromCache, err := h.getOrBuildRaw(ctx, "bad:env", hotCacheTTL, func(context.Context) (any, error) {

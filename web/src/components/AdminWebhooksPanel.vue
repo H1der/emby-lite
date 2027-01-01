@@ -45,6 +45,10 @@
         </div>
       </div>
 
+      <div v-if="notifPolicy.enable_notification_enhance && notifPolicy.take_over_system_library_new" class="admin-well mb-3 px-3 py-2 text-xs text-ink-secondary border border-[var(--border-strong)]">
+        当前已开启「接管系统新媒体通知 (library.new)」，全库普通入库不会推送 <code>library.new</code>，仅收藏剧集更新时会触发。若需所有新媒体入库都推送通知，请在上方关闭该开关并保存。
+      </div>
+
       <div v-if="loading && webhooks.length === 0" class="py-10 text-center text-sm text-ink-muted">
         加载中...
       </div>

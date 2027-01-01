@@ -1104,13 +1104,18 @@ func (s *Service) ImportWithProgress(ctx context.Context, req EmbyMigrationReque
 			}
 		}
 
-		// Update library item counts.
+		// Update library item counts and mark populated migrated libraries as scanned
+		// so subsequent incremental scans emit library.new notifications.
 		for _, ex := range existingLibs {
 			var cnt int64
 			s.db.Gorm.Model(&model.Item{}).
 				Where("library_id = ? AND soft_deleted_at IS NULL AND type IN ?", ex.ID, []string{"Movie", "Series", "BoxSet"}).
 				Count(&cnt)
-			_ = s.db.Gorm.Model(&model.Library{}).Where("id = ?", ex.ID).Update("item_count", cnt).Error
+			updates := map[string]any{"item_count": cnt}
+			if cnt > 0 && ex.LastScannedAt == nil {
+				updates["last_scanned_at"] = now
+			}
+			_ = s.db.Gorm.Model(&model.Library{}).Where("id = ?", ex.ID).Updates(updates).Error
 		}
 	}
 

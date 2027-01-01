@@ -323,9 +323,12 @@ let committed: CommittedQuery | null = null
 
 const sortOptions = [
   { label: '最近添加', value: 'DateCreated' },
+  { label: '最近更新', value: 'DateLastContentAdded' },
   { label: '按名称', value: 'SortName' },
+  { label: '发行日期', value: 'PremiereDate' },
   { label: '按年份', value: 'ProductionYear' },
   { label: '按评分', value: 'CommunityRating' },
+  { label: '最近观看', value: 'DatePlayed' },
   { label: '随机发现', value: 'Random' },
 ]
 

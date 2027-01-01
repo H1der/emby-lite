@@ -269,13 +269,18 @@ type UserInfo struct {
 type ItemInfo struct {
 	Name              string            `json:"Name"`
 	OriginalTitle     string            `json:"OriginalTitle,omitempty"`
+	SortName          string            `json:"SortName,omitempty"`
 	ServerId          string            `json:"ServerId"`
 	Id                string            `json:"Id"`
+	ParentId          string            `json:"ParentId,omitempty"`
 	DateCreated       string            `json:"DateCreated,omitempty"`
 	Container         string            `json:"Container,omitempty"`
 	PremiereDate      string            `json:"PremiereDate,omitempty"`
 	Overview          string            `json:"Overview,omitempty"`
 	ProductionYear    int               `json:"ProductionYear,omitempty"`
+	CommunityRating   float64           `json:"CommunityRating,omitempty"`
+	OfficialRating    string            `json:"OfficialRating,omitempty"`
+	Genres            []string          `json:"Genres,omitempty"`
 	IndexNumber       int               `json:"IndexNumber,omitempty"`
 	ParentIndexNumber int               `json:"ParentIndexNumber,omitempty"`
 	ProviderIds       map[string]string `json:"ProviderIds,omitempty"`
