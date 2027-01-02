@@ -419,16 +419,19 @@ func marshalConfig(cfg Config) (string, error) {
 }
 
 func unmarshalConfig(raw string) (Config, error) {
-	cfg := DefaultConfig()
-	if strings.TrimSpace(raw) == "" {
-		return cfg, nil
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return DefaultConfig(), errors.New("strm302 config must be a JSON object")
 	}
-	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+	cfg := DefaultConfig()
+	if err := json.Unmarshal([]byte(trimmed), &cfg); err != nil {
 		return DefaultConfig(), err
 	}
 	normalizeConfigDefaults(&cfg)
 	for i := range cfg.Rules {
-		_ = normalizeAndValidateRule(&cfg.Rules[i])
+		if err := normalizeAndValidateRule(&cfg.Rules[i]); err != nil {
+			return DefaultConfig(), err
+		}
 	}
 	return cfg, nil
 }

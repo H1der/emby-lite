@@ -102,7 +102,11 @@ func NewService(db *database.DB, cacheStore cache.Store, cfg *config.Config) *Se
 }
 
 func (s *Service) ImageSecret() string {
-	return s.db.GetSetting("image_secret", "default-secret")
+	return s.ImageSecretCtx(context.Background())
+}
+
+func (s *Service) ImageSecretCtx(ctx context.Context) string {
+	return s.db.GetSettingCtx(ctx, "image_secret", "default-secret")
 }
 
 // IsInitialized returns true when at least one user exists.

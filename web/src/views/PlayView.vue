@@ -226,6 +226,7 @@ import {
   apiFetch,
   clearItemIntro,
   deleteDanmakuBinding,
+  evictCachedData,
   getEnabledPlugins,
   getItemDanmaku,
   isPluginDisabledError,
@@ -463,6 +464,8 @@ function sourceShortLabel(src: any, idx: number): string {
 async function report(kind: 'start' | 'progress' | 'stop', explicitItemId?: string) {
   const targetId = explicitItemId || activeItemIdForReport || currentItemId.value
   if (!targetId) return
+  const uid = auth.user?.Id || ''
+  const idGen = auth.identityGen
   const st = playerRef.value?.getPlaybackState()
   const posTicks = st ? Math.floor(st.currentTime * 1e7) : 0
   const durTicks = st && st.duration > 0 ? Math.floor(st.duration * 1e7) : 0
@@ -472,19 +475,35 @@ async function report(kind: 'start' | 'progress' | 'stop', explicitItemId?: stri
       : kind === 'stop'
         ? '/emby/Sessions/Playing/Stopped'
         : '/emby/Sessions/Playing/Progress'
-  await apiFetch(path, {
-    method: 'POST',
-    body: JSON.stringify({
-      ItemId: targetId,
-      MediaSourceId: mediaSourceId.value,
-      PlaySessionId: playSessionId.value,
-      PositionTicks: posTicks,
-      RunTimeTicks: durTicks > 0 ? durTicks : undefined,
-      IsPaused: st ? st.paused : false,
-    }),
-  }).catch(() => {})
+  let reported = false
+  try {
+    await apiFetch(path, {
+      method: 'POST',
+      body: JSON.stringify({
+        ItemId: targetId,
+        MediaSourceId: mediaSourceId.value,
+        PlaySessionId: playSessionId.value,
+        PositionTicks: posTicks,
+        RunTimeTicks: durTicks > 0 ? durTicks : undefined,
+        IsPaused: st ? st.paused : false,
+      }),
+    })
+    reported = true
+  } catch {
+    // ignore playback report errors
+  }
+  if (!reported || auth.user?.Id !== uid || auth.identityGen !== idGen) return
   if (kind === 'stop') {
     invalidateApiCache('/api/web/home')
+    if (uid) invalidateApiCache(`/emby/Users/${uid}/Items`)
+  } else if (kind === 'progress' && posTicks > 0) {
+    // Evict stored first-page cache entries without aborting an active
+    // foreground LibraryView load if the user navigated back while this
+    // heartbeat was in flight.
+    if (uid) evictCachedData(`/emby/Users/${uid}/Items`)
+    if (durTicks > 0 && posTicks / durTicks >= 0.85) {
+      evictCachedData('/api/web/home')
+    }
   }
 }
 

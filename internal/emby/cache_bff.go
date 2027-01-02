@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"emby-lite/internal/auth"
+	"emby-lite/internal/cache"
 	"emby-lite/internal/model"
 	"emby-lite/internal/progress"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -43,7 +45,8 @@ const (
 	// v16: SWR cache envelope namespace (0x01 magic) isolated from legacy plain JSON keys.
 	// v17: Folder browsing preserves nested Folders across client query variants.
 	// v18: Latest TV series ranks by latest episode AddedAt (COALESCE(MAX(ep.added_at), series.added_at)).
-	dtoCacheVersion = "v18"
+	// v19: CRC32 SWR cache envelope, credential/STRM-scoped MediaSources/Path caching, and WebHome fast path.
+	dtoCacheVersion = "v19"
 )
 
 var (
@@ -55,10 +58,23 @@ var (
 // revisions no longer match the key captured before the build.
 type uncachedJSON gin.H
 
+type cacheFetchMeta struct {
+	fromCache   bool
+	stale       bool
+	cacheable   bool
+	softExpires time.Time
+}
+
 type jsonFlightCall struct {
-	done chan struct{}
-	raw  []byte
-	err  error
+	done        chan struct{}
+	raw         []byte
+	err         error
+	cacheable   bool
+	softExpires time.Time
+
+	waiters  int
+	buildCtx context.Context
+	cancel   context.CancelFunc
 }
 
 type userDataRevCtxKey struct{}
@@ -108,6 +124,195 @@ func (h *Handler) captureCacheSnapshot(ctx context.Context, p *auth.Principal, u
 	ctx = progress.WithRuleSnapshot(ctx, rule)
 	ctx = context.WithValue(ctx, cacheSnapshotCtxKey{}, snap)
 	return ctx, snap, nil
+}
+
+func (h *Handler) captureSTRMCacheScope(ctx context.Context, r *http.Request) (context.Context, string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if h == nil || h.playback == nil {
+		return ctx, "off"
+	}
+	return h.playback.CaptureSTRMSnapshot(ctx, r)
+}
+
+func (h *Handler) strmCacheKey(r *http.Request) string {
+	if h == nil || h.playback == nil {
+		return "off"
+	}
+	return h.playback.STRMCacheKey(r)
+}
+
+// credentialCacheScope returns a cryptographic credential- and STRM-client-scoped
+// cache key suffix for responses that embed caller credentials or client-dependent
+// STRM URLs (MediaSources embeds p.Token and STRM display paths; lightweight
+// Path DTOs can also emit STRM upstream URLs depending on client blacklists).
+func credentialCacheScope(caller, p *auth.Principal, mask dtoFieldMask, delegated bool, strmScope string) (suffix string, bypass bool) {
+	if !mask.MediaSources && !mask.Path {
+		return "", false
+	}
+	if !mask.MediaSources {
+		// Lightweight Path-only DTOs do not embed caller tokens, but their STRM
+		// Path depends on STRM interception rules and client blacklists.
+		sum := sha256.Sum256([]byte("path|strm:" + strmScope))
+		return ":strm:" + hex.EncodeToString(sum[:8]), false
+	}
+	if p == nil || (delegated && caller == nil) {
+		return "", true
+	}
+	var b strings.Builder
+	b.Grow(160)
+	if delegated {
+		b.WriteString("d:1|")
+	} else {
+		b.WriteString("d:0|")
+	}
+	b.WriteString("strm:")
+	b.WriteString(strmScope)
+	b.WriteByte('|')
+	writePrincipal := func(pr *auth.Principal) {
+		if pr == nil {
+			b.WriteString("nil|")
+			return
+		}
+		if pr.IsAPIKey {
+			b.WriteString("api:1|")
+		} else {
+			b.WriteString("api:0|")
+		}
+		b.WriteString(pr.APIKeyID)
+		b.WriteByte('|')
+		b.WriteString(pr.TokenID)
+		b.WriteByte('|')
+		b.WriteString(pr.Token)
+		b.WriteByte('|')
+		if pr.User != nil {
+			b.WriteString(pr.User.ID)
+		}
+		b.WriteByte('|')
+	}
+	writePrincipal(caller)
+	writePrincipal(p)
+	sum := sha256.Sum256([]byte(b.String()))
+	return ":cred:" + hex.EncodeToString(sum[:12]), false
+}
+
+// cacheStoreFor selects the backing cache store for a response. Responses that
+// embed caller credentials (MediaSources) never leave process memory when an
+// external Redis cache is configured.
+func (h *Handler) cacheStoreFor(hasCredential bool) cache.Store {
+	if h == nil || h.cache == nil {
+		return nil
+	}
+	if !hasCredential || h.cache.BackendName() == "memory" {
+		return h.cache
+	}
+	h.cacheFlightMu.Lock()
+	defer h.cacheFlightMu.Unlock()
+	if h.credCacheClosed {
+		return nil
+	}
+	if h.credCache == nil {
+		h.credCache = cache.NewMemoryStoreWithLimit(512, 16<<20)
+	}
+	return h.credCache
+}
+
+// Close stops any process-local helper caches owned by the Handler (such as the
+// Redis-mode credential cache eviction goroutine). Safe to call multiple times.
+func (h *Handler) Close() {
+	if h == nil {
+		return
+	}
+	h.cacheFlightMu.Lock()
+	h.credCacheClosed = true
+	cc := h.credCache
+	h.credCache = nil
+	h.cacheFlightMu.Unlock()
+	if cc != nil {
+		_ = cc.Close()
+	}
+}
+
+// ClearLocalCache purges process-local caches owned by the Handler (credential
+// MediaSources cache and library cover caches) when an admin clears cache.
+func (h *Handler) ClearLocalCache(ctx context.Context) {
+	if h == nil {
+		return
+	}
+	h.cacheFlightMu.Lock()
+	cc := h.credCache
+	h.cacheFlightMu.Unlock()
+	if cc != nil {
+		_ = cc.DeletePrefix(ctx, "")
+	}
+	h.libNoCoverMu.Lock()
+	h.libNoCover = make(map[string]time.Time, 64)
+	h.libNoCoverMu.Unlock()
+	h.libCoverMu.Lock()
+	h.libCover = make(map[string]libraryCoverCacheEntry, 64)
+	h.libCoverMu.Unlock()
+}
+
+// filterPresentTypesForLibrary narrows a multi-type filter (e.g. Movie,Series)
+// to the subset of types that actually exist in libID using O(log N) index
+// seeks on idx_items_browse_added. Always executes live on cache misses so
+// mid-scan inserts or direct DB writes are never hidden behind stale negatives.
+func (h *Handler) filterPresentTypesForLibrary(ctx context.Context, libID string, types []string) ([]string, error) {
+	if h == nil || h.db == nil || libID == "" || len(types) <= 1 {
+		return types, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	out := make([]string, 0, len(types))
+	for _, typ := range types {
+		var found int
+		err := h.db.Read().WithContext(ctx).
+			Raw(`SELECT 1 FROM items WHERE library_id = ? AND soft_deleted_at IS NULL AND type = ? LIMIT 1`, libID, typ).
+			Scan(&found).Error
+		if err != nil {
+			return nil, err
+		}
+		if found == 1 {
+			out = append(out, typ)
+		}
+	}
+	return out, nil
+}
+
+// extractNextCursorFast extracts the top-level "NextCursor" string from a
+// marshaled GetItems JSON payload without unmarshaling the entire Items array.
+func extractNextCursorFast(raw []byte) string {
+	// Keys in gin.H are marshaled in alphabetical order: HasMore, Items,
+	// NextCursor, StartIndex, TotalRecordCount — so "NextCursor" always sits in
+	// the trailing slice after the final closing bracket of "Items".
+	tailStart := 0
+	if idx := strings.LastIndexByte(string(raw), ']'); idx >= 0 {
+		tailStart = idx + 1
+	}
+	tail := string(raw[tailStart:])
+	const needle = `"NextCursor":"`
+	pos := strings.Index(tail, needle)
+	if pos < 0 {
+		return ""
+	}
+	rest := tail[pos+len(needle):]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		return ""
+	}
+	val := rest[:end]
+	if strings.ContainsRune(val, '\\') {
+		var meta struct {
+			NextCursor string `json:"NextCursor"`
+		}
+		if json.Unmarshal(raw, &meta) == nil {
+			return meta.NextCursor
+		}
+		return ""
+	}
+	return val
 }
 
 // mustBypassSharedDTOCache reports whether a response may carry caller
@@ -251,21 +456,31 @@ func visibleIDsHash(ids []string) string {
 }
 
 const cacheEnvelopeMagic byte = 0x01
+const cacheEnvelopeHeaderLen = 13
 
 func encodeCacheEnvelope(raw []byte, softExpires time.Time) []byte {
-	b := make([]byte, 9+len(raw))
+	b := make([]byte, cacheEnvelopeHeaderLen+len(raw))
 	b[0] = cacheEnvelopeMagic
 	binary.BigEndian.PutUint64(b[1:9], uint64(softExpires.UnixNano()))
-	copy(b[9:], raw)
+	binary.BigEndian.PutUint32(b[9:13], crc32.ChecksumIEEE(raw))
+	copy(b[cacheEnvelopeHeaderLen:], raw)
 	return b
 }
 
 func decodeCacheEnvelope(b []byte) (raw []byte, softExpires time.Time, valid bool) {
-	if len(b) >= 9 && b[0] == cacheEnvelopeMagic {
-		ns := int64(binary.BigEndian.Uint64(b[1:9]))
-		return b[9:], time.Unix(0, ns), true
+	if len(b) <= cacheEnvelopeHeaderLen || b[0] != cacheEnvelopeMagic {
+		return nil, time.Time{}, false
 	}
-	return nil, time.Time{}, false
+	payload := b[cacheEnvelopeHeaderLen:]
+	if payload[0] != '{' && payload[0] != '[' {
+		return nil, time.Time{}, false
+	}
+	expectedCRC := binary.BigEndian.Uint32(b[9:13])
+	if crc32.ChecksumIEEE(payload) != expectedCRC {
+		return nil, time.Time{}, false
+	}
+	ns := int64(binary.BigEndian.Uint64(b[1:9]))
+	return payload, time.Unix(0, ns), true
 }
 
 func cacheTTLs(ttl time.Duration) (soft, hard time.Duration) {
@@ -300,7 +515,11 @@ func addServerTiming(c *gin.Context, name string, d time.Duration) {
 }
 
 func (h *Handler) storeRawCache(ctx context.Context, key string, raw []byte, soft, hard time.Duration) {
-	if h.cache == nil || hard <= 0 {
+	h.storeRawCacheInStore(ctx, h.cache, key, raw, soft, hard)
+}
+
+func (h *Handler) storeRawCacheInStore(ctx context.Context, store cache.Store, key string, raw []byte, soft, hard time.Duration) {
+	if store == nil || hard <= 0 {
 		return
 	}
 	if ctx == nil {
@@ -310,12 +529,16 @@ func (h *Handler) storeRawCache(ctx context.Context, key string, raw []byte, sof
 		return
 	}
 	env := encodeCacheEnvelope(raw, time.Now().Add(soft))
-	_ = h.cache.Set(ctx, key, env, hard)
+	_ = store.Set(ctx, key, env, hard)
 }
 
 // scheduleCacheRefresh performs stale-while-revalidate in the background with
 // one in-flight refresh per key. Errors/panics are never allowed to overwrite cache.
 func (h *Handler) scheduleCacheRefresh(baseCtx context.Context, key string, soft, hard time.Duration, build func(context.Context) (any, error)) {
+	h.scheduleCacheRefreshInStore(baseCtx, h.cache, key, soft, hard, build)
+}
+
+func (h *Handler) scheduleCacheRefreshInStore(baseCtx context.Context, store cache.Store, key string, soft, hard time.Duration, build func(context.Context) (any, error)) {
 	h.cacheRefreshMu.Lock()
 	if h.cacheRefresh == nil {
 		h.cacheRefresh = make(map[string]bool)
@@ -341,137 +564,216 @@ func (h *Handler) scheduleCacheRefresh(baseCtx context.Context, key string, soft
 		}
 		ctx, cancel := context.WithTimeout(bgBase, 30*time.Second)
 		defer cancel()
-		if _, err := h.buildWithFlight(ctx, key, soft, hard, build); err != nil {
+		if _, _, err := h.buildWithFlightInStore(ctx, store, key, soft, hard, build); err != nil {
 			slog.Warn("cache background refresh failed", "err", err)
 		}
 	}()
 }
 
 // buildWithFlight runs one build per key (shared by cold requests and SWR
-// refresh), bounded by a per-build timeout, with panic recovery and waiter
-// context cancellation.
+// refresh), bounded by a per-build timeout, with panic recovery and ref-counted
+// waiter cancellation: canceling one caller only aborts the shared build when
+// every active waiter has disconnected.
 func (h *Handler) buildWithFlight(ctx context.Context, key string, soft, hard time.Duration, build func(context.Context) (any, error)) (resRaw []byte, resErr error) {
+	raw, _, err := h.buildWithFlightInStore(ctx, h.cache, key, soft, hard, build)
+	return raw, err
+}
+
+func (h *Handler) buildWithFlightInStore(ctx context.Context, store cache.Store, key string, soft, hard time.Duration, build func(context.Context) (any, error)) ([]byte, cacheFetchMeta, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, cacheFetchMeta{}, err
 	}
 	h.cacheFlightMu.Lock()
 	if h.cacheFlights == nil {
 		h.cacheFlights = make(map[string]*jsonFlightCall)
 	}
-	if existing, ok := h.cacheFlights[key]; ok {
+	call, isFollower := h.cacheFlights[key]
+	if isFollower {
+		call.waiters++
 		h.cacheFlightMu.Unlock()
-		select {
-		case <-existing.done:
-			if existing.err != nil {
-				return nil, existing.err
-			}
-			return existing.raw, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	} else {
+		// Budget starts at queue time and covers waiting for the semaphore,
+		// the build, SQL and cache publication. Decoupled from any single
+		// caller's cancellation; canceled only if all waiters leave or timeout.
+		buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		call = &jsonFlightCall{
+			done:     make(chan struct{}),
+			waiters:  1,
+			buildCtx: buildCtx,
+			cancel:   cancel,
 		}
-	}
-	call := &jsonFlightCall{done: make(chan struct{})}
-	h.cacheFlights[key] = call
-	h.cacheFlightMu.Unlock()
-
-	// Budget starts at queue time and covers waiting for the semaphore, the
-	// build, SQL and cache publication.
-	buildCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	// Always release the singleflight waiter and delete the map entry, even if
-	// Store.Set or another deferred step panics.
-	defer func() {
-		if r := recover(); r != nil {
-			slog.Error("cache build panic", "err", r, "stack", string(debug.Stack()))
-			resErr = fmt.Errorf("cache build panic")
-			call.err = resErr
-		}
-		if call.err == nil {
-			call.err = resErr
-		}
-		h.cacheFlightMu.Lock()
-		delete(h.cacheFlights, key)
+		h.cacheFlights[key] = call
 		h.cacheFlightMu.Unlock()
-		close(call.done)
-	}()
 
-	sem := h.buildSemaphore()
-	select {
-	case sem <- struct{}{}:
-		defer func() { <-sem }()
-	case <-buildCtx.Done():
-		call.err = buildCtx.Err()
-		return nil, call.err
-	}
-	if err := buildCtx.Err(); err != nil {
-		call.err = err
-		return nil, err
-	}
+		go func() {
+			defer cancel()
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("cache build panic", "err", r, "stack", string(debug.Stack()))
+					call.err = fmt.Errorf("cache build panic")
+				}
+				h.cacheFlightMu.Lock()
+				if h.cacheFlights[key] == call {
+					delete(h.cacheFlights, key)
+				}
+				h.cacheFlightMu.Unlock()
+				close(call.done)
+			}()
 
-	raw, err := func() (out []byte, err error) {
-		defer func() {
-			if r := recover(); r != nil {
-				slog.Error("cache build panic", "err", r, "stack", string(debug.Stack()))
-				err = fmt.Errorf("cache build panic")
+			sem := h.buildSemaphore()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-buildCtx.Done():
+				call.err = buildCtx.Err()
+				return
 			}
+			if err := buildCtx.Err(); err != nil {
+				call.err = err
+				return
+			}
+
+			localHard := hard
+			raw, err := func() (out []byte, err error) {
+				defer func() {
+					if r := recover(); r != nil {
+						slog.Error("cache build panic", "err", r, "stack", string(debug.Stack()))
+						err = fmt.Errorf("cache build panic")
+					}
+				}()
+				payload, err := build(buildCtx)
+				if err != nil {
+					return nil, err
+				}
+				if cerr := buildCtx.Err(); cerr != nil {
+					return nil, cerr
+				}
+				if _, skip := payload.(uncachedJSON); skip {
+					localHard = 0
+				}
+				b, err := json.Marshal(payload)
+				if err != nil {
+					return nil, err
+				}
+				return b, nil
+			}()
+			if err == nil {
+				if cerr := buildCtx.Err(); cerr != nil {
+					err = cerr
+				}
+			}
+			if err == nil && store != nil && localHard > 0 {
+				softExp := time.Now().Add(soft)
+				env := encodeCacheEnvelope(raw, softExp)
+				if buildCtx.Err() == nil {
+					if setErr := store.Set(buildCtx, key, env, localHard); setErr == nil {
+						call.cacheable = true
+						call.softExpires = softExp
+					}
+				}
+			}
+			call.raw = raw
+			call.err = err
 		}()
-		payload, err := build(buildCtx)
-		if err != nil {
-			return nil, err
-		}
-		if cerr := buildCtx.Err(); cerr != nil {
-			return nil, cerr
-		}
-		if _, skip := payload.(uncachedJSON); skip {
-			hard = 0
-		}
-		b, err := json.Marshal(payload)
-		if err != nil {
-			return nil, err
-		}
-		return b, nil
-	}()
-	if err == nil {
-		if cerr := buildCtx.Err(); cerr != nil {
-			err = cerr
-		}
 	}
-	if err == nil {
-		h.storeRawCache(buildCtx, key, raw, soft, hard)
+
+	finishDone := func() ([]byte, cacheFetchMeta, error) {
+		h.cacheFlightMu.Lock()
+		call.waiters--
+		h.cacheFlightMu.Unlock()
+		if call.err != nil {
+			return nil, cacheFetchMeta{}, call.err
+		}
+		return call.raw, cacheFetchMeta{
+			fromCache:   false,
+			stale:       false,
+			cacheable:   call.cacheable,
+			softExpires: call.softExpires,
+		}, nil
 	}
-	call.raw = raw
-	call.err = err
-	return raw, err
+
+	select {
+	case <-call.done:
+		return finishDone()
+	case <-call.buildCtx.Done():
+		// Worker defers cancel() immediately after close(call.done); always
+		// prioritize a completed result over buildCtx cancellation so normal
+		// completions never race into returning context.Canceled.
+		select {
+		case <-call.done:
+			return finishDone()
+		default:
+		}
+		// Shared build budget expired (even if a non-cooperative step inside the
+		// worker is still blocked): evict the wedged flight and fail fast.
+		h.cacheFlightMu.Lock()
+		call.waiters--
+		if h.cacheFlights[key] == call {
+			delete(h.cacheFlights, key)
+		}
+		h.cacheFlightMu.Unlock()
+		return nil, cacheFetchMeta{}, call.buildCtx.Err()
+	case <-ctx.Done():
+		var toCancel context.CancelFunc
+		h.cacheFlightMu.Lock()
+		call.waiters--
+		if call.waiters <= 0 {
+			if h.cacheFlights[key] == call {
+				delete(h.cacheFlights, key)
+			}
+			toCancel = call.cancel
+		}
+		h.cacheFlightMu.Unlock()
+		if toCancel != nil {
+			toCancel()
+		}
+		return nil, cacheFetchMeta{}, ctx.Err()
+	}
 }
 
 // getOrBuildRaw fetches a cached raw JSON payload with soft/hard TTL SWR and
 // singleflight cold builds. Cache failures/errors are never exposed as valid data.
 func (h *Handler) getOrBuildRaw(ctx context.Context, key string, ttl time.Duration, build func(context.Context) (any, error)) ([]byte, bool, error) {
+	raw, meta, err := h.getOrBuildRawWithMeta(ctx, h.cache, key, ttl, build)
+	return raw, meta.fromCache, err
+}
+
+func (h *Handler) getOrBuildRawInStore(ctx context.Context, store cache.Store, key string, ttl time.Duration, build func(context.Context) (any, error)) ([]byte, bool, error) {
+	raw, meta, err := h.getOrBuildRawWithMeta(ctx, store, key, ttl, build)
+	return raw, meta.fromCache, err
+}
+
+func (h *Handler) getOrBuildRawWithMeta(ctx context.Context, store cache.Store, key string, ttl time.Duration, build func(context.Context) (any, error)) ([]byte, cacheFetchMeta, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	soft, hard := cacheTTLs(ttl)
-	if h.cache != nil && hard > 0 {
-		if b, ok := h.cache.Get(ctx, key); ok {
+	if store != nil && hard > 0 {
+		if b, ok := store.Get(ctx, key); ok {
 			raw, softAt, valid := decodeCacheEnvelope(b)
-			if valid && len(raw) > 0 && json.Valid(raw) {
-				if !softAt.IsZero() && time.Now().After(softAt) {
-					h.scheduleCacheRefresh(ctx, key, soft, hard, build)
+			if valid {
+				stale := !softAt.IsZero() && time.Now().After(softAt)
+				if stale {
+					h.scheduleCacheRefreshInStore(ctx, store, key, soft, hard, build)
 				}
-				return raw, true, nil
+				return raw, cacheFetchMeta{
+					fromCache:   true,
+					stale:       stale,
+					cacheable:   !stale,
+					softExpires: softAt,
+				}, nil
 			}
 			// Corrupt/legacy envelope is a miss.
 		}
 	}
-	raw, err := h.buildWithFlight(ctx, key, soft, hard, build)
+	raw, meta, err := h.buildWithFlightInStore(ctx, store, key, soft, hard, build)
 	if err != nil {
-		return nil, false, err
+		return nil, cacheFetchMeta{}, err
 	}
-	return raw, false, nil
+	return raw, meta, nil
 }
 
 func (h *Handler) writeCachedJSON(c *gin.Context, key string, ttl time.Duration, build func(context.Context) (any, error)) {
@@ -540,11 +842,31 @@ func (h *Handler) writeDirectJSON(c *gin.Context, ctx context.Context, beforeWri
 // handleCachedJSON resolves key errors by bypassing the shared cache so a failed
 // revision read never silently collapses to a fixed revision.
 func (h *Handler) handleCachedJSON(c *gin.Context, ctx context.Context, key string, kerr error, ttl time.Duration, beforeWrite func(raw []byte), build func(context.Context) (any, error)) {
+	h.handleCachedJSONStore(c, ctx, h.cache, key, kerr, ttl, beforeWrite, build)
+}
+
+func (h *Handler) handleCachedJSONStore(c *gin.Context, ctx context.Context, store cache.Store, key string, kerr error, ttl time.Duration, beforeWrite func(raw []byte), build func(context.Context) (any, error)) {
 	if kerr != nil {
 		h.writeDirectJSON(c, ctx, beforeWrite, build)
 		return
 	}
-	h.writeCachedJSONWithHookCtx(c, ctx, key, ttl, beforeWrite, build)
+	if c == nil || c.Request == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = c.Request.Context()
+	}
+	raw, _, err := h.getOrBuildRawInStore(ctx, store, key, ttl, func(bctx context.Context) (any, error) {
+		return build(bctx)
+	})
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if beforeWrite != nil {
+		beforeWrite(raw)
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
 }
 
 // buildUserViewsItems lists the user's libraries. filterSidebar applies the
@@ -606,7 +928,7 @@ func (h *Handler) buildUserViewsItemsWithSnapshot(ctx context.Context, p *auth.P
 		if !includeHidden && myMediaExc[vlibs[i].ID] {
 			continue
 		}
-		items = append(items, h.virtualLibraryViewDTO(&vlibs[i], p))
+		items = append(items, h.virtualLibraryViewDTOCtx(ctx, &vlibs[i], p))
 	}
 
 	sortViewsByOrderedViews(items, snap.OrderedViews)
@@ -647,7 +969,15 @@ func (h *Handler) buildLatestDTOsWithMaskE(r *http.Request, p *auth.Principal, v
 			return []map[string]any{}, nil
 		}
 	}
-	types := normalizeItemTypes(includeTypes)
+	rawTypes := normalizeItemTypes(includeTypes)
+	types := make([]string, 0, len(rawTypes))
+	seenTypes := make(map[string]bool, len(rawTypes))
+	for _, t := range rawTypes {
+		if t != "" && !seenTypes[t] {
+			seenTypes[t] = true
+			types = append(types, t)
+		}
+	}
 	if len(types) == 0 {
 		types = []string{"Movie", "Series"}
 	}
@@ -662,7 +992,19 @@ func (h *Handler) buildLatestDTOsWithMaskE(r *http.Request, p *auth.Principal, v
 		}
 	}
 	wantSeries := containsCI(types, "Series")
-	buildQuery := func(libIDs []string, singleLib string) *gorm.DB {
+	queryNeedsSeries := func(singleType string) bool {
+		if singleType != "" {
+			return strings.EqualFold(singleType, "Series")
+		}
+		return wantSeries
+	}
+	queryOrderFor := func(singleType string) string {
+		if queryNeedsSeries(singleType) {
+			return "COALESCE(ep_latest.max_added_at, items.added_at) DESC, items.id ASC"
+		}
+		return "items.added_at DESC, items.id ASC"
+	}
+	buildQuery := func(libIDs []string, singleLib, singleType string) *gorm.DB {
 		q := h.db.Read().WithContext(r.Context()).Model(&model.Item{}).
 			Where("items.soft_deleted_at IS NULL")
 		if singleLib != "" {
@@ -670,7 +1012,13 @@ func (h *Handler) buildLatestDTOsWithMaskE(r *http.Request, p *auth.Principal, v
 		} else {
 			q = q.Where("items.library_id IN ?", libIDs)
 		}
-		q = q.Where("items.type IN ?", types)
+		if singleType != "" {
+			q = q.Where("items.type = ?", singleType)
+		} else if len(types) == 1 {
+			q = q.Where("items.type = ?", types[0])
+		} else {
+			q = q.Where("items.type IN ?", types)
+		}
 		if parentID != "" && parentID != "root" && !strings.HasPrefix(parentID, "vlib-") {
 			q = q.Where("items.library_id = ?", parentID)
 		}
@@ -681,7 +1029,7 @@ func (h *Handler) buildLatestDTOsWithMaskE(r *http.Request, p *auth.Principal, v
 				q = q.Where("EXISTS (SELECT 1 FROM user_data ud WHERE ud.user_id = ? AND ud.item_id = items.id AND ud.played = ?)", p.User.ID, true)
 			}
 		}
-		if wantSeries {
+		if queryNeedsSeries(singleType) {
 			q = q.Select("items.*")
 			if singleLib != "" {
 				q = q.Joins("LEFT JOIN (SELECT series_id, MAX(added_at) AS max_added_at FROM items WHERE library_id = ? AND type = 'Episode' AND soft_deleted_at IS NULL GROUP BY series_id) AS ep_latest ON ep_latest.series_id = items.id", singleLib)
@@ -693,21 +1041,34 @@ func (h *Handler) buildLatestDTOsWithMaskE(r *http.Request, p *auth.Principal, v
 		}
 		return q
 	}
-	orderClause := "items.added_at DESC, items.id ASC"
-	if wantSeries {
-		orderClause = "COALESCE(ep_latest.max_added_at, items.added_at) DESC, items.id ASC"
+	// Resolve exact target libraries for per-(library, type) equality queries so
+	// SQLite/PostgreSQL uses idx_items_browse_added for non-Series types instead of
+	// scanning thousands of newer episodes through idx_items_lib_added_pick.
+	var targetLibs []string
+	if parentID != "" && parentID != "root" && !strings.HasPrefix(parentID, "vlib-") {
+		for _, id := range effectiveIDs {
+			if id == parentID {
+				targetLibs = []string{parentID}
+				break
+			}
+		}
+		if len(targetLibs) == 0 {
+			return []map[string]any{}, nil
+		}
+	} else {
+		targetLibs = effectiveIDs
 	}
 	var rows []model.Item
-	if (parentID == "" || parentID == "root") && len(effectiveIDs) > 1 {
-		// A multi-library IN (?) lets SQLite pick idx_items_lib_active and fall
-		// back to a TEMP B-TREE sort. Query each library through the ordered
-		// idx_items_lib_added_pick index with LIMIT, then merge in memory.
-		for _, libID := range effectiveIDs {
-			var part []model.Item
-			if err := buildQuery(nil, libID).Order(orderClause).Limit(limit).Find(&part).Error; err != nil {
-				return nil, err
+	usePerLibType := len(types) <= 4 && len(targetLibs)*len(types) <= 32 && (len(targetLibs) > 1 || len(types) > 1)
+	if usePerLibType {
+		for _, libID := range targetLibs {
+			for _, typ := range types {
+				var part []model.Item
+				if err := buildQuery(nil, libID, typ).Order(queryOrderFor(typ)).Limit(limit).Find(&part).Error; err != nil {
+					return nil, err
+				}
+				rows = append(rows, part...)
 			}
-			rows = append(rows, part...)
 		}
 		seriesMaxAdded := make(map[string]time.Time)
 		if wantSeries {
@@ -760,7 +1121,15 @@ func (h *Handler) buildLatestDTOsWithMaskE(r *http.Request, p *auth.Principal, v
 			rows = rows[:limit]
 		}
 	} else {
-		if err := buildQuery(effectiveIDs, "").Order(orderClause).Limit(limit).Find(&rows).Error; err != nil {
+		singleLib := ""
+		if len(targetLibs) == 1 {
+			singleLib = targetLibs[0]
+		}
+		singleType := ""
+		if len(types) == 1 {
+			singleType = types[0]
+		}
+		if err := buildQuery(targetLibs, singleLib, singleType).Order(queryOrderFor(singleType)).Limit(limit).Find(&rows).Error; err != nil {
 			return nil, err
 		}
 	}

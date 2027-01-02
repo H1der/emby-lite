@@ -47,6 +47,7 @@ interface FlightCall {
   background: boolean
   settled: boolean
   aborted: boolean
+  skipCacheWrite?: boolean
   startedAt: number
   timer?: ReturnType<typeof setTimeout>
   timedOut?: boolean
@@ -633,6 +634,39 @@ export function evictApiCache(prefix?: string) {
   evictCacheEntries(prefix || '')
 }
 
+/**
+ * Evict stored SWR cache entries for a path prefix WITHOUT aborting active
+ * foreground in-flight requests or notifying invalidation listeners. Background
+ * refreshes are aborted, and active foreground flights are flagged to skip
+ * writing their potentially-stale payload into swrCache so UI navigation never
+ * gets blanked out by a late background write (e.g. a playback heartbeat).
+ */
+export function evictCachedData(prefix?: string) {
+  const norm = prefix || ''
+  if (norm) {
+    for (const [key, entry] of Array.from(swrCache.entries())) {
+      if (entry.path.startsWith(norm)) swrCache.delete(key)
+    }
+    for (const call of Array.from(inflight.values())) {
+      if (!call.path.startsWith(norm)) continue
+      if (call.background) {
+        abortFlight(call, 'evicted-cache')
+      } else {
+        call.skipCacheWrite = true
+      }
+    }
+  } else {
+    swrCache.clear()
+    for (const call of Array.from(inflight.values())) {
+      if (call.background) {
+        abortFlight(call, 'evicted-cache')
+      } else {
+        call.skipCacheWrite = true
+      }
+    }
+  }
+}
+
 
 // Evict a single cache entry (and its matching in-flight call) by EXACT
 // path, never by prefix. A prefix eviction would also sweep up a sibling
@@ -692,7 +726,9 @@ function startFlight(path: string, identity: ApiIdentity, options: { background:
       ) {
         throw createAbortError('响应已过期')
       }
-      setCachedData(path, fresh)
+      if (!call.skipCacheWrite) {
+        setCachedData(path, fresh)
+      }
       return fresh
     } catch (err) {
       if (call.timedOut && isAbortError(err)) {

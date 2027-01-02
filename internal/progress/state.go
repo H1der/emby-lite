@@ -1341,25 +1341,37 @@ func (s *Service) EnsureUserState(ctx context.Context, userID string) error {
 		return err
 	}
 	rule := ruleFromContext(ctx, s.db)
+	type cleanCheckRow struct {
+		RuleVersion     string
+		Dirty           bool
+		FullDirty       bool
+		ProgressEpoch   int64
+		CurEpochRaw     string
+		HasTrackedDirty bool
+		HasRuleDirty    bool
+	}
 	for attempt := 0; attempt < 12; attempt++ {
-		var meta model.UserResumeState
-		metaErr := s.db.Read().WithContext(ctx).Where("user_id = ?", userID).First(&meta).Error
-		if metaErr != nil && !errors.Is(metaErr, gorm.ErrRecordNotFound) {
-			return metaErr
+		var rows []cleanCheckRow
+		if err := s.db.Read().WithContext(ctx).Raw(`SELECT
+			urs.rule_version,
+			urs.dirty,
+			urs.full_dirty,
+			urs.progress_epoch,
+			COALESCE((SELECT value FROM settings WHERE key = 'progress_epoch'), '0') AS cur_epoch_raw,
+			EXISTS(SELECT 1 FROM user_progress_dirty WHERE user_id = ?) AS has_tracked_dirty,
+			EXISTS(SELECT 1 FROM user_series_progress WHERE user_id = ? AND (rule_version < ? OR rule_version > ?)) AS has_rule_dirty
+		FROM user_resume_state urs
+		WHERE urs.user_id = ?
+		LIMIT 1`, userID, userID, rule.Version, rule.Version, userID).Scan(&rows).Error; err != nil {
+			return err
 		}
-		hasMeta := metaErr == nil
-		var dirtyKeys []string
-		if hasMeta && meta.RuleVersion == rule.Version {
-			dk, derr := s.loadDirtyKeys(ctx, userID, rule.Version)
-			if derr != nil {
-				return derr
+		if len(rows) == 1 {
+			meta := rows[0]
+			var curEpoch int64
+			if trimmed := strings.TrimSpace(meta.CurEpochRaw); trimmed != "" {
+				_, _ = fmt.Sscanf(trimmed, "%d", &curEpoch)
 			}
-			dirtyKeys = dk
-			curEpoch, epochErr := s.currentProgressEpoch(ctx)
-			if epochErr != nil {
-				return epochErr
-			}
-			if !meta.Dirty && !meta.FullDirty && len(dirtyKeys) == 0 && meta.ProgressEpoch == curEpoch {
+			if meta.RuleVersion == rule.Version && !meta.Dirty && !meta.FullDirty && !meta.HasTrackedDirty && !meta.HasRuleDirty && meta.ProgressEpoch == curEpoch {
 				return nil
 			}
 		}

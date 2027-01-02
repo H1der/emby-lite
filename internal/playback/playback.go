@@ -312,6 +312,29 @@ func (s *Service) BuildMediaSourcesBatchE(ctx context.Context, r *http.Request, 
 	return result, nil
 }
 
+// CaptureSTRMSnapshot pins an immutable STRM 302 interception snapshot into ctx
+// and returns the corresponding client cache key. Using the same pinned context
+// for cache-key generation and DTO building guarantees mid-flight STRM config
+// changes cannot leak upstream URLs across shared singleflight waiters.
+func (s *Service) CaptureSTRMSnapshot(ctx context.Context, r *http.Request) (context.Context, string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s == nil || s.strm302 == nil {
+		return ctx, "off"
+	}
+	snap := s.strm302.Snapshot(ctx)
+	ctx = strm302.WithInterceptSnapshot(ctx, snap)
+	return ctx, snap.ClientCacheKey(r)
+}
+
+func (s *Service) STRMCacheKey(r *http.Request) string {
+	if s == nil || s.strm302 == nil {
+		return "off"
+	}
+	return s.strm302.ClientCacheKey(r)
+}
+
 func (s *Service) resolveMediaSourceDisplayPath(r *http.Request, src *model.MediaSource) (pathVal, protocol string, isRemote bool) {
 	if src == nil {
 		return "", "File", false
@@ -885,10 +908,23 @@ func (s *Service) Stream(w http.ResponseWriter, r *http.Request, p *auth.Princip
 	// STRM / remote redirect branch.
 	if src.SourceType == "strm" {
 		target := strings.TrimSpace(src.StrmURL)
+		// Acquire one immutable STRM snapshot for the entire playback stream
+		// request so disk re-read policy and 302 resolution never mix
+		// generations, and fail closed immediately if snapshot acquisition fails.
+		strmCtx := r.Context()
+		var strmSnap *strm302.InterceptSnapshot
+		if s.strm302 != nil {
+			strmSnap = s.strm302.Snapshot(strmCtx)
+			if strmSnap != nil && strmSnap.FailClosed() {
+				writeErr(w, http.StatusBadGateway, "failed to resolve strm source: strm302 configuration unavailable")
+				return
+			}
+			strmCtx = strm302.WithInterceptSnapshot(strmCtx, strmSnap)
+		}
 		// The STRM 302 plugin owns this branch: when its master switch is off the
 		// whole pipeline (disk re-read, redirect, proxy) is skipped and the raw
 		// STRM target falls through to the generic resolvers below.
-		if s.strm302 != nil && s.strm302.Enabled() && s.strm302.ReadDiskOnPlay() && src.Path != "" && s.isAllowedPath(src.Path) {
+		if strmSnap != nil && strmSnap.ReadDiskOnPlay() && src.Path != "" && s.isAllowedPath(src.Path) {
 			if fresh := readSTRMTargetFromDisk(src.Path); fresh != "" && fresh != target {
 				target = fresh
 				src.StrmURL = fresh
@@ -902,8 +938,8 @@ func (s *Service) Stream(w http.ResponseWriter, r *http.Request, p *auth.Princip
 				return
 			}
 		}
-		if s.strm302 != nil && s.strm302.Enabled() && target != "" {
-			res, err := s.strm302.Resolve(r.Context(), r, target)
+		if s.strm302 != nil && strmSnap != nil && strmSnap.Enabled() && target != "" {
+			res, err := s.strm302.Resolve(strmCtx, r, target)
 			if err != nil {
 				writeErr(w, http.StatusBadGateway, "failed to resolve strm source: "+err.Error())
 				return

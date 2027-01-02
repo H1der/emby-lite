@@ -65,12 +65,14 @@ type Handler struct {
 	logging   *logging.Manager
 	netproxy  *netproxy.Manager
 
-	cacheFlightMu  sync.Mutex
-	cacheFlights   map[string]*jsonFlightCall
-	cacheRefreshMu sync.Mutex
-	cacheRefresh   map[string]bool
-	cacheBuildSem  chan struct{}
-	progress       *progress.Service
+	cacheFlightMu   sync.Mutex
+	cacheFlights    map[string]*jsonFlightCall
+	cacheRefreshMu  sync.Mutex
+	cacheRefresh    map[string]bool
+	cacheBuildSem   chan struct{}
+	credCache       *cache.MemoryStore
+	credCacheClosed bool
+	progress        *progress.Service
 
 	personNoImgMu  sync.RWMutex
 	personNoImgMem map[string]time.Time
@@ -176,7 +178,11 @@ func webhookSessionFromPrincipal(c *gin.Context, p *auth.Principal) webhook.Sess
 }
 
 func (h *Handler) embyMetadataDir() string {
-	return strings.TrimSpace(h.db.GetSetting("emby_metadata_dir", h.cfg.Storage.EmbyMetadataDir))
+	return h.embyMetadataDirCtx(context.Background())
+}
+
+func (h *Handler) embyMetadataDirCtx(ctx context.Context) string {
+	return strings.TrimSpace(h.db.GetSettingCtx(ctx, "emby_metadata_dir", h.cfg.Storage.EmbyMetadataDir))
 }
 
 func (h *Handler) embyMetadataWriteback() bool {
@@ -1067,6 +1073,7 @@ func (h *Handler) GetItems(c *gin.Context) {
 		idsParam == "" && len(listItemIDs) == 0 &&
 		!wantNotFolder && !containsCI(excludeTypes, "Folder")
 
+	var deferredLibTypes []string
 	if len(includeTypes) > 0 && !ignoreTypeFilters {
 		expandedTypes := expandEmbyItemTypes(includeTypes)
 		if preserveFoldersInBrowse && !containsCI(expandedTypes, "Folder") {
@@ -1074,6 +1081,12 @@ func (h *Handler) GetItems(c *gin.Context) {
 		}
 		if len(expandedTypes) == 1 {
 			q = q.Where("items.type = ?", expandedTypes[0])
+		} else if parentIsLibrary && !strings.EqualFold(queryCI(c, "CollapseBoxSetItems"), "true") && len(expandedTypes) <= 6 {
+			// Deferred into buildItemsResp (cache misses only): narrows multi-type
+			// library queries like Movie,Series to the type(s) present in parentID
+			// via O(log N) EXISTS seeks so SQLite uses idx_items_browse_* instead
+			// of scanning episodes through idx_items_lib_added_pick.
+			deferredLibTypes = expandedTypes
 		} else {
 			q = q.Where("items.type IN ?", expandedTypes)
 		}
@@ -1278,14 +1291,40 @@ func (h *Handler) GetItems(c *gin.Context) {
 	enableTotalCount := !strings.EqualFold(queryCI(c, "EnableTotalRecordCount"), "false")
 
 	// Cache standard deterministic browse pages (non-Random, non-Search, non-Cursor) in CacheStore
-	// keyed by library_revision + user_rev so repeated library browsing is sub-millisecond.
+	// keyed by library_revision + user_rev (+ credential hash when MediaSources are included)
+	// so repeated library browsing is sub-millisecond across Web and Emby clients.
 	delegated := caller == nil || p == nil || caller.User == nil || p.User == nil || caller.User.ID != p.User.ID
-	canCacheList := !isRandomSort && searchTerm == "" && !hasCursor && !wantResumable && !mustBypassSharedDTOCache(p, mask, delegated)
+	strmScope := ""
+	if mask.MediaSources || mask.Path {
+		ctx, strmScope = h.captureSTRMCacheScope(ctx, c.Request)
+	}
+	credSuffix, credBypass := credentialCacheScope(caller, p, mask, delegated, strmScope)
+	canCacheList := !isRandomSort && searchTerm == "" && !hasCursor && !wantResumable && !credBypass
 	reqSnap := freezeRequest(c.Request)
 	pSnap := freezePrincipal(p)
 	buildItemsResp := func(ctx context.Context) (any, error) {
 		req := reqSnap.WithContext(ctx)
 		baseQ := q.Session(&gorm.Session{}).WithContext(ctx)
+		if len(deferredLibTypes) > 0 {
+			narrowed, nerr := h.filterPresentTypesForLibrary(ctx, parentID, deferredLibTypes)
+			if nerr != nil {
+				return nil, nerr
+			}
+			if len(narrowed) == 0 {
+				return gin.H{
+					"Items":            []any{},
+					"TotalRecordCount": int64(0),
+					"StartIndex":       startIndex,
+					"NextCursor":       "",
+					"HasMore":          false,
+				}, nil
+			}
+			if len(narrowed) == 1 {
+				baseQ = baseQ.Where("items.type = ?", narrowed[0])
+			} else {
+				baseQ = baseQ.Where("items.type IN ?", narrowed)
+			}
+		}
 		var total int64
 		if enableTotalCount {
 			if err := baseQ.Session(&gorm.Session{}).Count(&total).Error; err != nil {
@@ -1347,7 +1386,7 @@ func (h *Handler) GetItems(c *gin.Context) {
 		hasMore := int64(startIndex+len(out)) < total
 		nextCursor := ""
 		if hasMore {
-			nextCursor = signCursor(h.auth.ImageSecret(), cursorPayload{
+			nextCursor = signCursor(h.auth.ImageSecretCtx(ctx), cursorPayload{
 				Offset:    startIndex + len(out),
 				Limit:     limit,
 				ScopeHash: scopeHash,
@@ -1391,17 +1430,14 @@ func (h *Handler) GetItems(c *gin.Context) {
 		}
 		cacheKey := ""
 		if snapKeyErr == nil {
-			cacheKey = dtoCacheVersion + ":items2:" + snap.LibraryRev + ":" + snap.UserRev + ":" + cacheUID + ":" + visibleIDsHash(visibleIDs) + ":" + snap.PolicyFP + ":" + snap.RuleVer + ":" + hex.EncodeToString(sum[:12])
+			cacheKey = dtoCacheVersion + ":items2:" + snap.LibraryRev + ":" + snap.UserRev + ":" + cacheUID + ":" + visibleIDsHash(visibleIDs) + ":" + snap.PolicyFP + ":" + snap.RuleVer + ":" + hex.EncodeToString(sum[:12]) + credSuffix
 		}
 		hook := func(raw []byte) {
-			var meta struct {
-				NextCursor string `json:"NextCursor"`
-			}
-			if json.Unmarshal(raw, &meta) == nil && meta.NextCursor != "" {
-				c.Header("X-Next-Cursor", meta.NextCursor)
+			if nc := extractNextCursorFast(raw); nc != "" {
+				c.Header("X-Next-Cursor", nc)
 			}
 		}
-		h.handleCachedJSON(c, ctx, cacheKey, snapKeyErr, hotCacheTTL, hook, buildItemsResp)
+		h.handleCachedJSONStore(c, ctx, h.cacheStoreFor(mask.MediaSources || mask.Path), cacheKey, snapKeyErr, hotCacheTTL, hook, buildItemsResp)
 		return
 	}
 
@@ -1598,11 +1634,19 @@ func (h *Handler) GetLatest(c *gin.Context) {
 		return h.buildLatestPayload(reqSnap.WithContext(ctx), pSnap, visibleIDs, parentID, limit, includeTypesRaw, isPlayed, mask)
 	}
 	delegated := caller == nil || p == nil || caller.User == nil || p.User == nil || caller.User.ID != p.User.ID
-	if mustBypassSharedDTOCache(p, mask, delegated) {
+	strmScope := ""
+	if mask.MediaSources || mask.Path {
+		ctx, strmScope = h.captureSTRMCacheScope(ctx, c.Request)
+	}
+	credSuffix, credBypass := credentialCacheScope(caller, p, mask, delegated, strmScope)
+	if credBypass {
 		h.writeDirectJSON(c, ctx, hook, build)
 		return
 	}
-	h.handleCachedJSON(c, ctx, cacheKey, kerr, hotCacheTTL, hook, build)
+	if cacheKey != "" {
+		cacheKey += credSuffix
+	}
+	h.handleCachedJSONStore(c, ctx, h.cacheStoreFor(mask.MediaSources || mask.Path), cacheKey, kerr, hotCacheTTL, hook, build)
 }
 
 func (h *Handler) GetResume(c *gin.Context) {
@@ -1681,11 +1725,19 @@ func (h *Handler) GetResume(c *gin.Context) {
 		return h.buildResumePayload(reqSnap.WithContext(ctx), pSnap, visibleIDs, opts, filmlyMode)
 	}
 	delegated := caller == nil || p == nil || caller.User == nil || p.User == nil || caller.User.ID != p.User.ID
-	if mustBypassSharedDTOCache(p, mask, delegated) {
+	strmScope := ""
+	if mask.MediaSources || mask.Path {
+		ctx, strmScope = h.captureSTRMCacheScope(ctx, c.Request)
+	}
+	credSuffix, credBypass := credentialCacheScope(caller, p, mask, delegated, strmScope)
+	if credBypass {
 		h.writeDirectJSON(c, ctx, hook, build)
 		return
 	}
-	h.handleCachedJSON(c, ctx, cacheKey, kerr, hotCacheTTL, hook, build)
+	if cacheKey != "" {
+		cacheKey += credSuffix
+	}
+	h.handleCachedJSONStore(c, ctx, h.cacheStoreFor(mask.MediaSources || mask.Path), cacheKey, kerr, hotCacheTTL, hook, build)
 }
 
 func (h *Handler) GetSeasons(c *gin.Context) {
@@ -1894,11 +1946,19 @@ func (h *Handler) GetNextUp(c *gin.Context) {
 		return h.buildNextUpPayload(reqSnap.WithContext(ctx), pSnap, visibleIDs, parentID, seriesID, startIndex, limit, mask)
 	}
 	delegated := caller == nil || p == nil || caller.User == nil || p.User == nil || caller.User.ID != p.User.ID
-	if mustBypassSharedDTOCache(p, mask, delegated) {
+	strmScope := ""
+	if mask.MediaSources || mask.Path {
+		ctx, strmScope = h.captureSTRMCacheScope(ctx, c.Request)
+	}
+	credSuffix, credBypass := credentialCacheScope(caller, p, mask, delegated, strmScope)
+	if credBypass {
 		h.writeDirectJSON(c, ctx, hook, build)
 		return
 	}
-	h.handleCachedJSON(c, ctx, cacheKey, kerr, hotCacheTTL, hook, build)
+	if cacheKey != "" {
+		cacheKey += credSuffix
+	}
+	h.handleCachedJSONStore(c, ctx, h.cacheStoreFor(mask.MediaSources || mask.Path), cacheKey, kerr, hotCacheTTL, hook, build)
 }
 
 func (h *Handler) GetSimilar(c *gin.Context) {
@@ -1952,21 +2012,30 @@ func (h *Handler) GetSimilar(c *gin.Context) {
 	if snapErr != nil {
 		snapKeyErr = snapErr
 	}
+	originSuffix := ""
+	if mask.MediaSources {
+		originSuffix = ":" + playback.PublicOrigin(c.Request, h.cfg.Server.PublicURL)
+	}
+	delegated := caller == nil || p == nil || caller.User == nil || p.User == nil || caller.User.ID != p.User.ID
+	strmScope := ""
+	if mask.MediaSources || mask.Path {
+		ctx, strmScope = h.captureSTRMCacheScope(ctx, c.Request)
+	}
+	credSuffix, credBypass := credentialCacheScope(caller, p, mask, delegated, strmScope)
 	simCacheKey := ""
 	if snapKeyErr == nil {
-		simCacheKey = dtoCacheVersion + ":similar:" + snap.LibraryRev + ":" + snap.UserRev + ":" + uid + ":" + visibleIDsHash(visibleIDs) + ":" + snap.PolicyFP + ":" + snap.RuleVer + ":" + item.ID + ":" + strconv.Itoa(limit) + ":" + excludeParam + ":" + mask.cacheKey()
+		simCacheKey = dtoCacheVersion + ":similar:" + snap.LibraryRev + ":" + snap.UserRev + ":" + uid + ":" + visibleIDsHash(visibleIDs) + ":" + snap.PolicyFP + ":" + snap.RuleVer + ":" + item.ID + ":" + strconv.Itoa(limit) + ":" + excludeParam + ":" + mask.cacheKey() + originSuffix + credSuffix
 	}
 	pSnap := freezePrincipal(p)
 	reqSnap := freezeRequest(c.Request)
 	build := func(bctx context.Context) (any, error) {
 		return h.buildSimilarResponseE(reqSnap.WithContext(bctx), pSnap, item, visibleIDs, limit, splitCSV(excludeParam), mask)
 	}
-	delegated := caller == nil || p == nil || caller.User == nil || p.User == nil || caller.User.ID != p.User.ID
-	if mustBypassSharedDTOCache(p, mask, delegated) {
+	if credBypass {
 		h.writeDirectJSON(c, ctx, nil, build)
 		return
 	}
-	h.handleCachedJSON(c, ctx, simCacheKey, snapKeyErr, hotCacheTTL, nil, build)
+	h.handleCachedJSONStore(c, ctx, h.cacheStoreFor(mask.MediaSources || mask.Path), simCacheKey, snapKeyErr, hotCacheTTL, nil, build)
 }
 
 func (h *Handler) buildSimilarResponse(r *http.Request, p *auth.Principal, item *model.Item, visibleIDs []string, limit int, extraExclude []string, mask dtoFieldMask) gin.H {
@@ -1978,19 +2047,19 @@ func (h *Handler) buildSimilarResponse(r *http.Request, p *auth.Principal, item 
 }
 
 func (h *Handler) buildSimilarResponseE(r *http.Request, p *auth.Principal, item *model.Item, visibleIDs []string, limit int, extraExclude []string, mask dtoFieldMask) (gin.H, error) {
+	ctx := context.Background()
+	if r != nil {
+		ctx = r.Context()
+	}
 	// Emby official behavior: Episode and Season detail pages recommend similar Series (never Episodes/Seasons),
 	// and always exclude the episode's/season's own parent Series.
 	targetItem := item
 	targetType := item.Type
 	if item.Type == "Episode" || item.Type == "Season" {
 		targetType = "Series"
-		if series := h.resolveParentSeries(item); series != nil {
+		if series := h.resolveParentSeriesCtx(ctx, item); series != nil {
 			targetItem = series
 		}
-	}
-	ctx := context.Background()
-	if r != nil {
-		ctx = r.Context()
 	}
 	rdb := h.db.Read().WithContext(ctx)
 
@@ -2389,6 +2458,10 @@ func overlapCountJSON(raw string, target map[string]bool) int {
 }
 
 func (h *Handler) resolveParentSeries(item *model.Item) *model.Item {
+	return h.resolveParentSeriesCtx(context.Background(), item)
+}
+
+func (h *Handler) resolveParentSeriesCtx(ctx context.Context, item *model.Item) *model.Item {
 	if item == nil {
 		return nil
 	}
@@ -2396,31 +2469,31 @@ func (h *Handler) resolveParentSeries(item *model.Item) *model.Item {
 		return item
 	}
 	if item.SeriesID != "" {
-		if s := h.getItemByID(item.SeriesID); s != nil {
+		if s := h.getItemByIDCtx(ctx, item.SeriesID); s != nil {
 			return s
 		}
 	}
 	if item.SeasonID != "" {
-		if season := h.getItemByID(item.SeasonID); season != nil {
+		if season := h.getItemByIDCtx(ctx, item.SeasonID); season != nil {
 			if season.SeriesID != "" {
-				if s := h.getItemByID(season.SeriesID); s != nil {
+				if s := h.getItemByIDCtx(ctx, season.SeriesID); s != nil {
 					return s
 				}
 			}
 			if season.ParentID != "" {
-				if p := h.getItemByID(season.ParentID); p != nil && p.Type == "Series" {
+				if p := h.getItemByIDCtx(ctx, season.ParentID); p != nil && p.Type == "Series" {
 					return p
 				}
 			}
 		}
 	}
 	if item.ParentID != "" {
-		if p := h.getItemByID(item.ParentID); p != nil {
+		if p := h.getItemByIDCtx(ctx, item.ParentID); p != nil {
 			if p.Type == "Series" {
 				return p
 			}
 			if p.SeriesID != "" {
-				if s := h.getItemByID(p.SeriesID); s != nil {
+				if s := h.getItemByIDCtx(ctx, p.SeriesID); s != nil {
 					return s
 				}
 			}
@@ -2562,7 +2635,7 @@ func (h *Handler) GetGenres(c *gin.Context) {
 			if err != nil {
 				return nil, err
 			}
-			items := h.buildNameEntityDTOs("genre", "Genre", names)
+			items := h.buildNameEntityDTOsCtx(ctx, "genre", "Genre", names)
 			return gin.H{"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}, nil
 		})
 		return
@@ -2754,7 +2827,7 @@ func (h *Handler) GetTags(c *gin.Context) {
 			if err != nil {
 				return nil, err
 			}
-			items := h.buildNameEntityDTOs("tag", "Tag", names)
+			items := h.buildNameEntityDTOsCtx(ctx, "tag", "Tag", names)
 			return gin.H{"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}, nil
 		})
 		return
@@ -2788,7 +2861,11 @@ func (h *Handler) collectTagNames(ctx context.Context, visibleIDs []string, pare
 }
 
 func (h *Handler) buildNameEntityDTOs(prefix, itemType string, names []string) []map[string]any {
-	sid := h.serverID()
+	return h.buildNameEntityDTOsCtx(context.Background(), prefix, itemType, names)
+}
+
+func (h *Handler) buildNameEntityDTOsCtx(ctx context.Context, prefix, itemType string, names []string) []map[string]any {
+	sid := h.serverIDCtx(ctx)
 	items := make([]map[string]any, 0, len(names))
 	for _, n := range names {
 		items = append(items, map[string]any{
@@ -4008,7 +4085,13 @@ func (h *Handler) handlePlaybackEvent(c *gin.Context, kind string) {
 			jsonErr(c, http.StatusInternalServerError, err.Error())
 			return
 		}
-		h.refreshProgressForItem(c.Request.Context(), p.User.ID, body.ItemID)
+		// Periodic playback heartbeats (kind=="progress") while still in-progress
+		// already mark the single series dirty inside the transaction above; skip
+		// the synchronous full-series reload + second write transaction so active
+		// playback never stalls the SQLite single writer every 5-10 seconds.
+		if kind != "progress" || playedToCompletion || ud.Played {
+			h.refreshProgressForItem(c.Request.Context(), p.User.ID, body.ItemID)
+		}
 	}
 	if h.webhooks != nil {
 		var whEvent string

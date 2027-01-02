@@ -379,6 +379,8 @@ let sse: EventSource | null = null
 let sseToken = ''
 let sseUid = ''
 let sseAdmin = false
+let sseInvalidateTimer: number | undefined
+let sseInvalidateMaxTimer: number | undefined
 let unsubscribeInvalidation: (() => void) | null = null
 let sidebarRequestGen = 0
 const sidebarError = ref('')
@@ -450,7 +452,19 @@ function formatActiveTaskLabel(t: any): string {
   return msg
 }
 
+function clearSSEInvalidateTimers() {
+  if (sseInvalidateTimer !== undefined) {
+    window.clearTimeout(sseInvalidateTimer)
+    sseInvalidateTimer = undefined
+  }
+  if (sseInvalidateMaxTimer !== undefined) {
+    window.clearTimeout(sseInvalidateMaxTimer)
+    sseInvalidateMaxTimer = undefined
+  }
+}
+
 function closeOldSSE() {
+  clearSSEInvalidateTimers()
   if (sse) {
     try {
       sse.close()
@@ -584,13 +598,29 @@ function connectGlobalSSE(forceReconnect = false) {
         activeTasks.value = { ...activeTasks.value, [taskId]: ev.task }
         activeTask.value = ev.task
       } else {
-        const next = { ...activeTasks.value }
-        delete next[taskId]
-        activeTasks.value = next
-        activeTask.value = Object.values(next)[0] || null
-        invalidateApiCache()
-        // Notify both sidebar and home to refresh with the new generation.
-        window.dispatchEvent(new CustomEvent('emby-lite:home-settings-updated'))
+        if (activeTasks.value[taskId]) {
+          const next = { ...activeTasks.value }
+          delete next[taskId]
+          activeTasks.value = next
+          activeTask.value = Object.values(next)[0] || null
+        }
+        // Coalesce burst terminal task events (completed/failed/cancelled,
+        // including extract_covers/probe/restore_mediainfo and tasks started
+        // before SSE connected) with a 350ms trailing debounce + 1500ms max-wait.
+        // invalidateApiCache() notifies AppLayout, HomeView, and LibraryView via
+        // onResourceInvalidated without a duplicate home-settings-updated refetch.
+        const flushInvalidation = () => {
+          clearSSEInvalidateTimers()
+          if (sse !== source) return
+          invalidateApiCache()
+        }
+        if (sseInvalidateTimer !== undefined) {
+          window.clearTimeout(sseInvalidateTimer)
+        }
+        sseInvalidateTimer = window.setTimeout(flushInvalidation, 350)
+        if (sseInvalidateMaxTimer === undefined) {
+          sseInvalidateMaxTimer = window.setTimeout(flushInvalidation, 1500)
+        }
       }
     } catch {
       // ignore malformed event
@@ -640,8 +670,16 @@ onMounted(() => {
   window.addEventListener('emby-lite:home-settings-updated', onHomeSettingsUpdated)
   unsubscribeInvalidation = onResourceInvalidated((detail) => {
     const prefixes = detail?.prefixes || []
-    const affectsViews = prefixes.some((p) => !p || p.startsWith('/emby/') || p.startsWith('/api/web/'))
-    if (affectsViews && auth.user?.Id) {
+    const uid = auth.user?.Id
+    const affectsViews = prefixes.some(
+      (p) =>
+        !p ||
+        p === '/emby/' ||
+        p.startsWith('/emby/Library') ||
+        (Boolean(uid) && (p === `/emby/Users/${uid}/Views` || p.startsWith(`/emby/Users/${uid}/Views?`))) ||
+        p.startsWith('/api/web/home-settings'),
+    )
+    if (affectsViews && uid) {
       viewsStore.invalidateMetadata()
       loadLibraries(true)
     }

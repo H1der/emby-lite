@@ -341,13 +341,15 @@ func parseWebHomeSections(raw string) ([]string, map[string]bool, error) {
 
 type webHomeSpec struct {
 	name string
-	run  func(context.Context) ([]byte, error)
+	key  string
+	run  func(context.Context) ([]byte, cacheFetchMeta, error)
 }
 
 type webHomeResult struct {
-	raw []byte
-	err error
-	dur time.Duration
+	raw  []byte
+	meta cacheFetchMeta
+	err  error
+	dur  time.Duration
 }
 
 func emptyItemsPayload() []byte {
@@ -432,22 +434,22 @@ func (h *Handler) serveWebHome(c *gin.Context) {
 	mask := dtoFieldsBasic()
 	specs := make([]webHomeSpec, 0, len(list)+1)
 	addSpec := func(name, key string, kerr error, build func(context.Context) (any, error)) {
-		if kerr != nil {
+		if kerr != nil || snapErr != nil {
 			key = ""
 		}
-		specs = append(specs, webHomeSpec{name: name, run: func(cctx context.Context) ([]byte, error) {
+		specs = append(specs, webHomeSpec{name: name, key: key, run: func(cctx context.Context) ([]byte, cacheFetchMeta, error) {
 			if key == "" {
 				payload, e := build(cctx)
 				if e != nil {
-					return nil, e
+					return nil, cacheFetchMeta{}, e
 				}
 				if cerr := cctx.Err(); cerr != nil {
-					return nil, cerr
+					return nil, cacheFetchMeta{}, cerr
 				}
-				return json.Marshal(payload)
+				b, me := json.Marshal(payload)
+				return b, cacheFetchMeta{}, me
 			}
-			raw, _, e := h.getOrBuildRaw(cctx, key, hotCacheTTL, build)
-			return raw, e
+			return h.getOrBuildRawWithMeta(cctx, h.cache, key, hotCacheTTL, build)
 		}})
 	}
 	if requested["views"] {
@@ -487,6 +489,42 @@ func (h *Handler) serveWebHome(c *gin.Context) {
 		})
 	}
 
+	// Fast path: check assembled WebHome cache keyed by the exact component
+	// cache keys so warm hits avoid spawning goroutines, unmarshaling each
+	// component's Items, recomputing featured, and re-marshaling JSON.
+	assembledKey := ""
+	if h.cache != nil && snapErr == nil && len(specs) > 0 {
+		allKeyed := true
+		var kb strings.Builder
+		kb.WriteString(strings.Join(list, ","))
+		for _, sp := range specs {
+			if sp.key == "" {
+				allKeyed = false
+				break
+			}
+			kb.WriteByte('|')
+			kb.WriteString(sp.key)
+		}
+		if allKeyed {
+			sum := sha256.Sum256([]byte(kb.String()))
+			assembledKey = dtoCacheVersion + ":webhome:" + hex.EncodeToString(sum[:12])
+			if b, ok := h.cache.Get(ctx, assembledKey); ok {
+				if raw, softAt, valid := decodeCacheEnvelope(b); valid {
+					// If still within soft TTL, serve immediately; if soft-expired,
+					// fall through once so component SWR refreshes trigger normally.
+					if softAt.IsZero() || !time.Now().After(softAt) {
+						for _, sp := range specs {
+							addServerTiming(c, sp.name, 0)
+						}
+						addServerTiming(c, "webhome", time.Since(start))
+						c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
+						return
+					}
+				}
+			}
+		}
+	}
+
 	buildCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	results := make(map[string]webHomeResult, len(specs))
@@ -499,18 +537,20 @@ func (h *Handler) serveWebHome(c *gin.Context) {
 			defer wg.Done()
 			t0 := time.Now()
 			var raw []byte
+			var meta cacheFetchMeta
 			var e error
 			func() {
 				defer func() {
 					if r := recover(); r != nil {
 						slog.Error("webhome component panic", "component", sp.name, "err", r, "stack", string(debug.Stack()))
 						raw = nil
+						meta = cacheFetchMeta{}
 						e = fmt.Errorf("webhome component %s panic", sp.name)
 					}
 				}()
-				raw, e = sp.run(buildCtx)
+				raw, meta, e = sp.run(buildCtx)
 			}()
-			res := webHomeResult{raw: raw, err: e, dur: time.Since(t0)}
+			res := webHomeResult{raw: raw, meta: meta, err: e, dur: time.Since(t0)}
 			mu.Lock()
 			results[sp.name] = res
 			mu.Unlock()
@@ -572,6 +612,30 @@ func (h *Handler) serveWebHome(c *gin.Context) {
 	if merr != nil {
 		jsonErr(c, http.StatusInternalServerError, merr.Error())
 		return
+	}
+	// Only cache the assembled payload when EVERY component is explicitly
+	// cacheable and fresh (not stale SWR and not uncachedJSON), and bound both
+	// soft and hard TTL to the earliest component soft expiration so the
+	// assembled entry never renews stale component data or outlives any
+	// component's expiration.
+	if assembledKey != "" && h.cache != nil {
+		allFreshAndCacheable := true
+		var minSoftExp time.Time
+		for _, sp := range specs {
+			res, ok := results[sp.name]
+			if !ok || !res.meta.cacheable || res.meta.stale || res.meta.softExpires.IsZero() {
+				allFreshAndCacheable = false
+				break
+			}
+			if minSoftExp.IsZero() || res.meta.softExpires.Before(minSoftExp) {
+				minSoftExp = res.meta.softExpires
+			}
+		}
+		if allFreshAndCacheable {
+			if rem := time.Until(minSoftExp); rem > 0 {
+				h.storeRawCache(ctx, assembledKey, payload, rem, rem)
+			}
+		}
 	}
 	addServerTiming(c, "webhome", time.Since(start))
 	c.Data(http.StatusOK, "application/json; charset=utf-8", payload)

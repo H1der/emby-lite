@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -67,9 +68,10 @@ type AdminHandler struct {
 	introSkip *introskip.Service
 	enhance   *enhance.Service
 	logging   *logging.Manager
-	danmaku   *danmaku.Service
-	metatube  *metatube.Service
-	plugins   *plugin.Manager
+	danmaku      *danmaku.Service
+	metatube     *metatube.Service
+	plugins      *plugin.Manager
+	onClearCache func(context.Context)
 }
 
 func NewAdminHandler(
@@ -113,6 +115,10 @@ func (a *AdminHandler) SetCoverService(c *cover.Service) {
 	a.covers = c
 }
 
+func (a *AdminHandler) SetCacheClearHook(fn func(context.Context)) {
+	a.onClearCache = fn
+}
+
 func (a *AdminHandler) SetWebhooks(disp *webhook.Dispatcher) {
 	a.webhooks = disp
 }
@@ -146,7 +152,7 @@ func (a *AdminHandler) Bootstrap(c *gin.Context) {
 		"initialized": initialized,
 		"server_name": a.db.GetSetting("server_name", a.cfg.Server.ServerName),
 		"server_id":   a.db.GetSetting("server_id", ""),
-		"version":     "0.3.58",
+		"version":     "0.3.59",
 	})
 }
 
@@ -978,6 +984,14 @@ func (a *AdminHandler) ClearCache(c *gin.Context) {
 		cleared = n
 	}
 	_ = a.cache.DeletePrefix(c.Request.Context(), "")
+	if a.onClearCache != nil {
+		a.onClearCache(c.Request.Context())
+	}
+	// Bump library_revision so process-local credential caches (including across
+	// multi-instance Redis deployments) immediately rotate away from old entries.
+	if a.db != nil {
+		a.db.BumpLibraryRevision()
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"ok":                  true,
 		"image_files_cleared": cleared,

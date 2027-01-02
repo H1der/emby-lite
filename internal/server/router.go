@@ -75,6 +75,7 @@ type Server struct {
 	MetaTube  *metatube.Service
 	Plugins   *plugin.Manager
 	Discovery *discovery.Responder
+	Emby      *emby.Handler
 }
 
 func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
@@ -408,6 +409,10 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		if err != nil {
 			return err
 		}
+		// Materialize physical root folders and repair nested folder parent chains right
+		// away so freshly migrated libraries are immediately browsable without a restart.
+		scanSvc.CleanupInvalidFolders()
+		scanSvc.EnsureLibraryRootFolders()
 		// Leave the final counts on the task row: the wizard and the 后台任务 tab both
 		// render task.message when the run completes.
 		summary := fmt.Sprintf(
@@ -499,6 +504,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 	danmakuSvc := danmaku.NewService(db, netProxyMgr, cfg.Storage.CacheDir)
 	adminHandler.SetDanmaku(danmakuSvc)
 	adminHandler.SetMetaTube(metatubeSvc)
+	adminHandler.SetCacheClearHook(embyHandler.ClearLocalCache)
 
 	// Plugin framework: every optional feature is registered here, so its enable
 	// state, admin routes, web routes and background tasks are wired through one
@@ -844,6 +850,7 @@ func New(cfg *config.Config, db *database.DB, cacheStore cache.Store) *Server {
 		Danmaku:   danmakuSvc,
 		MetaTube:  metatubeSvc,
 		Plugins:   pluginMgr,
+		Emby:      embyHandler,
 	}
 }
 
@@ -939,6 +946,9 @@ func (s *Server) Close() {
 	}
 	if s.Webhooks != nil {
 		s.Webhooks.Close()
+	}
+	if s.Emby != nil {
+		s.Emby.Close()
 	}
 }
 

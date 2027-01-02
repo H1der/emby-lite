@@ -1192,6 +1192,7 @@ async function toggleFavorite() {
   const method = item.value.UserData?.IsFavorite ? 'DELETE' : 'POST'
   item.value.UserData = await apiFetch(`/emby/Users/${uid}/FavoriteItems/${item.value.Id}`, { method })
   invalidateApiCache('/api/web/home')
+  invalidateApiCache(`/emby/Users/${uid}/Items`)
 }
 
 async function togglePlayed() {
@@ -1200,6 +1201,7 @@ async function togglePlayed() {
   const method = item.value.UserData?.Played ? 'DELETE' : 'POST'
   item.value.UserData = await apiFetch(`/emby/Users/${uid}/PlayedItems/${item.value.Id}`, { method })
   invalidateApiCache('/api/web/home')
+  invalidateApiCache(`/emby/Users/${uid}/Items`)
 }
 
 async function copyDirectUrl() {

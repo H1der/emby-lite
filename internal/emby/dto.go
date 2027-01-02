@@ -41,7 +41,11 @@ func stableNumericID(prefix, name string) int64 {
 }
 
 func (h *Handler) serverID() string {
-	return h.db.GetSetting("server_id", "emby-lite-server")
+	return h.serverIDCtx(context.Background())
+}
+
+func (h *Handler) serverIDCtx(ctx context.Context) string {
+	return h.db.GetSettingCtx(ctx, "server_id", "emby-lite-server")
 }
 
 func (h *Handler) serverName() string {
@@ -115,10 +119,14 @@ func (h *Handler) userDTO(ctx context.Context, u *model.User, policy auth.Effect
 }
 
 func (h *Handler) libraryViewDTO(lib *model.Library, p *auth.Principal) map[string]any {
-	return h.libraryViewDTOWithFallback(lib, p, "", true)
+	return h.libraryViewDTOWithFallbackCtx(context.Background(), lib, p, "", true)
 }
 
 func (h *Handler) libraryViewDTOWithFallback(lib *model.Library, p *auth.Principal, fallbackTag string, allowQuery bool) map[string]any {
+	return h.libraryViewDTOWithFallbackCtx(context.Background(), lib, p, fallbackTag, allowQuery)
+}
+
+func (h *Handler) libraryViewDTOWithFallbackCtx(ctx context.Context, lib *model.Library, p *auth.Principal, fallbackTag string, allowQuery bool) map[string]any {
 	collectionType := "movies"
 	switch lib.Kind {
 	case "tvshows":
@@ -131,19 +139,19 @@ func (h *Handler) libraryViewDTOWithFallback(lib *model.Library, p *auth.Princip
 
 	imageTags := map[string]string{}
 	if lib.CoverRevision != "" {
-		imageTags["Primary"] = h.signTag(p, lib.ID, "Primary", lib.CoverRevision)
+		imageTags["Primary"] = h.signTagCtx(ctx, p, lib.ID, "Primary", lib.CoverRevision)
 	} else if fallbackTag != "" {
-		imageTags["Primary"] = h.signTag(p, lib.ID, "Primary", fallbackTag)
+		imageTags["Primary"] = h.signTagCtx(ctx, p, lib.ID, "Primary", fallbackTag)
 	} else if allowQuery {
-		if firstImg, err := h.firstPrimaryImageForLibrary(lib.ID); err == nil {
-			imageTags["Primary"] = h.signTag(p, lib.ID, "Primary", firstImg.Tag)
+		if firstImg, err := h.firstPrimaryImageForLibraryCtx(ctx, lib.ID); err == nil {
+			imageTags["Primary"] = h.signTagCtx(ctx, p, lib.ID, "Primary", firstImg.Tag)
 		}
 	}
 
 	return map[string]any{
 		"Name":                     lib.Name,
 		"SortName":                 strings.ToLower(lib.Name),
-		"ServerId":                 h.serverID(),
+		"ServerId":                 h.serverIDCtx(ctx),
 		"Id":                       lib.ID,
 		"ParentId":                 "root",
 		"Type":                     "CollectionFolder",
@@ -231,7 +239,7 @@ func (h *Handler) libraryViewsDTOs(ctx context.Context, libs []model.Library, p 
 	}
 	out := make([]map[string]any, 0, len(libs))
 	for i := range libs {
-		out = append(out, h.libraryViewDTOWithFallback(&libs[i], p, fallbackTags[libs[i].ID], false))
+		out = append(out, h.libraryViewDTOWithFallbackCtx(ctx, &libs[i], p, fallbackTags[libs[i].ID], false))
 	}
 	return out, nil
 }
@@ -321,18 +329,86 @@ func (h *Handler) firstPrimaryImageForLibraryCtx(ctx context.Context, libID stri
 	if cached, ok := h.libraryCoverCached(libID, observedRev); ok {
 		return cached, nil
 	}
-	var imgs []model.ItemImage
-	err := h.db.Read().WithContext(ctx).Table("items").
-		Select("item_images.*").
-		Joins("JOIN item_images ON item_images.item_id = items.id AND item_images.kind = ?", "Primary").
-		Where("items.library_id = ? AND items.soft_deleted_at IS NULL", libID).
-		Order("items.added_at DESC, items.id ASC, item_images.index_num ASC, item_images.id ASC").
-		Limit(1).Find(&imgs).Error
-	if err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return img, cerr
+	// Prefer top-level display types (Movie/Series/BoxSet) with locally servable
+	// Primary images (matching GetItemImage's local/extracted/upload filter) via
+	// idx_items_browse_added so TV/anime libraries with thousands of imageless
+	// episodes avoid scanning episodes and never shadow a servable fallback with
+	// a remote-only image that GetItemImage would reject with 404.
+	servableSources := []string{"local", "extracted", "upload"}
+	type coverCandidate struct {
+		ID      string
+		AddedAt time.Time
+	}
+	var best *coverCandidate
+	for _, typ := range []string{"Movie", "Series", "BoxSet"} {
+		var cands []coverCandidate
+		err := h.db.Read().WithContext(ctx).Table("items").
+			Select("items.id, items.added_at").
+			Where("items.library_id = ? AND items.soft_deleted_at IS NULL AND items.type = ?", libID, typ).
+			Where("EXISTS (SELECT 1 FROM item_images ii WHERE ii.item_id = items.id AND ii.kind = ? AND ii.source_type IN ?)", "Primary", servableSources).
+			Order("items.added_at DESC, items.id ASC").
+			Limit(1).Scan(&cands).Error
+		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return img, cerr
+			}
+			return img, err
 		}
-		return img, err
+		if len(cands) == 1 {
+			c := cands[0]
+			if best == nil || c.AddedAt.After(best.AddedAt) || (c.AddedAt.Equal(best.AddedAt) && c.ID < best.ID) {
+				cp := c
+				best = &cp
+			}
+		}
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return img, cerr
+	}
+	var imgs []model.ItemImage
+	if best != nil {
+		err := h.db.Read().WithContext(ctx).Table("item_images").
+			Select("item_images.*").
+			Joins("JOIN items ON items.id = item_images.item_id AND items.library_id = ? AND items.soft_deleted_at IS NULL", libID).
+			Where("item_images.item_id = ? AND item_images.kind = ? AND item_images.source_type IN ?", best.ID, "Primary", servableSources).
+			Order("item_images.index_num ASC, item_images.id ASC").
+			Limit(1).Find(&imgs).Error
+		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return img, cerr
+			}
+			return img, err
+		}
+	}
+	// Fallback 1: any servable Primary image in the library (e.g. raw Video/Episode/Folder).
+	if len(imgs) == 0 {
+		err := h.db.Read().WithContext(ctx).Table("items").
+			Select("item_images.*").
+			Joins("JOIN item_images ON item_images.item_id = items.id AND item_images.kind = ? AND item_images.source_type IN ?", "Primary", servableSources).
+			Where("items.library_id = ? AND items.soft_deleted_at IS NULL", libID).
+			Order("items.added_at DESC, items.id ASC, item_images.index_num ASC, item_images.id ASC").
+			Limit(1).Find(&imgs).Error
+		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return img, cerr
+			}
+			return img, err
+		}
+	}
+	// Fallback 2: if no locally servable cover exists at all, preserve any Primary tag.
+	if len(imgs) == 0 {
+		err := h.db.Read().WithContext(ctx).Table("items").
+			Select("item_images.*").
+			Joins("JOIN item_images ON item_images.item_id = items.id AND item_images.kind = ?", "Primary").
+			Where("items.library_id = ? AND items.soft_deleted_at IS NULL", libID).
+			Order("items.added_at DESC, items.id ASC, item_images.index_num ASC, item_images.id ASC").
+			Limit(1).Find(&imgs).Error
+		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return img, cerr
+			}
+			return img, err
+		}
 	}
 	if cerr := ctx.Err(); cerr != nil {
 		return img, cerr
@@ -383,14 +459,18 @@ func (h *Handler) firstPrimaryImagesForLibrariesCtx(ctx context.Context, libIDs 
 }
 
 func (h *Handler) virtualLibraryViewDTO(vl *model.VirtualLibrary, p *auth.Principal) map[string]any {
+	return h.virtualLibraryViewDTOCtx(context.Background(), vl, p)
+}
+
+func (h *Handler) virtualLibraryViewDTOCtx(ctx context.Context, vl *model.VirtualLibrary, p *auth.Principal) map[string]any {
 	imageTags := map[string]string{}
 	if vl.CoverRevision != "" {
-		imageTags["Primary"] = h.signTag(p, vl.ID, "Primary", vl.CoverRevision)
+		imageTags["Primary"] = h.signTagCtx(ctx, p, vl.ID, "Primary", vl.CoverRevision)
 	}
 	return map[string]any{
 		"Name":                     vl.Name,
 		"SortName":                 strings.ToLower(vl.Name),
-		"ServerId":                 h.serverID(),
+		"ServerId":                 h.serverIDCtx(ctx),
 		"Id":                       vl.ID,
 		"ParentId":                 "root",
 		"Type":                     "CollectionFolder",
@@ -489,17 +569,26 @@ func (h *Handler) itemsToDTOsWithMaskErr(r *http.Request, p *auth.Principal, ite
 		return []map[string]any{}, nil
 	}
 
-	rdb := h.db.Read().WithContext(dtoCtx(r))
+	batchCtx := dtoCtx(r)
+	rdb := h.db.Read().WithContext(batchCtx)
 	var qerr error
 	fail := func(err error) {
 		if qerr == nil && err != nil {
 			qerr = err
 		}
 	}
-	serverID := h.serverID()
+	serverID := h.serverIDCtx(batchCtx)
 	uid := ""
 	if p != nil && p.User != nil {
 		uid = p.User.ID
+	}
+	signUID := "anon"
+	if uid != "" {
+		signUID = uid
+	}
+	imgSecret := h.auth.ImageSecretCtx(batchCtx)
+	signItemTag := func(itemID, kind, rawTag string) string {
+		return auth.SignImageTag(imgSecret, signUID, itemID, kind, rawTag)
 	}
 	canDownload := p != nil && p.Policy.AllowDownload
 	canDelete := p != nil && p.User != nil && p.User.IsAdmin
@@ -896,7 +985,7 @@ func (h *Handler) itemsToDTOsWithMaskErr(r *http.Request, p *auth.Principal, ite
 			Where("item_people.item_id IN ?", itemIDs).
 			Order("CASE item_people.role_type WHEN 'Actor' THEN 0 WHEN 'GuestStar' THEN 1 WHEN 'Director' THEN 2 WHEN 'Writer' THEN 3 WHEN 'Producer' THEN 4 ELSE 5 END ASC, item_people.sort_idx ASC, item_people.person_id ASC").
 			Scan(&pRows).Error)
-		metaDir := h.embyMetadataDir()
+		metaDir := h.embyMetadataDirCtx(batchCtx)
 		canTMDB := h.canLookupTMDBPortraits()
 		reqCtx := context.Background()
 		if r != nil {
@@ -921,7 +1010,7 @@ func (h *Handler) itemsToDTOsWithMaskErr(r *http.Request, p *auth.Principal, ite
 				"Type": pr.RoleType,
 			}
 			if hasImg {
-				pe["PrimaryImageTag"] = h.signTag(p, pr.PersonID, "Primary", "person")
+				pe["PrimaryImageTag"] = signItemTag(pr.PersonID, "Primary", "person")
 			}
 			peopleByItem[pr.ItemID] = append(peopleByItem[pr.ItemID], pe)
 		}
@@ -1338,7 +1427,7 @@ func (h *Handler) itemsToDTOsWithMaskErr(r *http.Request, p *auth.Principal, ite
 		backdropTags := []string{}
 		var primaryImgWidth, primaryImgHeight int
 		for _, img := range imagesByItem[item.ID] {
-			signed := h.signTag(p, item.ID, img.Kind, img.Tag)
+			signed := signItemTag(item.ID, img.Kind, img.Tag)
 			if strings.EqualFold(img.Kind, "Backdrop") {
 				backdropTags = append(backdropTags, signed)
 			} else if _, exists := imageTags[img.Kind]; !exists {
@@ -1487,7 +1576,7 @@ func (h *Handler) itemsToDTOsWithMaskErr(r *http.Request, p *auth.Principal, ite
 				switch {
 				case strings.EqualFold(sImg.Kind, "Primary"):
 					if _, exists := m["SeriesPrimaryImageTag"]; !exists {
-						tag := h.signTag(p, rh.seriesID, "Primary", sImg.Tag)
+						tag := signItemTag(rh.seriesID, "Primary", sImg.Tag)
 						m["SeriesPrimaryImageTag"] = tag
 						m["ParentPrimaryImageItemId"] = rh.seriesID
 						m["ParentPrimaryImageTag"] = tag
@@ -1497,19 +1586,19 @@ func (h *Handler) itemsToDTOsWithMaskErr(r *http.Request, p *auth.Principal, ite
 						}
 					}
 				case strings.EqualFold(sImg.Kind, "Backdrop"):
-					parentBackdrops = append(parentBackdrops, h.signTag(p, rh.seriesID, sImg.Kind, sImg.Tag))
+					parentBackdrops = append(parentBackdrops, signItemTag(rh.seriesID, sImg.Kind, sImg.Tag))
 				case strings.EqualFold(sImg.Kind, "Thumb"):
 					if imageTags["Thumb"] == "" {
 						if _, exists := m["ParentThumbImageTag"]; !exists {
 							m["ParentThumbItemId"] = rh.seriesID
-							m["ParentThumbImageTag"] = h.signTag(p, rh.seriesID, "Thumb", sImg.Tag)
+							m["ParentThumbImageTag"] = signItemTag(rh.seriesID, "Thumb", sImg.Tag)
 						}
 					}
 				case strings.EqualFold(sImg.Kind, "Logo"):
 					if imageTags["Logo"] == "" {
 						if _, exists := m["ParentLogoImageTag"]; !exists {
 							m["ParentLogoItemId"] = rh.seriesID
-							m["ParentLogoImageTag"] = h.signTag(p, rh.seriesID, "Logo", sImg.Tag)
+							m["ParentLogoImageTag"] = signItemTag(rh.seriesID, "Logo", sImg.Tag)
 						}
 					}
 				}
@@ -1539,7 +1628,7 @@ func (h *Handler) itemsToDTOsWithMaskErr(r *http.Request, p *auth.Principal, ite
 			if rh.seasonID != "" {
 				for _, ssnImg := range imagesByItem[rh.seasonID] {
 					if strings.EqualFold(ssnImg.Kind, "Primary") {
-						seasonPrimaryTag = h.signTag(p, rh.seasonID, "Primary", ssnImg.Tag)
+						seasonPrimaryTag = signItemTag(rh.seasonID, "Primary", ssnImg.Tag)
 						break
 					}
 				}
@@ -1551,23 +1640,23 @@ func (h *Handler) itemsToDTOsWithMaskErr(r *http.Request, p *auth.Principal, ite
 					switch {
 					case strings.EqualFold(sImg.Kind, "Primary"):
 						if seriesPrimaryTag == "" {
-							seriesPrimaryTag = h.signTag(p, rh.seriesID, "Primary", sImg.Tag)
+							seriesPrimaryTag = signItemTag(rh.seriesID, "Primary", sImg.Tag)
 							m["SeriesPrimaryImageTag"] = seriesPrimaryTag
 						}
 					case strings.EqualFold(sImg.Kind, "Backdrop"):
-						parentBackdrops = append(parentBackdrops, h.signTag(p, rh.seriesID, sImg.Kind, sImg.Tag))
+						parentBackdrops = append(parentBackdrops, signItemTag(rh.seriesID, sImg.Kind, sImg.Tag))
 					case strings.EqualFold(sImg.Kind, "Thumb"):
 						if imageTags["Thumb"] == "" {
 							if _, exists := m["ParentThumbImageTag"]; !exists {
 								m["ParentThumbItemId"] = rh.seriesID
-								m["ParentThumbImageTag"] = h.signTag(p, rh.seriesID, "Thumb", sImg.Tag)
+								m["ParentThumbImageTag"] = signItemTag(rh.seriesID, "Thumb", sImg.Tag)
 							}
 						}
 					case strings.EqualFold(sImg.Kind, "Logo"):
 						if imageTags["Logo"] == "" {
 							if _, exists := m["ParentLogoImageTag"]; !exists {
 								m["ParentLogoItemId"] = rh.seriesID
-								m["ParentLogoImageTag"] = h.signTag(p, rh.seriesID, "Logo", sImg.Tag)
+								m["ParentLogoImageTag"] = signItemTag(rh.seriesID, "Logo", sImg.Tag)
 							}
 						}
 					}
@@ -1683,7 +1772,7 @@ func (h *Handler) itemsToDTOsWithMaskErr(r *http.Request, p *auth.Principal, ite
 					if mask.Path {
 						pVal := lr.Path
 						if lr.SourceType == "strm" && strings.TrimSpace(lr.StrmURL) != "" {
-							if h.playback == nil || !h.playback.ShouldInterceptSTRM(lr.StrmURL) {
+							if h.playback == nil || !h.playback.ShouldInterceptSTRMForRequest(r, lr.StrmURL) {
 								pVal = strings.TrimSpace(lr.StrmURL)
 							}
 						}
@@ -1748,7 +1837,7 @@ func (h *Handler) itemsToDTOsWithMaskErr(r *http.Request, p *auth.Principal, ite
 				if _, hasOwnPrimary := m["PrimaryImageItemId"]; !hasOwnPrimary {
 					if fb, ok := folderFallbackPrimary[item.ID]; ok {
 						m["PrimaryImageItemId"] = fb.ItemID
-						m["PrimaryImageTag"] = h.signTag(p, fb.ItemID, "Primary", fb.Tag)
+						m["PrimaryImageTag"] = signItemTag(fb.ItemID, "Primary", fb.Tag)
 						if fb.Width > 0 && fb.Height > 0 {
 							m["PrimaryImageAspectRatio"] = float64(fb.Width) / float64(fb.Height)
 						}
@@ -1790,22 +1879,33 @@ func itoaSimple(n int) string {
 }
 
 func (h *Handler) getItemByID(id string) *model.Item {
+	return h.getItemByIDCtx(context.Background(), id)
+}
+
+func (h *Handler) getItemByIDCtx(ctx context.Context, id string) *model.Item {
 	if id == "" {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var item model.Item
-	if err := h.db.Read().Where("id = ? AND soft_deleted_at IS NULL", id).First(&item).Error; err != nil {
+	if err := h.db.Read().WithContext(ctx).Where("id = ? AND soft_deleted_at IS NULL", id).First(&item).Error; err != nil {
 		return nil
 	}
 	return &item
 }
 
 func (h *Handler) signTag(p *auth.Principal, itemID, kind, rawTag string) string {
+	return h.signTagCtx(context.Background(), p, itemID, kind, rawTag)
+}
+
+func (h *Handler) signTagCtx(ctx context.Context, p *auth.Principal, itemID, kind, rawTag string) string {
 	uid := "anon"
 	if p != nil && p.User != nil {
 		uid = p.User.ID
 	}
-	return auth.SignImageTag(h.auth.ImageSecret(), uid, itemID, kind, rawTag)
+	return auth.SignImageTag(h.auth.ImageSecretCtx(ctx), uid, itemID, kind, rawTag)
 }
 
 func introMarkerToChapters(marker *model.IntroMarker) []map[string]any {

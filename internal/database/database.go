@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -33,9 +34,11 @@ type DB struct {
 	HasTrgm  bool
 	HasFTS5  bool
 
-	settingsMu    sync.RWMutex
-	settingsCache map[string]string
-	settingsExp   map[string]time.Time
+	settingsMu      sync.RWMutex
+	settingsCache   map[string]string
+	settingsExp     map[string]time.Time
+	settingsMissing map[string]time.Time
+	settingsSeq     uint64
 
 	libRevMu  sync.RWMutex
 	libRevVal string
@@ -663,6 +666,37 @@ func (d *DB) CacheSetting(key, value string) {
 	}
 	d.settingsCache[key] = value
 	d.settingsExp[key] = time.Now().Add(settingsCacheTTL)
+	delete(d.settingsMissing, key)
+	d.settingsSeq++
+	d.settingsMu.Unlock()
+}
+
+func (d *DB) cacheSettingIfSeq(key, value string, seq uint64) {
+	d.settingsMu.Lock()
+	if d.settingsSeq == seq {
+		if d.settingsCache == nil {
+			d.settingsCache = make(map[string]string, 16)
+		}
+		if d.settingsExp == nil {
+			d.settingsExp = make(map[string]time.Time, 16)
+		}
+		d.settingsCache[key] = value
+		d.settingsExp[key] = time.Now().Add(settingsCacheTTL)
+		delete(d.settingsMissing, key)
+	}
+	d.settingsMu.Unlock()
+}
+
+func (d *DB) cacheSettingMissingIfSeq(key string, seq uint64) {
+	d.settingsMu.Lock()
+	if d.settingsSeq == seq {
+		if d.settingsMissing == nil {
+			d.settingsMissing = make(map[string]time.Time, 16)
+		}
+		delete(d.settingsCache, key)
+		delete(d.settingsExp, key)
+		d.settingsMissing[key] = time.Now().Add(settingsCacheTTL)
+	}
 	d.settingsMu.Unlock()
 }
 
@@ -670,6 +704,8 @@ func (d *DB) InvalidateSettingsCache() {
 	d.settingsMu.Lock()
 	d.settingsCache = make(map[string]string, 16)
 	d.settingsExp = make(map[string]time.Time, 16)
+	d.settingsMissing = make(map[string]time.Time, 16)
+	d.settingsSeq++
 	d.settingsMu.Unlock()
 }
 
@@ -681,17 +717,41 @@ func (d *DB) InvalidateSettingsCache() {
 const settingsCacheTTL = 2 * time.Second
 
 func (d *DB) GetSetting(key, fallback string) string {
+	return d.GetSettingCtx(context.Background(), key, fallback)
+}
+
+func (d *DB) GetSettingCtx(ctx context.Context, key, fallback string) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := time.Now()
 	d.settingsMu.RLock()
 	v, ok := d.settingsCache[key]
 	exp, hasExp := d.settingsExp[key]
-	fresh := ok && (!hasExp || time.Now().Before(exp))
+	fresh := ok && (!hasExp || now.Before(exp))
+	missExp, hasMiss := d.settingsMissing[key]
+	freshMiss := !ok && hasMiss && now.Before(missExp)
+	seq := d.settingsSeq
 	d.settingsMu.RUnlock()
 	if fresh {
 		return v
 	}
+	if freshMiss {
+		return fallback
+	}
+	if ctx.Err() != nil {
+		if ok {
+			return v
+		}
+		return fallback
+	}
 
 	var s model.Setting
-	if err := d.Read().Where("key = ?", key).First(&s).Error; err != nil {
+	if err := d.Read().WithContext(ctx).Where("key = ?", key).First(&s).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			d.cacheSettingMissingIfSeq(key, seq)
+			return fallback
+		}
 		if ok {
 			// Stale-but-present cache entry beats a fallback on a transient
 			// read failure.
@@ -699,8 +759,47 @@ func (d *DB) GetSetting(key, fallback string) string {
 		}
 		return fallback
 	}
-	d.cacheSetting(key, s.Value)
+	d.cacheSettingIfSeq(key, s.Value, seq)
 	return s.Value
+}
+
+// GetSettingStrictCtx reads a setting while surfacing database errors instead
+// of collapsing them into a fallback value (used by security-sensitive paths
+// like STRM 302 configuration that must fail closed on read failures). When
+// forceFresh is true it bypasses the in-process settings cache.
+func (d *DB) GetSettingStrictCtx(ctx context.Context, key string, forceFresh bool) (val string, found bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := time.Now()
+	d.settingsMu.RLock()
+	v, ok := d.settingsCache[key]
+	exp, hasExp := d.settingsExp[key]
+	fresh := !forceFresh && ok && (!hasExp || now.Before(exp))
+	missExp, hasMiss := d.settingsMissing[key]
+	freshMiss := !forceFresh && !ok && hasMiss && now.Before(missExp)
+	seq := d.settingsSeq
+	d.settingsMu.RUnlock()
+	if fresh {
+		return v, true, nil
+	}
+	if freshMiss {
+		return "", false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+
+	var s model.Setting
+	if err := d.Read().WithContext(ctx).Where("key = ?", key).First(&s).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			d.cacheSettingMissingIfSeq(key, seq)
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	d.cacheSettingIfSeq(key, s.Value, seq)
+	return s.Value, true, nil
 }
 
 func (d *DB) SetSetting(key, value string, encrypted bool) error {
@@ -843,6 +942,8 @@ func (d *DB) PublishLibraryRevision() {
 	d.settingsMu.Lock()
 	delete(d.settingsCache, "library_revision")
 	delete(d.settingsExp, "library_revision")
+	delete(d.settingsMissing, "library_revision")
+	d.settingsSeq++
 	d.settingsMu.Unlock()
 }
 

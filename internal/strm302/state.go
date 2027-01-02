@@ -12,9 +12,8 @@ func (m *Manager) Enabled() bool {
 	if m == nil {
 		return false
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.cfg.Enabled
+	snap := m.Snapshot(context.Background())
+	return snap != nil && (snap.enabled || snap.failClosed)
 }
 
 // SetEnabled flips the master switch in place, keeping all rules (and their

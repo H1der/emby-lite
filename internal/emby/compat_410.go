@@ -384,7 +384,7 @@ func (h *Handler) GetStudios(c *gin.Context) {
 			if err != nil {
 				return nil, err
 			}
-			items := h.buildNameEntityDTOs("studio", "Studio", names)
+			items := h.buildNameEntityDTOsCtx(ctx, "studio", "Studio", names)
 			return gin.H{"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}, nil
 		})
 		return

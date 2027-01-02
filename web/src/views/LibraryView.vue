@@ -187,11 +187,20 @@
       title="媒体库加载失败"
       :description="loadError"
     >
-      <n-button type="primary" @click="reload">重试</n-button>
+      <n-button type="primary" @click="reload(true)">重试</n-button>
     </StateBlock>
 
+    <div
+      v-if="refreshError && !loading && !metaError && !loadError"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-xs text-ink-secondary"
+      role="status"
+    >
+      <span>{{ refreshError }}</span>
+      <n-button size="tiny" secondary @click="reload(true)">重试刷新</n-button>
+    </div>
+
     <StateBlock
-      v-else-if="items.length === 0"
+      v-if="items.length === 0 && !loading && !metaError && !loadError"
       kind="no-result"
       title="没有匹配的影视内容"
       :description="hasActiveFilters ? '当前筛选条件下没有结果，试试放宽条件。' : '这个媒体库还没有扫描到内容。'"
@@ -199,7 +208,7 @@
       <n-button v-if="hasActiveFilters" secondary @click="resetFilters">清除当前筛选条件</n-button>
     </StateBlock>
 
-    <template v-else>
+    <template v-else-if="!loading && !metaError && !loadError">
       <div class="poster-grid" :class="{ 'poster-grid-compact': compactGrid }">
         <PosterCard v-for="item in items" :key="item.Id" :item="item" :compact="compactGrid" />
       </div>
@@ -273,6 +282,7 @@ const hasMore = ref(false)
 const loading = ref(false)
 const loadingMore = ref(false)
 const loadError = ref('')
+const refreshError = ref('')
 const metaError = ref('')
 const filtersError = ref('')
 const loadMoreError = ref('')
@@ -320,6 +330,8 @@ interface CommittedQuery {
 }
 
 let committed: CommittedQuery | null = null
+let hasAppendedPages = false
+let firstPageCount = 0
 
 const sortOptions = [
   { label: '最近添加', value: 'DateCreated' },
@@ -770,7 +782,7 @@ async function retryFilters() {
   await loadFilters(token, identity, libId)
 }
 
-async function fetchFirstPage(gen: number, token: string, identity: ApiIdentity) {
+async function fetchFirstPage(gen: number, token: string, identity: ApiIdentity, force = false) {
   const uid = auth.user?.Id
   if (!uid || !isIdentityCurrent(identity)) {
     loading.value = false
@@ -781,24 +793,113 @@ async function fetchFirstPage(gen: number, token: string, identity: ApiIdentity)
   itemsCtrl = ctrl
   loading.value = true
   loadError.value = ''
+  refreshError.value = ''
+  hasAppendedPages = false
+  firstPageCount = 0
   const params = buildQueryParams(0)
   const frozen = new URLSearchParams(params.toString())
-  try {
-    const res = await apiFetch(`/emby/Users/${uid}/Items?${params.toString()}`, { signal: ctrl.signal })
+  const url = `/emby/Users/${uid}/Items?${params.toString()}`
+  const canUseCache = !search.value.trim() && sortBy.value !== 'Random' && !favOnly.value && !unplayedOnly.value
+  const applyPage = async (res: any, isBackgroundUpdate = false) => {
     if (!isAlive(gen) || token !== currentRouteToken() || !isIdentityCurrent(identity)) return
-    items.value = res?.Items || []
-    total.value = res?.TotalRecordCount ?? items.value.length
+    const freshItems: any[] = res?.Items || []
+    const freshTotal = res?.TotalRecordCount ?? freshItems.length
+    // An authoritative empty response (e.g. library access revoked or all items
+    // removed) must always clear stale rows and abort any in-flight pagination.
+    if (freshItems.length === 0 && freshTotal === 0) {
+      abortController(appendCtrl)
+      appendCtrl = null
+      loadingMore.value = false
+      loadMoreError.value = ''
+      hasAppendedPages = false
+      firstPageCount = 0
+      items.value = []
+      total.value = 0
+      hasMore.value = false
+      committed = { uid, params: frozen, routeToken: token }
+      loading.value = false
+      refreshError.value = ''
+      scheduleFiltersLoad(String(route.params.id || ''), identity, token)
+      return
+    }
+    if (isBackgroundUpdate && (hasAppendedPages || appendCtrl !== null)) {
+      // Only patch page 1 in place when membership, page-1 length, and total
+      // bounds are consistent; otherwise abort any in-flight append and freeze
+      // pagination (committed=null, hasMore=false) so mixed-generation offsets
+      // can never duplicate or skip items.
+      const exactPrefixMatch =
+        freshItems.length === firstPageCount &&
+        items.value.length >= firstPageCount &&
+        freshTotal >= items.value.length &&
+        freshItems.every((it, idx) => it?.Id && items.value[idx]?.Id === it.Id)
+      if (exactPrefixMatch) {
+        items.value = [...freshItems, ...items.value.slice(firstPageCount)]
+        total.value = freshTotal
+        hasMore.value = items.value.length < freshTotal
+        refreshError.value = ''
+      } else {
+        abortController(appendCtrl)
+        appendCtrl = null
+        loadingMore.value = false
+        committed = null
+        hasMore.value = false
+        refreshError.value = '媒体库内容已更新，点击重试刷新查看最新列表'
+      }
+      return
+    }
+    items.value = freshItems
+    firstPageCount = freshItems.length
+    total.value = freshTotal
     hasMore.value = Boolean(res?.HasMore) || items.value.length < total.value
     committed = { uid, params: frozen, routeToken: token }
+    loading.value = false
+    refreshError.value = ''
     await nextTick()
     if (isAlive(gen) && token === currentRouteToken() && isIdentityCurrent(identity) && observer && sentinelRef.value) {
       observer.observe(sentinelRef.value)
     }
     // Schedule filters after a successful current first batch; independent failures stay retryable.
     scheduleFiltersLoad(String(route.params.id || ''), identity, token)
+  }
+  try {
+    const res = canUseCache
+      ? await apiFetchCached(url, {
+          ttlMs: 30000,
+          force,
+          signal: ctrl.signal,
+          onUpdate: (fresh) => {
+            void applyPage(fresh, true)
+          },
+          onError: (err) => {
+            if (!isAlive(gen) || token !== currentRouteToken() || !isIdentityCurrent(identity) || isAbortError(err)) {
+              return
+            }
+            if (isForbiddenError(err)) {
+              // Evict all cached sort/filter variants for this user's Items so
+              // switching tabs cannot resurrect forbidden cached pages.
+              evictApiCache(`/emby/Users/${uid}/Items`)
+              abortController(appendCtrl)
+              appendCtrl = null
+              loadingMore.value = false
+              hasAppendedPages = false
+              firstPageCount = 0
+              items.value = []
+              total.value = 0
+              hasMore.value = false
+              committed = null
+              loadError.value = '无权查看该媒体库内容'
+              refreshError.value = ''
+              return
+            }
+            refreshError.value = `媒体库内容刷新失败：${(err as any)?.message || '请稍后重试'}`
+          },
+        })
+      : await apiFetch(url, { signal: ctrl.signal })
+    await applyPage(res, false)
   } catch (e: any) {
     if (isAbortError(e) || !isAlive(gen) || token !== currentRouteToken() || !isIdentityCurrent(identity)) return
     if (isForbiddenError(e)) {
+      evictApiCache(`/emby/Users/${uid}/Items`)
       items.value = []
       total.value = 0
       hasMore.value = false
@@ -815,13 +916,15 @@ async function fetchFirstPage(gen: number, token: string, identity: ApiIdentity)
   }
 }
 
-function reload() {
+function reload(force: unknown = false) {
+  const forceRefresh = force === true
   if (disposed) return
   if (searchTimer) {
     window.clearTimeout(searchTimer)
     searchTimer = undefined
   }
   committed = null
+  hasAppendedPages = false
   const token = currentRouteToken()
   if (metaLoadedRouteKey !== token) {
     void loadPage()
@@ -834,8 +937,9 @@ function reload() {
   appendCtrl = null
   loadingMore.value = false
   loadMoreError.value = ''
+  refreshError.value = ''
   const identity = captureApiIdentity()
-  void fetchFirstPage(gen, token, identity)
+  void fetchFirstPage(gen, token, identity, forceRefresh)
 }
 
 async function loadMore() {
@@ -856,6 +960,7 @@ async function loadMore() {
     const res = await apiFetch(`/emby/Users/${uid}/Items?${params.toString()}`, { signal: ctrl.signal })
     if (!isAlive(gen) || snapshot.routeToken !== currentRouteToken() || !isIdentityCurrent(identity) || committed !== snapshot) return
     const next = res?.Items || []
+    if (next.length > 0) hasAppendedPages = true
     items.value = [...items.value, ...next]
     total.value = res?.TotalRecordCount ?? items.value.length
     hasMore.value = next.length > 0 && (Boolean(res?.HasMore) || items.value.length < total.value)
@@ -953,7 +1058,7 @@ watch(
 )
 
 watch(
-  () => auth.user?.Id,
+  () => [auth.user?.Id, auth.identityGen],
   () => {
     if (disposed) return
     requestGen += 1
@@ -1005,12 +1110,19 @@ function onForbiddenResourceEvent(e: Event) {
     isFiltersPath && (!parentId || !libId || libId === 'all' || parentId === libId)
 
   if (affectsCurrentList) {
+    // Evict ALL cached sort/filter variants for this user's Items synchronously
+    // BEFORE aborting itemsCtrl (aborting causes fetchFirstPage to exit via
+    // AbortError before its catch block can run).
+    if (uid) evictApiCache(`/emby/Users/${uid}/Items`)
     items.value = []
     total.value = 0
     hasMore.value = false
     loading.value = false
     loadingMore.value = false
     loadMoreError.value = ''
+    hasAppendedPages = false
+    firstPageCount = 0
+    committed = null
     loadError.value = '无权查看该媒体库内容'
     abortController(itemsCtrl)
     abortController(appendCtrl)
@@ -1079,17 +1191,6 @@ watch(sentinelRef, (el, prev) => {
   if (prev && observer) observer.unobserve(prev)
   if (el && observer) observer.observe(el)
 })
-
-watch(
-  () => auth.identityGen,
-  () => {
-    if (disposed) return
-    metaLoadedRouteKey = ''
-    filtersRouteKey = ''
-    committed = null
-    void loadPage()
-  },
-)
 
 onBeforeUnmount(() => {
   disposed = true

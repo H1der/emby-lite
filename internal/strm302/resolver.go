@@ -93,6 +93,138 @@ type flightCall struct {
 	err error
 }
 
+// InterceptSnapshot is an immutable point-in-time snapshot of compiled STRM
+// interception rules and client blacklists. Capturing a snapshot once per
+// request and sharing it across cache-key generation and DTO rendering prevents
+// mid-flight config changes from exposing raw upstream URLs to shared waiters.
+type InterceptSnapshot struct {
+	enabled         bool
+	readDiskOnPlay  bool
+	defaultTTL      int
+	revision        uint64
+	configHash      string
+	globalBlacklist []string
+	compiled        []compiledRule
+	failClosed      bool
+}
+
+func (s *InterceptSnapshot) Enabled() bool {
+	return s != nil && (s.enabled || s.failClosed)
+}
+
+func (s *InterceptSnapshot) ReadDiskOnPlay() bool {
+	return s != nil && s.enabled && !s.failClosed && s.readDiskOnPlay
+}
+
+func (s *InterceptSnapshot) FailClosed() bool {
+	return s != nil && s.failClosed
+}
+
+type interceptSnapshotCtxKey struct{}
+
+// WithInterceptSnapshot pins snap into ctx for the lifetime of a request/flight.
+func WithInterceptSnapshot(ctx context.Context, snap *InterceptSnapshot) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if snap == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, interceptSnapshotCtxKey{}, snap)
+}
+
+// InterceptSnapshotFromContext extracts a pinned STRM snapshot, if any.
+func InterceptSnapshotFromContext(ctx context.Context) *InterceptSnapshot {
+	if ctx == nil {
+		return nil
+	}
+	snap, _ := ctx.Value(interceptSnapshotCtxKey{}).(*InterceptSnapshot)
+	return snap
+}
+
+func hashEncodedConfig(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:8])
+}
+
+func newInterceptSnapshot(cfg Config, compiled []compiledRule, globalBL []string, encoded string, revision uint64) *InterceptSnapshot {
+	blCopy := make([]string, len(globalBL))
+	copy(blCopy, globalBL)
+	compCopy := make([]compiledRule, len(compiled))
+	copy(compCopy, compiled)
+	return &InterceptSnapshot{
+		enabled:         cfg.Enabled,
+		readDiskOnPlay:  cfg.ReadDiskOnPlay,
+		defaultTTL:      cfg.DefaultTTLSeconds,
+		revision:        revision,
+		configHash:      hashEncodedConfig(encoded),
+		globalBlacklist: blCopy,
+		compiled:        compCopy,
+	}
+}
+
+// ShouldInterceptRequest evaluates rawURL and request client headers against
+// this immutable snapshot.
+func (s *InterceptSnapshot) ShouldInterceptRequest(r *http.Request, rawURL string) bool {
+	if s == nil {
+		return false
+	}
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return false
+	}
+	if s.failClosed {
+		return true
+	}
+	if !s.enabled {
+		return false
+	}
+	clientHints := requestClientHints(r)
+	if matchesBlacklist(s.globalBlacklist, clientHints...) {
+		return false
+	}
+	for i := range s.compiled {
+		if matchCompiledRule(&s.compiled[i], rawURL) {
+			if matchesBlacklist(s.compiled[i].blacklistTokens, clientHints...) {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// ClientCacheKey returns a cross-instance deterministic fingerprint of how r's
+// client headers are classified against this immutable snapshot.
+func (s *InterceptSnapshot) ClientCacheKey(r *http.Request) string {
+	if s == nil {
+		return "off"
+	}
+	if s.failClosed {
+		return "failclosed:" + s.configHash
+	}
+	if !s.enabled {
+		return "off:" + s.configHash
+	}
+	clientHints := requestClientHints(r)
+	if matchesBlacklist(s.globalBlacklist, clientHints...) {
+		return "c" + s.configHash + ":gbl"
+	}
+	var b strings.Builder
+	b.Grow(len(s.configHash) + 2 + len(s.compiled))
+	b.WriteByte('c')
+	b.WriteString(s.configHash)
+	b.WriteByte(':')
+	for i := range s.compiled {
+		if matchesBlacklist(s.compiled[i].blacklistTokens, clientHints...) {
+			b.WriteByte('0')
+		} else {
+			b.WriteByte('1')
+		}
+	}
+	return b.String()
+}
+
 // Manager orchestrates STRM 302 rule matching, caching, singleflight deduplication,
 // upstream resolution, and live admin configuration updates.
 type Manager struct {
@@ -104,10 +236,15 @@ type Manager struct {
 	// toggle cannot interleave and let a stale snapshot win.
 	persistMu sync.Mutex
 
-	mu              sync.RWMutex
-	cfg             Config
-	compiled        []compiledRule
-	globalBlacklist []string
+	mu               sync.RWMutex
+	cfg              Config
+	compiled         []compiledRule
+	globalBlacklist  []string
+	lastEncoded      string
+	lastEncodedFound bool
+	lastEncodedValid bool
+	lastLibRev       string
+	snap             *InterceptSnapshot
 	// revision identifies the published configuration generation. Cache keys and
 	// singleflight keys embed it, so entries produced under older rules can never
 	// be served after a config change, even if cache invalidation fails.
@@ -138,13 +275,19 @@ func NewManager(db *database.DB, cacheStore cache.Store) *Manager {
 }
 
 func (m *Manager) secret() string {
+	return m.secretCtx(context.Background())
+}
+
+func (m *Manager) secretCtx(ctx context.Context) string {
 	if m.db == nil {
 		return "default-secret"
 	}
-	return m.db.GetSetting("image_secret", "default-secret")
+	return m.db.GetSettingCtx(ctx, "image_secret", "default-secret")
 }
 
 // Reload refreshes the in-memory compiled rules from the settings table.
+// On a DB read failure, corrupt persisted config, or rule compilation failure,
+// it publishes a fail-closed snapshot so protected STRM URLs are never exposed.
 func (m *Manager) Reload() {
 	if m.db == nil {
 		return
@@ -152,23 +295,189 @@ func (m *Manager) Reload() {
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
 
-	raw := m.db.GetSetting(settingConfigKey, "")
-	cfg, err := unmarshalConfig(raw)
-	if err != nil {
-		cfg = DefaultConfig()
+	ctx := context.Background()
+	libRev, revErr := m.db.GetLibraryRevisionErr()
+	raw, found, serr := m.db.GetSettingStrictCtx(ctx, settingConfigKey, true)
+	if revErr != nil || serr != nil {
+		m.mu.Lock()
+		m.revision++
+		m.snap = &InterceptSnapshot{enabled: true, revision: m.revision, configHash: "err", failClosed: true}
+		m.lastEncodedValid = false
+		m.lastLibRev = ""
+		m.mu.Unlock()
+		return
 	}
-	compiled, err := compileRules(cfg, m.secret())
-	if err != nil {
-		compiled = nil
+	if !found {
+		cfg := DefaultConfig()
+		m.mu.Lock()
+		m.revision++
+		m.cfg = cfg
+		m.compiled = nil
+		m.globalBlacklist = nil
+		m.lastEncoded = ""
+		m.lastEncodedFound = false
+		m.lastEncodedValid = true
+		m.lastLibRev = libRev
+		m.snap = newInterceptSnapshot(cfg, nil, nil, "", m.revision)
+		m.mu.Unlock()
+		return
 	}
+	cfg, uerr := unmarshalConfig(raw)
+	if uerr != nil {
+		m.mu.Lock()
+		m.revision++
+		m.lastEncoded = raw
+		m.lastEncodedFound = true
+		m.lastEncodedValid = true
+		m.lastLibRev = libRev
+		m.snap = &InterceptSnapshot{enabled: true, revision: m.revision, configHash: hashEncodedConfig(raw), failClosed: true}
+		m.mu.Unlock()
+		return
+	}
+	compiled, cerr := compileRules(cfg, m.secretCtx(ctx))
+	if cerr != nil {
+		m.mu.Lock()
+		m.revision++
+		m.lastEncoded = raw
+		m.lastEncodedFound = true
+		m.lastEncodedValid = true
+		m.lastLibRev = libRev
+		m.snap = &InterceptSnapshot{enabled: true, revision: m.revision, configHash: hashEncodedConfig(raw), failClosed: true}
+		m.mu.Unlock()
+		return
+	}
+	globalBL := parseBlacklistTokens(cfg.ClientBlacklist)
 	m.mu.Lock()
+	m.revision++
 	m.cfg = cfg
 	m.compiled = compiled
-	m.globalBlacklist = parseBlacklistTokens(cfg.ClientBlacklist)
-	// Reload replaces the published snapshot, so anything cached under the previous
-	// revision must become unreachable as well.
-	m.revision++
+	m.globalBlacklist = globalBL
+	m.lastEncoded = raw
+	m.lastEncodedFound = true
+	m.lastEncodedValid = true
+	m.lastLibRev = libRev
+	m.snap = newInterceptSnapshot(cfg, compiled, globalBL, raw, m.revision)
 	m.mu.Unlock()
+}
+
+// Snapshot returns an immutable STRM interception snapshot, automatically
+// reloading from the persisted settings row if another server instance updated
+// STRM 302 configuration. On any DB, decode, or compile error it fails closed
+// (intercepting all STRM URLs) rather than silently exposing raw upstream URLs.
+func (m *Manager) Snapshot(ctx context.Context) *InterceptSnapshot {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if m.db == nil {
+		m.mu.RLock()
+		snap := m.snap
+		if snap == nil {
+			snap = newInterceptSnapshot(m.cfg, m.compiled, m.globalBlacklist, m.lastEncoded, m.revision)
+		}
+		m.mu.RUnlock()
+		return snap
+	}
+	libRev, revErr := m.db.GetLibraryRevisionErr()
+	if revErr != nil {
+		return &InterceptSnapshot{enabled: true, configHash: "rev-err", failClosed: true}
+	}
+	m.mu.RLock()
+	sameRev := m.snap != nil && m.lastEncodedValid && m.lastLibRev != "" && m.lastLibRev == libRev
+	cachedEncoded := m.lastEncoded
+	cachedFound := m.lastEncodedFound
+	cachedSnap := m.snap
+	m.mu.RUnlock()
+
+	if sameRev {
+		raw, found, serr := m.db.GetSettingStrictCtx(ctx, settingConfigKey, false)
+		if serr != nil {
+			return &InterceptSnapshot{enabled: true, configHash: "db-err", failClosed: true}
+		}
+		if found == cachedFound && raw == cachedEncoded {
+			return cachedSnap
+		}
+	}
+
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	libRev, revErr = m.db.GetLibraryRevisionErr()
+	if revErr != nil {
+		return &InterceptSnapshot{enabled: true, configHash: "rev-err", failClosed: true}
+	}
+	raw, found, serr := m.db.GetSettingStrictCtx(ctx, settingConfigKey, true)
+	if serr != nil {
+		return &InterceptSnapshot{enabled: true, configHash: "db-err", failClosed: true}
+	}
+	m.mu.RLock()
+	if m.snap != nil && m.lastEncodedValid && m.lastEncodedFound == found && m.lastEncoded == raw {
+		snap := m.snap
+		m.mu.RUnlock()
+		m.mu.Lock()
+		m.lastLibRev = libRev
+		m.mu.Unlock()
+		return snap
+	}
+	m.mu.RUnlock()
+
+	if !found {
+		cfg := DefaultConfig()
+		m.mu.Lock()
+		m.revision++
+		m.cfg = cfg
+		m.compiled = nil
+		m.globalBlacklist = nil
+		m.lastEncoded = ""
+		m.lastEncodedFound = false
+		m.lastEncodedValid = true
+		m.lastLibRev = libRev
+		snap := newInterceptSnapshot(cfg, nil, nil, "", m.revision)
+		m.snap = snap
+		m.mu.Unlock()
+		return snap
+	}
+	cfg, uerr := unmarshalConfig(raw)
+	if uerr != nil {
+		m.mu.Lock()
+		m.revision++
+		m.lastEncoded = raw
+		m.lastEncodedFound = true
+		m.lastEncodedValid = true
+		m.lastLibRev = libRev
+		snap := &InterceptSnapshot{enabled: true, revision: m.revision, configHash: hashEncodedConfig(raw), failClosed: true}
+		m.snap = snap
+		m.mu.Unlock()
+		return snap
+	}
+	compiled, cerr := compileRules(cfg, m.secretCtx(ctx))
+	if cerr != nil {
+		m.mu.Lock()
+		m.revision++
+		m.lastEncoded = raw
+		m.lastEncodedFound = true
+		m.lastEncodedValid = true
+		m.lastLibRev = libRev
+		snap := &InterceptSnapshot{enabled: true, revision: m.revision, configHash: hashEncodedConfig(raw), failClosed: true}
+		m.snap = snap
+		m.mu.Unlock()
+		return snap
+	}
+	globalBL := parseBlacklistTokens(cfg.ClientBlacklist)
+	m.mu.Lock()
+	m.revision++
+	m.cfg = cfg
+	m.compiled = compiled
+	m.globalBlacklist = globalBL
+	m.lastEncoded = raw
+	m.lastEncodedFound = true
+	m.lastEncodedValid = true
+	m.lastLibRev = libRev
+	snap := newInterceptSnapshot(cfg, compiled, globalBL, raw, m.revision)
+	m.snap = snap
+	m.mu.Unlock()
+	return snap
 }
 
 // GetPublicConfig returns the sanitized admin configuration.
@@ -241,17 +550,30 @@ func (m *Manager) commitConfigLocked(ctx context.Context, nextCfg Config, secret
 		}
 	}
 
+	globalBL := parseBlacklistTokens(nextCfg.ClientBlacklist)
 	m.mu.Lock()
+	m.revision++
 	m.cfg = nextCfg
 	m.compiled = compiled
-	m.globalBlacklist = parseBlacklistTokens(nextCfg.ClientBlacklist)
-	m.revision++
+	m.globalBlacklist = globalBL
+	m.lastEncoded = encoded
+	m.lastEncodedFound = true
+	m.lastEncodedValid = true
+	m.lastLibRev = ""
+	m.snap = newInterceptSnapshot(nextCfg, compiled, globalBL, encoded, m.revision)
 	m.mu.Unlock()
 
 	// Announce the library DTO revision only after the new snapshot is live, so
 	// readers reacting to the bump already observe the new rules.
 	if m.db != nil {
 		bumpLibraryRevision(m.db)
+		if rev, err := m.db.GetLibraryRevisionErr(); err == nil {
+			m.mu.Lock()
+			if m.lastEncoded == encoded {
+				m.lastLibRev = rev
+			}
+			m.mu.Unlock()
+		}
 	}
 
 	if err := m.ClearCache(ctx); err != nil {
@@ -326,29 +648,32 @@ func (m *Manager) ShouldInterceptURL(rawURL string) bool {
 
 // ShouldInterceptRequest reports whether rawURL matches an enabled STRM 302 rule and the
 // requesting client is not excluded by the global or rule-level client blacklist.
+// When a request context carries a pinned InterceptSnapshot, that snapshot is
+// evaluated so mid-flight config changes cannot diverge from the cache key.
 func (m *Manager) ShouldInterceptRequest(r *http.Request, rawURL string) bool {
-	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
-		return false
+	var ctx context.Context
+	if r != nil {
+		ctx = r.Context()
 	}
-	clientHints := requestClientHints(r)
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if !m.cfg.Enabled {
-		return false
+	if snap := InterceptSnapshotFromContext(ctx); snap != nil {
+		return snap.ShouldInterceptRequest(r, rawURL)
 	}
-	if matchesBlacklist(m.globalBlacklist, clientHints...) {
-		return false
+	return m.Snapshot(ctx).ShouldInterceptRequest(r, rawURL)
+}
+
+// ClientCacheKey returns a deterministic fingerprint of how this request's
+// client headers are classified against the active STRM 302 configuration and
+// blacklists. Two requests with the same key receive identical
+// ShouldInterceptRequest decisions for every URL.
+func (m *Manager) ClientCacheKey(r *http.Request) string {
+	var ctx context.Context
+	if r != nil {
+		ctx = r.Context()
 	}
-	for i := range m.compiled {
-		if matchCompiledRule(&m.compiled[i], rawURL) {
-			if matchesBlacklist(m.compiled[i].blacklistTokens, clientHints...) {
-				return false
-			}
-			return true
-		}
+	if snap := InterceptSnapshotFromContext(ctx); snap != nil {
+		return snap.ClientCacheKey(r)
 	}
-	return false
+	return m.Snapshot(ctx).ClientCacheKey(r)
 }
 
 // Resolve runs the STRM 302 pipeline for an incoming playback/download request.
@@ -393,24 +718,35 @@ func (m *Manager) resolveInternal(ctx context.Context, rawURL, userAgent, client
 		return &Resolution{Action: ActionNotMatched}, errors.New("empty strm url")
 	}
 
-	m.mu.RLock()
-	enabled := m.cfg.Enabled
-	defaultTTL := m.cfg.DefaultTTLSeconds
-	globalBL := m.globalBlacklist
-	revision := m.revision
+	snap := InterceptSnapshotFromContext(ctx)
+	if snap == nil {
+		snap = m.Snapshot(ctx)
+	}
+	if snap != nil && snap.failClosed {
+		return &Resolution{
+			Action:     ActionNotMatched,
+			DurationMs: time.Since(started).Milliseconds(),
+		}, errors.New("strm302 configuration unavailable")
+	}
+	enabled := snap != nil && snap.enabled
+	defaultTTL := 0
+	var revision uint64
 	var matched *compiledRule
-	if enabled && !matchesBlacklist(globalBL, clientHints...) {
-		for i := range m.compiled {
-			if matchCompiledRule(&m.compiled[i], rawURL) {
-				if !matchesBlacklist(m.compiled[i].blacklistTokens, clientHints...) {
-					cp := m.compiled[i]
-					matched = &cp
+	if enabled {
+		defaultTTL = snap.defaultTTL
+		revision = snap.revision
+		if !matchesBlacklist(snap.globalBlacklist, clientHints...) {
+			for i := range snap.compiled {
+				if matchCompiledRule(&snap.compiled[i], rawURL) {
+					if !matchesBlacklist(snap.compiled[i].blacklistTokens, clientHints...) {
+						cp := snap.compiled[i]
+						matched = &cp
+					}
+					break
 				}
-				break
 			}
 		}
 	}
-	m.mu.RUnlock()
 
 	if !enabled || matched == nil {
 		return &Resolution{

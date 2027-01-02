@@ -57,19 +57,31 @@ export const useAuthStore = defineStore('auth', {
       const opId = ++authOpSeq
       const run = (async () => {
         try {
-          const data = await apiFetchSessionAuth<{ initialized: boolean; server_name: string }>('/api/web/bootstrap')
+          // When a stored token is already present, fire /api/web/bootstrap and
+          // /emby/Users/Me concurrently to eliminate one full network RTT on
+          // every page load while preserving exact uninitialized/error semantics.
+          const bootstrapReq = apiFetchSessionAuth<{ initialized: boolean; server_name: string }>(
+            '/api/web/bootstrap',
+          )
+          const meReq = targetToken
+            ? apiFetchSessionAuth<EmbyUser>('/emby/Users/Me').then(
+                (value) => ({ ok: true as const, value }),
+                (error) => ({ ok: false as const, error }),
+              )
+            : null
+          const data = await bootstrapReq
           if (!this.isOpCurrent(opId, targetToken)) return
           this.initialized = Boolean(data?.initialized)
           this.serverName = data?.server_name || 'Emby-Lite'
-          if (this.initialized && targetToken) {
-            try {
-              const me = await apiFetchSessionAuth<EmbyUser>('/emby/Users/Me')
-              if (!this.isOpCurrent(opId, targetToken)) return
-              this.user = me
-              syncApiSessionIdentity(me?.Id, { token: targetToken, force: true })
+          if (this.initialized && meReq) {
+            const meRes = await meReq
+            if (!this.isOpCurrent(opId, targetToken)) return
+            if (meRes.ok) {
+              this.user = meRes.value
+              syncApiSessionIdentity(meRes.value?.Id, { token: targetToken, force: true })
               this.identityGen += 1
-            } catch (e: any) {
-              if (!this.isOpCurrent(opId, targetToken)) return
+            } else {
+              const e: any = meRes.error
               if (isUnauthorizedError(e) || isForbiddenError(e)) {
                 this.clearAuth()
                 if (isForbiddenError(e)) {
